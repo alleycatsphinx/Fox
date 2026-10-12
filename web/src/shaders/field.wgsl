@@ -4387,7 +4387,8 @@ fn particleBuildCellsMain(@builtin(global_invocation_id) id: vec3<u32>) {
 
 @compute @workgroup_size(256)
 fn particleNeighborsMain(@builtin(global_invocation_id) id: vec3<u32>) {
-  let index = id.x;
+  let sliceStart = u32(max(particleConfig.shapeTime.w, 0.0));
+  let index = sliceStart + id.x;
   if (index >= particleConfig.control.x) { return; }
 
   var bestDistance: array<f32, 8>;
