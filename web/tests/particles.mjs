@@ -268,3 +268,15 @@ assert.doesNotMatch(field, /capsuleVelocityActive\.w <= 0\.5/);
 assert.match(render, /fn particleRenderSafeDirection/);
 assert.doesNotMatch(render, /let worldNormal = normalize\(/);
 assert.match(render, /out\.alpha = clamp\(particleConfig\.capsuleVelocityActive\.w, 0\.0, 1\.0\)/);
+
+assert.match(main, /particleInitializationMode: 0/);
+assert.match(main, /field\("initialization", "particleInitializationMode"/);
+assert.match(main, /\{ value: 0, label: "random" \}/);
+assert.match(main, /\{ value: 1, label: "sphere" \}/);
+assert.match(host, /let initializationModeValue = 0/);
+assert.match(host, /initializationModeValue << 4/);
+assert.match(field, /let initializationMode = \(particleConfig\.control\.w >> 4u\) & 1u/);
+assert.match(field, /let goldenAngle = 2\.39996322972865332/);
+assert.match(field, /let sample = f32\(index\) \+ 0\.5/);
+assert.match(field, /let inward = particleSafeDirection\(center - position\)/);
+assert.match(field, /velocity = inward \* initialSpeed/);
