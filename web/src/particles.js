@@ -297,6 +297,7 @@ export function createParticleSystem(
     gravity = 0,
     damping = 0.05,
     restitution = 0.5,
+    surfaceAttraction = 0,
     radius = 0.002,
     neighborRadius = 0.015,
     renderMode = 0,
@@ -438,7 +439,7 @@ export function createParticleSystem(
       Math.max(boidsSeparation, 0),
       Math.max(boidsAlignment, 0),
       Math.max(boidsCohesion, 0),
-      0,
+      Math.max(surfaceAttraction, 0),
     ], 20);
     f32.set([
       capsulePrevious[0],
