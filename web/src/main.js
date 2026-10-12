@@ -2,7 +2,7 @@ import { CONFIG, CONFIG_BYTES, createDefaultState, packConfig } from "./config.j
 import { createVoxelSystem } from "./voxel.js?v=20261011-34";
 import { createNavigationSystem } from "./navigation.js";
 import { createGaussianSplatSystem } from "./splat.js?v=20261012-52";
-import { createParticleSystem } from "./particles.js?v=20261012-54";
+import { createParticleSystem } from "./particles.js?v=20261012-56";
 import { createFluidSystem } from "./fluid.js?v=20261011-43";
 
 const CONFIG_SCHEMA_VERSION = 34;
@@ -108,7 +108,7 @@ const [
   refineSelectWGSL,
   refineSelectSubgroupWGSL,
 ] = await Promise.all([
-  fetch("./src/shaders/field.wgsl?v=20261012-55").then((r) => {
+  fetch("./src/shaders/field.wgsl?v=20261012-56").then((r) => {
     if (!r.ok) throw new Error("field.wgsl: " + r.status);
     return r.text();
   }),
@@ -116,7 +116,7 @@ const [
     if (!r.ok) throw new Error("present.wgsl: " + r.status);
     return r.text();
   }),
-  fetch("./src/shaders/particles.wgsl?v=20261012-52").then((r) => {
+  fetch("./src/shaders/particles.wgsl?v=20261012-56").then((r) => {
     if (!r.ok) throw new Error("particles.wgsl: " + r.status);
     return r.text();
   }),
@@ -124,7 +124,7 @@ const [
     if (!r.ok) throw new Error("fluid-sim.wgsl: " + r.status);
     return r.text();
   }),
-  fetch("./src/shaders/fluid-render.wgsl?v=20261011-47").then((r) => {
+  fetch("./src/shaders/fluid-render.wgsl?v=20261012-56").then((r) => {
     if (!r.ok) throw new Error("fluid-render.wgsl: " + r.status);
     return r.text();
   }),
@@ -508,8 +508,9 @@ const cpuInput = {
   particleRainMinimumHeight: -0.5,
   particleRainStartingHeight: 0.5,
   particleMouseInjectionEnabled: false,
-  particleMouseInjectionRate: 1024,
-  particleMouseInjectionForce: 2.0,
+  particleMouseCapsuleRadius: 0.05,
+  particleMouseCapsuleRestitution: 1.0,
+  particleMouseCapsuleVelocity: 2.0,
   particleRenderMode: 0,
 
   fluidSimEnabled: false,
@@ -1071,11 +1072,14 @@ const CONFIG_GROUPS = [
           field("active", "particleMouseInjectionEnabled", null, {
             cpuOnly: true, boolean: true,
           }),
-          field("rate", "particleMouseInjectionRate", null, {
-            cpuOnly: true, min: 0, max: 100000, step: 1,
+          field("radius", "particleMouseCapsuleRadius", null, {
+            cpuOnly: true, min: 0.001, max: 1, step: 0.001,
           }),
-          field("force", "particleMouseInjectionForce", null, {
-            cpuOnly: true, min: 0, max: 100, step: 0.01,
+          field("restitution force", "particleMouseCapsuleRestitution", null, {
+            cpuOnly: true, min: 0, max: 4, step: 0.01,
+          }),
+          field("velocity", "particleMouseCapsuleVelocity", null, {
+            cpuOnly: true, min: 0.01, max: 20, step: 0.01,
           }),
         ]),
         subgroup("rain", [
@@ -2286,8 +2290,9 @@ function configSnapshot() {
         rainMinimumHeight: cpuInput.particleRainMinimumHeight,
         rainStartingHeight: cpuInput.particleRainStartingHeight,
         mouseInjection: cpuInput.particleMouseInjectionEnabled,
-        mouseRate: cpuInput.particleMouseInjectionRate,
-        mouseForce: cpuInput.particleMouseInjectionForce,
+        mouseRadius: cpuInput.particleMouseCapsuleRadius,
+        mouseRestitution: cpuInput.particleMouseCapsuleRestitution,
+        mouseVelocity: cpuInput.particleMouseCapsuleVelocity,
         renderMode: cpuInput.particleRenderMode,
       },
       fluid: {
@@ -3410,8 +3415,9 @@ function applyConfig(document) {
     ["boidsCohesion", "particleBoidsCohesion", 0, 10, false],
     ["rainMinimumHeight", "particleRainMinimumHeight", -10, 10, false],
     ["rainStartingHeight", "particleRainStartingHeight", -10, 10, false],
-    ["mouseRate", "particleMouseInjectionRate", 0, 100000, false],
-    ["mouseForce", "particleMouseInjectionForce", 0, 100, false],
+    ["mouseRadius", "particleMouseCapsuleRadius", 0.001, 1, false],
+    ["mouseRestitution", "particleMouseCapsuleRestitution", 0, 4, false],
+    ["mouseVelocity", "particleMouseCapsuleVelocity", 0.01, 20, false],
     ["renderMode", "particleRenderMode", 0, 3, true],
   ];
   for (const [savedKey, inputKey, minimum, maximum, integer] of particleNumbers) {
@@ -4629,11 +4635,13 @@ function frame(now) {
     rainMinimumHeight: cpuInput.particleRainMinimumHeight,
     rainStartingHeight: cpuInput.particleRainStartingHeight,
     mouseInjection:
-      cpuInput.particleMouseInjectionEnabled &&
-      cameraLocked &&
-      fluidPointer.down,
-    mouseRate: cpuInput.particleMouseInjectionRate,
-    mouseForce: cpuInput.particleMouseInjectionForce,
+      cpuInput.particleMouseInjectionEnabled && cameraLocked,
+    mouseDown: fluidPointer.down,
+    capsuleRadius: cpuInput.particleMouseCapsuleRadius,
+    capsuleRestitution: cpuInput.particleMouseCapsuleRestitution,
+    capsuleVelocity: cpuInput.particleMouseCapsuleVelocity,
+    cameraPosition: state.cameraPosition,
+    cameraForward: state.cameraForward,
     dt,
     gravity: cpuInput.particleGravity,
     damping: cpuInput.particleDamping,
