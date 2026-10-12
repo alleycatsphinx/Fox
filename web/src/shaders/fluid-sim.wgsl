@@ -283,14 +283,14 @@ fn fluidAdvectMain(@builtin(global_invocation_id) id: vec3<u32>) {
   let grid = vec3<f32>(id) + vec3<f32>(0.5);
   let prev = grid - here.xyz * dt * (f32(n) / extent);
   var advected = fluidSampleCurrentGrid(prev);
-  advected.xyz *= clamp(fluidConfig.dynamics.x, 0.0, 1.0);
+  advected = vec4<f32>(advected.xyz * clamp(fluidConfig.dynamics.x, 0.0, 1.0), advected.w);
   advected.w = max(advected.w, 0.0) * clamp(fluidConfig.dynamics.y, 0.0, 1.0);
 
   if (fluidConfig.flags.z != 0u) {
     var dir = fluidConfig.laminar.xyz;
     if (length(dir) > 1e-8) { dir = normalize(dir); }
     else { dir = vec3<f32>(0.0, 0.0, 1.0); }
-    advected.xyz += dir * fluidConfig.injection.w;
+    advected = vec4<f32>(advected.xyz + dir * fluidConfig.injection.w, advected.w);
     advected.w += max(fluidConfig.laminar.w, 0.0);
   }
 
@@ -580,8 +580,8 @@ fn fluidCollisionMain(@builtin(global_invocation_id) id: vec3<u32>) {
   var value = fluidLatest(index);
   let inward = dot(value.xyz, normal);
   if (inward < 0.0) {
-    value.xyz -= normal * inward * (1.0 + clamp(fluidConfig.collision.x, 0.0, 1.5));
+    value = vec4<f32>(value.xyz - normal * inward * (1.0 + clamp(fluidConfig.collision.x, 0.0, 1.5)), value.w);
   }
-  value.xyz *= 1.0 - clamp(fluidConfig.collision.y, 0.0, 1.0);
+  value = vec4<f32>(value.xyz * (1.0 - clamp(fluidConfig.collision.y, 0.0, 1.0)), value.w);
   fluidStoreLatest(index, value);
 }
