@@ -52,6 +52,21 @@ export function createParticleSystem(
     size: PARTICLE_MAX_COUNT * 16,
     usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
   });
+  const fallbackSplatCoverageTexture = device.createTexture({
+    label: "Particles / Transparent Splat Coverage",
+    size: [1, 1],
+    format: "rgba8unorm",
+    usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+  });
+  device.queue.writeTexture(
+    { texture: fallbackSplatCoverageTexture },
+    new Uint8Array([0, 0, 0, 0]),
+    { bytesPerRow: 4 },
+    [1, 1]
+  );
+  const fallbackSplatCoverageView =
+    fallbackSplatCoverageTexture.createView();
+
   const particleConfigBuffer = device.createBuffer({
     label: "Particles / Configuration",
     size: PARTICLE_CONFIG_BYTES,
@@ -173,6 +188,7 @@ export function createParticleSystem(
   });
 
   let fieldDepthView = null;
+  let splatCoverageView = fallbackSplatCoverageView;
   let pointBindGroup = null;
   let edgeBindGroup = null;
 
@@ -193,6 +209,7 @@ export function createParticleSystem(
         { binding: 36, resource: { buffer: particleBuffer } },
         { binding: 39, resource: { buffer: neighborBuffer } },
         { binding: 40, resource: fieldDepthView },
+        { binding: 42, resource: splatCoverageView },
       ],
     });
 
@@ -206,6 +223,7 @@ export function createParticleSystem(
         { binding: 36, resource: { buffer: particleBuffer } },
         { binding: 39, resource: { buffer: neighborBuffer } },
         { binding: 40, resource: fieldDepthView },
+        { binding: 42, resource: splatCoverageView },
       ],
     });
   }
@@ -432,6 +450,12 @@ export function createParticleSystem(
     setFieldDepthView(view) {
       if (view === fieldDepthView) return;
       fieldDepthView = view;
+      rebuildRenderBindGroups();
+    },
+    setSplatCoverageView(view) {
+      const next = view || fallbackSplatCoverageView;
+      if (next === splatCoverageView) return;
+      splatCoverageView = next;
       rebuildRenderBindGroups();
     },
     get count() { return count; },
