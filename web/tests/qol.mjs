@@ -74,6 +74,18 @@ assert.match(main, /analysisPanel\.querySelector\("summary"\)\.textContent = "te
 assert.match(main, /encoder\.name = "encoding"/);
 assert.match(main, /telemetry\.name = "display"/);
 assert.match(main, /toggle\.label = "telemetry"/);
+assert.match(main, /sourceRender\.name = "systems"/);
+assert.match(main, /sourceEncode\.name = "sources"/);
+assert.match(main, /removeDirectSubgroup\(rendering\.fields, "voxel"\)/);
+assert.match(main, /renderDiagnostics\.fields\.push\(voxels\)/);
+assert.match(main, /analysisPanel\.classList\.add\("subgroup"\)/);
+assert.match(main, /field\("kernels", "kernelsUiEnabled"/);
+assert.match(main, /function trackedFrameEncoder/);
+assert.match(main, /property === "beginComputePass"/);
+assert.match(main, /property === "beginRenderPass"/);
+assert.match(main, /function updateKernelHud/);
+assert.match(main, /kernelHud\.textContent = text/);
+assert.match(main, /if \(kernels\) updateKernelHud\(kernels\)/);
 assert.match(main, /PRESET_STORAGE_KEY = "fox\.configuration\.presets"/);
 assert.match(main, /function saveAsPreset\(\)/);
 assert.match(main, /function loadPreset\(id\)/);
