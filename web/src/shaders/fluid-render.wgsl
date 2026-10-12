@@ -311,7 +311,7 @@ fn fluidFragment(in: VertexOut) -> @location(0) vec4<f32> {
       visual = fluidVisual(fluidCoord(world), segment);
     }
     let contribution = (1.0 - acc.a) * visual.density;
-    acc.rgb += contribution * visual.color;
+    acc = vec4<f32>(acc.rgb + contribution * visual.color, acc.a);
     acc.a += contribution;
     t += stepLength;
   }
