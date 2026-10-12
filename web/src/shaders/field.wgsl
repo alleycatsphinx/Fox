@@ -4222,9 +4222,19 @@ fn particleResetMain(@builtin(global_invocation_id) id: vec3<u32>) {
   }
 }
 
+fn particleVectorValid(value: vec3<f32>) -> bool {
+  return
+    all(value == value) &&
+    all(abs(value) < vec3<f32>(1e10));
+}
+
 fn particleSafeDirection(value: vec3<f32>) -> vec3<f32> {
   let magnitude2 = dot(value, value);
-  if (magnitude2 <= 1e-12) {
+  if (
+    !particleVectorValid(value) ||
+    !(magnitude2 > 1e-12) ||
+    !(magnitude2 < 1e20)
+  ) {
     return vec3<f32>(0.0);
   }
   return value / sqrt(magnitude2);
@@ -4233,7 +4243,14 @@ fn particleSafeDirection(value: vec3<f32>) -> vec3<f32> {
 fn particleClampMagnitude(value: vec3<f32>, maximum: f32) -> vec3<f32> {
   let magnitude2 = dot(value, value);
   let limit = max(maximum, 0.0);
-  if (magnitude2 <= limit * limit || magnitude2 <= 1e-12) {
+  if (
+    !particleVectorValid(value) ||
+    !(magnitude2 > 1e-12) ||
+    !(magnitude2 < 1e20)
+  ) {
+    return vec3<f32>(0.0);
+  }
+  if (magnitude2 <= limit * limit) {
     return value;
   }
   return value * (limit / sqrt(magnitude2));
@@ -4273,7 +4290,7 @@ fn particleApplyCapsuleImpulse(
   var position = position0;
   var velocity = velocity0;
 
-  if (particleConfig.capsuleVelocityActive.w <= 0.5) {
+  if ((particleConfig.control.w & 8u) == 0u) {
     return ParticleCapsuleResult(position, velocity);
   }
 
@@ -4432,6 +4449,28 @@ fn particleSimulateMain(@builtin(global_invocation_id) id: vec3<u32>) {
   var generation = state.velocityLife.w;
   let dt = min(max(particleConfig.dynamics.x, 0.0), 0.05);
 
+  if (!particleVectorValid(position) || !particleVectorValid(velocity)) {
+    generation = generation + 1.0;
+    let seed = particleHash(
+      index * 1664525u + u32(generation) * 1013904223u
+    );
+    let random = vec3<f32>(
+      particleRandom01(seed + 17u),
+      particleRandom01(seed + 43u),
+      particleRandom01(seed + 71u)
+    );
+    let extent = max(
+      particleConfig.volumeMax.xyz - particleConfig.volumeMin.xyz,
+      vec3<f32>(1e-6)
+    );
+    let margin = extent * 0.08;
+    position =
+      particleConfig.volumeMin.xyz +
+      margin +
+      random * max(extent - margin * 2.0, vec3<f32>(1e-5));
+    velocity = vec3<f32>(0.0);
+  }
+
   let startPosition = position;
   let boidsEnabled =
     particleConfig.flow.x +
@@ -4579,10 +4618,12 @@ fn particleSimulateMain(@builtin(global_invocation_id) id: vec3<u32>) {
     for (var axis = 0u; axis < 3u; axis = axis + 1u) {
       if (position[axis] < minBound[axis]) {
         position[axis] = minBound[axis];
-        velocity[axis] = abs(velocity[axis]) * particleConfig.dynamics.w;
+        velocity[axis] =
+          abs(velocity[axis]) * clamp(particleConfig.volumeMax.w, 0.0, 1.0);
       } else if (position[axis] > maxBound[axis]) {
         position[axis] = maxBound[axis];
-        velocity[axis] = -abs(velocity[axis]) * particleConfig.dynamics.w;
+        velocity[axis] =
+          -abs(velocity[axis]) * clamp(particleConfig.volumeMax.w, 0.0, 1.0);
       }
     }
   }
