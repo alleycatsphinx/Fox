@@ -82,6 +82,36 @@ fn fluidIndex(p: vec3<u32>) -> u32 {
   return p.x + p.y * n + p.z * n * n;
 }
 
+fn fluidRenderSafeScalar(value: f32, limit: f32) -> f32 {
+  if (!(value == value) || !(abs(value) < 1e10)) {
+    return 0.0;
+  }
+  return clamp(value, -limit, limit);
+}
+
+fn fluidRenderSafeState(value: vec4<f32>) -> vec4<f32> {
+  if (
+    !all(value == value) ||
+    any(abs(value) >= vec4<f32>(1e10))
+  ) {
+    return vec4<f32>(0.0);
+  }
+  return vec4<f32>(
+    clamp(value.xyz, vec3<f32>(-128.0), vec3<f32>(128.0)),
+    clamp(value.w, 0.0, 64.0)
+  );
+}
+
+fn fluidRenderSafeAcoustic(value: vec2<f32>) -> vec2<f32> {
+  if (
+    !all(value == value) ||
+    any(abs(value) >= vec2<f32>(1e10))
+  ) {
+    return vec2<f32>(0.0);
+  }
+  return clamp(value, vec2<f32>(-32.0), vec2<f32>(32.0));
+}
+
 fn fluidCoord(world: vec3<f32>) -> vec3<u32> {
   let extent = max(
     fluidConfig.volumeMaxCell.xyz - fluidConfig.volumeMinDt.xyz,
@@ -95,18 +125,24 @@ fn fluidCoord(world: vec3<f32>) -> vec3<u32> {
 }
 
 fn fluidValue(index: u32) -> vec4<f32> {
-  if (fluidConfig.state.z != 0u) { return fluidA[index]; }
-  return fluidB[index];
+  if (fluidConfig.state.z != 0u) {
+    return fluidRenderSafeState(fluidA[index]);
+  }
+  return fluidRenderSafeState(fluidB[index]);
 }
 
 fn fluidAcousticU(index: u32) -> vec2<f32> {
-  if (fluidConfig.state.w != 0u) { return fluidAcousticUA[index]; }
-  return fluidAcousticUB[index];
+  if (fluidConfig.state.w != 0u) {
+    return fluidRenderSafeAcoustic(fluidAcousticUA[index]);
+  }
+  return fluidRenderSafeAcoustic(fluidAcousticUB[index]);
 }
 
 fn fluidAcousticV(index: u32) -> vec2<f32> {
-  if (fluidConfig.state.w != 0u) { return fluidAcousticVA[index]; }
-  return fluidAcousticVB[index];
+  if (fluidConfig.state.w != 0u) {
+    return fluidRenderSafeAcoustic(fluidAcousticVA[index]);
+  }
+  return fluidRenderSafeAcoustic(fluidAcousticVB[index]);
 }
 
 fn fluidBoundaryCoord(p: vec3<i32>) -> vec3<u32> {
@@ -205,7 +241,8 @@ fn fluidVisual(coord: vec3<u32>, segment: f32) -> FluidVisual {
   let v = fluidAcousticV(index);
   let acousticEnergy = dot(u,u) + dot(v,v);
   let pressure = u.x;
-  let divergence = fluidDivergence[index];
+  let divergence =
+    fluidRenderSafeScalar(fluidDivergence[index], 128.0);
   let mode = fluidConfig.control.w;
   let densityGain = max(fluidConfig.render.x, 0.0);
   let acousticGain = max(fluidConfig.render.y, 0.0);
