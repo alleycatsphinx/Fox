@@ -154,7 +154,6 @@ export function createParticleSystem(
       { binding: 15, resource: { buffer: voxelResources.refinedDistanceBuffer } },
       { binding: 20, resource: { buffer: voxelResources.refinedNodeBuffer } },
       { binding: 25, resource: { buffer: voxelResources.grandchildDistanceBuffer } },
-      { binding: 30, resource: { buffer: activeCameraBuffer } },
       { binding: 35, resource: { buffer: particleConfigBuffer } },
       { binding: 36, resource: { buffer: particleBuffer } },
       { binding: 41, resource: { buffer: steeringBuffer } },
