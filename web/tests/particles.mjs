@@ -174,3 +174,13 @@ console.log("Fox GPU particle/spatial integration tests passed");
 
 assert.doesNotMatch(field, /\blet self\b/);
 assert.doesNotMatch(field, /\bself\./);
+
+assert.match(host, /PARTICLE_LOCALITY_SLICE_TARGET = 8192/);
+assert.match(host, /let localityStart = 0/);
+assert.match(host, /f32\[11\] = localityStart/);
+assert.match(host, /Nearest Neighbor Graph \/ Slice/);
+assert.match(host, /Math\.ceil\(sliceCount \/ 256\)/);
+assert.match(host, /if \(sliceStart === 0\)/);
+assert.match(host, /!localityUpdated/);
+assert.match(field, /let sliceStart = u32\(max\(particleConfig\.shapeTime\.w, 0\.0\)\)/);
+assert.match(field, /let index = sliceStart \+ id\.x/);
