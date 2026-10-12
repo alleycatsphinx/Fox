@@ -1,0 +1,105 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import {
+  VOXEL_GRID_SIZE,
+  VOXEL_BRICK_SIZE,
+  VOXEL_PAGE_COUNT,
+  VOXEL_SAMPLES_PER_BRICK,
+  VOXEL_MAX_BRICKS,
+} from "../src/voxel.js";
+
+assert.equal(VOXEL_GRID_SIZE, 16);
+assert.equal(VOXEL_BRICK_SIZE, 8);
+assert.equal(VOXEL_PAGE_COUNT, 4096);
+assert.equal(VOXEL_SAMPLES_PER_BRICK, 512);
+assert.equal(VOXEL_MAX_BRICKS, VOXEL_PAGE_COUNT);
+
+const distancePoolBytes = VOXEL_MAX_BRICKS * VOXEL_SAMPLES_PER_BRICK * 4;
+assert.equal(distancePoolBytes, 8 * 1024 * 1024);
+assert.ok(distancePoolBytes < 128 * 1024 * 1024);
+
+const shader = await readFile(new URL("../src/shaders/field.wgsl", import.meta.url), "utf8");
+const voxelHost = await readFile(new URL("../src/voxel.js", import.meta.url), "utf8");
+assert.match(shader, /@compute @workgroup_size\(256, 1, 1\)\s*\nfn voxelizeMain/);
+assert.match(shader, /fn voxelFieldMain/);
+assert.match(shader, /let lowerBound = fieldSample\.lowerBound/);
+assert.match(shader, /atomicAdd\(&voxelBrickCount\[0\], 1u\)/);
+assert.match(shader, /let intervals = max\(b - 1u, 1u\)/);
+assert.match(shader, /cellStep < 24u/);
+assert.match(shader, /\(0\.60 \+ voxelConfig\.tintSurfaceBand\.w\) \* cellSize/);
+
+assert.match(shader, /fn voxelHierarchyMain/);
+
+assert.match(shader, /fn traceVoxelMacroDDA/);
+
+assert.match(shader, /voxelMacroOccupancy/);
+
+assert.match(shader, /traversalMode == 1u/);
+
+assert.match(shader, /voxelTraversalStats/);
+
+assert.match(shader, /voxelWorkSteps/);
+
+assert.match(voxelHost, /timestamp-query/);
+
+assert.match(voxelHost, /createQuerySet/);
+
+assert.match(voxelHost, /getTraversalPassDescriptor/);
+
+assert.match(voxelHost, /encodeTraversalTimingResolve/);
+
+assert.match(voxelHost, /BigUint64Array/);
+
+assert.match(shader, /fn voxelDirectionalMain/);
+
+assert.match(shader, /fn traceVoxelDirectional/);
+
+assert.match(shader, /voxelDirectionalSkips/);
+
+assert.match(shader, /traversalMode == 2u/);
+
+assert.match(shader, /<< 20u/);
+
+const benchmarkShader = await readFile(new URL("../src/shaders/benchmark.wgsl", import.meta.url), "utf8");
+assert.match(benchmarkShader, /fn voxelTraversalBenchmarkMain/);
+assert.doesNotMatch(shader, /fn voxelTraversalBenchmarkMain/);
+
+assert.match(benchmarkShader, /voxelBenchmarkConfig/);
+
+assert.match(voxelHost, /runTraversalBakeoff/);
+
+assert.match(voxelHost, /BENCHMARK_REPEATS = 4/);
+
+assert.match(voxelHost, /BENCHMARK_SAMPLES = 7/);
+
+assert.match(voxelHost, /Interleave backends each round/);
+
+// Guard the entire Fox boot path: a syntax error in main.js prevents
+// dynamic controls and rendering from ever initializing.
+const entrypointSyntax = spawnSync(
+  process.execPath,
+  ["--check", fileURLToPath(new URL("../src/main.js", import.meta.url))],
+  { encoding: "utf8" }
+);
+assert.equal(
+  entrypointSyntax.status,
+  0,
+  "Fox main.js fails to parse: " + entrypointSyntax.stderr
+);
+
+console.log("Fox voxel prototype layout tests passed");
+
+const mainHost = await readFile(
+  new URL("../src/main.js", import.meta.url),
+  "utf8"
+);
+
+assert.match(shader, /let fieldEnabled = config\.sourceControl\.y != 0u/);
+assert.match(shader, /let gaussianEnabled = splatVoxelEnabled\(\)/);
+assert.match(voxelHost, /VOXEL_CONFIG_BYTES = 64/);
+assert.match(mainHost, /cpuInput\.fieldVoxelizeEnabled/);
+assert.match(mainHost, /cpuInput\.splatVoxelizeEnabled/);
+assert.ok(mainHost.includes('subgroup("encode"'));
+assert.doesNotMatch(mainHost, /name: "encode"/);

@@ -1,0 +1,351 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { parseGaussianSplatBuffer } from "../src/splat.js";
+
+const splatHost = await readFile(new URL("../src/splat.js", import.meta.url), "utf8");
+const splatShader = await readFile(new URL("../src/shaders/splat.wgsl", import.meta.url), "utf8");
+const fieldShader = await readFile(new URL("../src/shaders/field.wgsl", import.meta.url), "utf8");
+const voxelHost = await readFile(new URL("../src/voxel.js", import.meta.url), "utf8");
+const mainHost = await readFile(new URL("../src/main.js", import.meta.url), "utf8");
+const sortWorker = await readFile(new URL("../src/splat-sort-worker.js", import.meta.url), "utf8");
+
+assert.match(splatHost, /SPLAT_RECORD_BYTES = 32/);
+assert.match(splatHost, /parseSplatBuffer/);
+assert.match(splatHost, /loadUrl/);
+assert.match(splatHost, /loadFile/);
+assert.match(splatHost, /encodeRender/);
+assert.match(splatHost, /encodeVoxelize/);
+assert.match(splatHost, /VOXEL_DIM = 128/);
+assert.match(splatHost, /parseGaussianSplatBuffer/);
+assert.match(splatHost, /Sorted Alpha/);
+assert.match(splatHost, /PROJECTED_RECORD_BYTES = 3 \* 16/);
+assert.match(splatHost, /Project Once/);
+assert.match(splatHost, /visibleCount/);
+assert.match(splatHost, /createGaussianSplatSystem\(device, activeCameraBuffer\)/);
+assert.match(splatHost, /binding: 8, resource: \{ buffer: activeCameraBuffer \}/);
+assert.match(splatHost, /projectionDirty = true/);
+assert.match(splatShader, /@binding\(8\) var<uniform> activeCamera/);
+assert.match(splatShader, /center - activeCamera\.positionClearance\.xyz/);
+assert.match(splatShader, /nearFadeDistance = max\(splatUniforms\.outputResolutionVoxel\.z/);
+assert.match(splatShader, /let peakAlpha = sourcePeakAlpha \* nearFade/);
+assert.match(splatShader, /sourcePeakAlpha \* 255\.0/);
+assert.match(mainHost, /field\("near fade", "splatNearFadeDistance"/);
+assert.match(mainHost, /nearFadeDistance: cpuInput\.splatNearFadeDistance/);
+assert.match(splatHost, /projectionDirty/);
+assert.match(splatHost, /accumulationPass\.draw\(4, visibleCount\)/);
+assert.match(splatHost, /type: "geometry"/);
+assert.match(splatHost, /could not fetch remote splat \(network\/CORS\)/);
+assert.match(splatHost, /function lumaCaptureUuid/);
+assert.match(splatHost, /function resolveLumaCaptureUrl/);
+assert.match(
+  splatHost,
+  /webapp\.engineeringlumalabs\.com\/api\/v3\/captures\//
+);
+assert.match(splatHost, /byType\.get\("gs_point_cloud"\)/);
+assert.match(splatHost, /byType\.get\("gs_point_cloud_meta"\)/);
+assert.match(splatHost, /Quantized Gaussian PLY requires Luma/);
+assert.match(splatHost, /const lumaQuantization/);
+assert.match(splatHost, /const fetchUrl = luma\?\.url \?\? trimmed/);
+assert.match(splatHost, /type: "recycle"/);
+assert.match(
+  splatHost,
+  /label: "Splat \/ Projection Bind Group"[\s\S]*binding: 3, resource: \{ buffer: orderBuffer \}/
+);
+const renderBindGroupStart = splatHost.indexOf('label: "Splat / Render Bind Group"');
+const renderBindGroupEnd = splatHost.indexOf("clearBindGroup =", renderBindGroupStart);
+assert.ok(renderBindGroupStart >= 0 && renderBindGroupEnd > renderBindGroupStart);
+const renderBindGroupSection = splatHost.slice(renderBindGroupStart, renderBindGroupEnd);
+assert.doesNotMatch(renderBindGroupSection, /binding: 3/);
+assert.match(splatHost, /projectPass\.dispatchWorkgroups\(Math\.ceil\(visibleCount \/ 64\)\)/);
+assert.match(splatHost, /splat-sort-worker\.js/);
+assert.match(splatShader, /orderedFloatEncode/);
+assert.match(splatShader, /atomicAdd\(&splatOpticalDepth\[index\], fixed\)/);
+assert.match(splatShader, /fn opticalOccupancy/);
+assert.match(splatShader, /fn voxelFinalizeMain/);
+assert.match(splatShader, /implicit \/ max\(length\(gradient\), fallbackSlope\)/);
+assert.match(fieldShader, /orderedFloatDecode/);
+
+
+const plyHeader = [
+  "ply",
+  "format binary_little_endian 1.0",
+  "element vertex 1",
+  "property float x",
+  "property float y",
+  "property float z",
+  "property float f_dc_0",
+  "property float f_dc_1",
+  "property float f_dc_2",
+  "property float opacity",
+  "property float scale_0",
+  "property float scale_1",
+  "property float scale_2",
+  "property float rot_0",
+  "property float rot_1",
+  "property float rot_2",
+  "property float rot_3",
+  "end_header",
+  "",
+].join("\n");
+const plyHeaderBytes = new TextEncoder().encode(plyHeader);
+const plyRecord = new Float32Array([
+  1, 2, 3,
+  0, 0, 0,
+  0,
+  Math.log(2), Math.log(3), Math.log(4),
+  1, 0, 0, 0,
+]);
+const plyBytes = new Uint8Array(plyHeaderBytes.byteLength + plyRecord.byteLength);
+plyBytes.set(plyHeaderBytes, 0);
+plyBytes.set(new Uint8Array(plyRecord.buffer), plyHeaderBytes.byteLength);
+const parsedPly = parseGaussianSplatBuffer(plyBytes.buffer);
+assert.equal(parsedPly.format, "ply");
+assert.equal(parsedPly.count, 1);
+assert.deepEqual(Array.from(parsedPly.data.slice(0, 3)), [1, 2, 3]);
+assert.ok(Math.abs(parsedPly.data[3] - 0.5) < 1e-6);
+assert.ok(Math.abs(parsedPly.data[4] - 2) < 1e-6);
+assert.ok(Math.abs(parsedPly.data[5] - 3) < 1e-6);
+assert.ok(Math.abs(parsedPly.data[6] - 4) < 1e-6);
+assert.ok(Math.abs(parsedPly.data[8] - 0.5) < 1e-6);
+assert.deepEqual(Array.from(parsedPly.data.slice(12, 16)), [0, 0, 0, 1]);
+assert.deepEqual(parsedPly.boundsMin, [1, 2, 3]);
+assert.deepEqual(parsedPly.boundsMax, [1, 2, 3]);
+
+const lumaHeader = [
+  "ply",
+  "format binary_little_endian 1.0",
+  "element vertex 1",
+  "property ushort x",
+  "property ushort y",
+  "property ushort z",
+  "property ushort f_dc_0",
+  "property ushort f_dc_1",
+  "property ushort f_dc_2",
+  "property uchar opacity",
+  "property ushort scale_0",
+  "property ushort scale_1",
+  "property ushort scale_2",
+  "property uchar rot_0",
+  "property uchar rot_1",
+  "property uchar rot_2",
+  "property uchar rot_3",
+  "end_header",
+  "",
+].join("\n");
+const lumaHeaderBytes = new TextEncoder().encode(lumaHeader);
+const lumaRecord = new ArrayBuffer(23);
+const lumaView = new DataView(lumaRecord);
+let lo = 0;
+for (const code of [32768, 32768, 32768, 0, 0, 0]) {
+  lumaView.setUint16(lo, code, true);
+  lo += 2;
+}
+lumaView.setUint8(lo++, 0);
+for (const code of [0, 0, 0]) {
+  lumaView.setUint16(lo, code, true);
+  lo += 2;
+}
+lumaView.setUint8(lo++, 255);
+lumaView.setUint8(lo++, 0);
+lumaView.setUint8(lo++, 0);
+lumaView.setUint8(lo++, 0);
+
+const lumaBytes = new Uint8Array(
+  lumaHeaderBytes.byteLength + lumaRecord.byteLength
+);
+lumaBytes.set(lumaHeaderBytes, 0);
+lumaBytes.set(new Uint8Array(lumaRecord), lumaHeaderBytes.byteLength);
+
+assert.throws(
+  () => parseGaussianSplatBuffer(lumaBytes.buffer),
+  /Quantized Gaussian PLY requires Luma/
+);
+
+const lumaMeta = {
+  gaussians: {
+    bounds: {
+      xyz_min: [0, 10, 20],
+      xyz_max: [2, 12, 22],
+      f_dc_min: [0, 0, 0],
+      f_dc_max: [0, 0, 0],
+      opacity_min: [0],
+      opacity_max: [0],
+      scale_min: [Math.log(2), Math.log(3), Math.log(4)],
+      scale_max: [Math.log(2), Math.log(3), Math.log(4)],
+      rotation_min: [0, 0, 0, 0],
+      rotation_max: [1, 1, 1, 1],
+    },
+  },
+};
+const parsedLuma = parseGaussianSplatBuffer(
+  lumaBytes.buffer,
+  { lumaMeta }
+);
+assert.equal(parsedLuma.count, 1);
+assert.ok(Math.abs(parsedLuma.data[0] - (32768 / 65535 * 2)) < 1e-5);
+assert.ok(Math.abs(parsedLuma.data[1] - (10 + 32768 / 65535 * 2)) < 1e-5);
+assert.ok(Math.abs(parsedLuma.data[2] - (20 + 32768 / 65535 * 2)) < 1e-5);
+assert.ok(Math.abs(parsedLuma.data[3] - 0.5) < 1e-6);
+assert.ok(Math.abs(parsedLuma.data[4] - 2) < 1e-6);
+assert.ok(Math.abs(parsedLuma.data[5] - 3) < 1e-6);
+assert.ok(Math.abs(parsedLuma.data[6] - 4) < 1e-6);
+assert.ok(Math.abs(parsedLuma.data[8] - 0.5) < 1e-6);
+assert.deepEqual(Array.from(parsedLuma.data.slice(12, 16)), [0, 0, 0, 1]);
+
+assert.match(splatShader, /fn worldCenter/);
+assert.match(splatShader, /fn worldAxis/);
+assert.match(splatShader, /fn overlapsBounds/);
+assert.match(splatShader, /fn insideBounds/);
+assert.match(splatShader, /fn voxelizeMain/);
+assert.match(splatShader, /modelScale/);
+assert.match(splatShader, /rotation: vec4<f32>/);
+assert.match(splatShader, /splatOrder/);
+assert.match(splatShader, /struct ProjectedSplat/);
+assert.match(splatShader, /fn projectMain/);
+assert.match(splatShader, /projectedWrite/);
+assert.match(splatShader, /projectedRead/);
+const vertexStart = splatShader.indexOf("@vertex");
+const fragmentStart = splatShader.indexOf("@fragment", vertexStart);
+assert.ok(vertexStart >= 0 && fragmentStart > vertexStart);
+const vertexSection = splatShader.slice(vertexStart, fragmentStart);
+assert.doesNotMatch(vertexSection, /worldAxis\(/);
+assert.doesNotMatch(vertexSection, /rotateQuaternion\(/);
+assert.match(vertexSection, /projectedRead\[instanceIndex\]/);
+assert.doesNotMatch(vertexSection, /splatOrder\[instanceIndex\]/);
+assert.match(splatShader, /worldToGaussianNormalized/);
+assert.match(splatShader, /outputResolutionVoxel/);
+assert.match(splatShader, /const VOXEL_DIM: u32 = 128u/);
+assert.match(fieldShader, /const SPLAT_VOXEL_DIM: u32 = 128u/);
+assert.match(sortWorker, /BIN_COUNT = 16384/);
+assert.match(sortWorker, /for \(let bin = BIN_COUNT - 1; bin >= 0; bin--\)/);
+assert.match(sortWorker, /type === "geometry"/);
+assert.match(sortWorker, /candidateWorld/);
+assert.match(sortWorker, /candidateSource/);
+assert.match(sortWorker, /visibleScratch/);
+assert.match(sortWorker, /staticRebuilt/);
+assert.match(sortWorker, /message\.type === "recycle"/);
+assert.match(sortWorker, /recycledOrderBuffer/);
+assert.match(sortWorker, /visibleCount/);
+assert.match(sortWorker, /peakAlpha < alphaCutoff/);
+assert.match(sortWorker, /cullToEncoding/);
+assert.match(sortWorker, /order\[offsets\[bin\]\+\+\] = candidateSource\[candidate\]/);
+const projectStart = splatShader.indexOf("fn projectMain");
+const projectEnd = splatShader.indexOf("@vertex", projectStart);
+assert.ok(projectStart >= 0 && projectEnd > projectStart);
+const projectSection = splatShader.slice(projectStart, projectEnd);
+assert.doesNotMatch(projectSection, /overlapsBounds\(/);
+assert.match(projectSection, /!insideBounds\(center\)/);
+assert.match(splatShader, /@group\(0\) @binding\(5\) var fieldDepthTexture/);
+assert.match(splatShader, /fieldViewDepth/);
+const splatFragmentStart = splatShader.indexOf("fn fragmentMain");
+const splatFragmentEnd = splatShader.indexOf("const VOXEL_DIM", splatFragmentStart);
+assert.ok(splatFragmentStart >= 0 && splatFragmentEnd > splatFragmentStart);
+const splatFragmentSection = splatShader.slice(splatFragmentStart, splatFragmentEnd);
+assert.doesNotMatch(splatFragmentSection, /insideBounds\(world\)/);
+assert.doesNotMatch(splatFragmentSection, /cameraRight/);
+assert.doesNotMatch(splatFragmentSection, /cameraUp/);
+assert.doesNotMatch(splatFragmentSection, /length\(rayVector\)/);
+assert.match(fieldShader, /hit\.distance \* rayForward/);
+assert.match(splatShader, /splatUniforms\.translation\.w > 0\.5/);
+assert.match(splatShader, /splatUniforms\.modelScale\.w > 0\.5/);
+assert.match(splatShader, /!insideBounds\(center\)/);
+assert.match(splatShader, /contributionCutoff = 0\.0015/);
+assert.match(splatShader, /let supportRadius = clamp/);
+assert.match(fieldShader, /@group\(0\) @binding\(34\) var fieldDepthTexture/);
+assert.match(fieldShader, /textureStore\(\s*fieldDepthTexture/);
+
+assert.match(fieldShader, /@group\(0\) @binding\(33\) var<storage, read> splatVoxelSource/);
+assert.match(fieldShader, /fn splatVoxelDistance/);
+assert.match(fieldShader, /sourceControl: vec4<u32>/);
+assert.match(fieldShader, /let fieldEnabled = config\.sourceControl\.y != 0u/);
+assert.match(fieldShader, /let gaussianEnabled = splatVoxelEnabled\(\)/);
+assert.match(fieldShader, /splatVoxelEnabled\(\)/);
+assert.match(fieldShader, /!fieldEnabled && !gaussianEnabled/);
+assert.match(fieldShader, /if \(!fieldEnabled\) \{/);
+assert.match(fieldShader, /config\.sourceControl\.x != 0u/);
+assert.match(fieldShader, /fn voxelSourceSample/);
+assert.match(fieldShader, /return sampleMake\(1e6, 1e6, 1e6, 0u\)/);
+assert.match(fieldShader, /if \(fieldEnabled && !gaussianEnabled\) \{\s*return mapScene\(p\);/);
+assert.doesNotMatch(fieldShader, /return opUnion\(mapScene\(p\), splatSample\)/);
+assert.match(fieldShader, /struct SplatVoxelSample/);
+assert.match(fieldShader, /support: f32/);
+assert.match(fieldShader, /values\[corner\] < 5e5/);
+assert.match(fieldShader, /weightedDistance \/ support/);
+assert.match(fieldShader, /let fieldSample = mapScene\(p\)/);
+assert.match(fieldShader, /let fieldSurfaceProximity = max/);
+assert.match(fieldShader, /fieldSample\.lowerBound/);
+assert.match(fieldShader, /let gaussianSurfaceProximity = abs\(splatDistance\)/);
+assert.match(fieldShader, /let localMargin =/);
+assert.match(fieldShader, /fieldSurfaceProximity <=/);
+assert.match(fieldShader, /gaussianSurfaceProximity \+ localMargin/);
+assert.match(fieldShader, /return opUnion\(fieldSample, splatSample\)/);
+const dualSourceStart = fieldShader.indexOf("let fieldSample = mapScene(p);");
+const dualSourceEnd = fieldShader.indexOf("fn pixelFootprint", dualSourceStart);
+assert.ok(dualSourceStart >= 0 && dualSourceEnd > dualSourceStart);
+const dualSourceBlock = fieldShader.slice(dualSourceStart, dualSourceEnd);
+assert.doesNotMatch(
+  dualSourceBlock,
+  /if \(gaussian\.support > 1e-6\) \{\s*return splatSample;/
+);
+assert.match(fieldShader, /voxelSourceSample\(childCenter\)/);
+assert.match(fieldShader, /voxelSourceSample\(grandchildCenter\)/);
+
+assert.match(voxelHost, /splatVoxelSourceBuffer/);
+assert.match(voxelHost, /binding: 33/);
+assert.match(voxelHost, /createRenderBindGroup\(outputView, depthView\)/);
+assert.match(voxelHost, /binding: 34/);
+assert.match(voxelHost, /get volumeMin\(\)/);
+assert.match(voxelHost, /get volumeMax\(\)/);
+
+const splatVoxelizeIndex = mainHost.indexOf('name: "splat-voxelize"');
+const voxelizeIndex = mainHost.indexOf('name: "voxelize"');
+const fieldIndex = mainHost.indexOf('name: "field"');
+const splatRenderIndex = mainHost.indexOf('name: "splat-render"');
+assert.ok(splatVoxelizeIndex >= 0 && splatVoxelizeIndex < voxelizeIndex);
+assert.ok(voxelizeIndex < fieldIndex);
+assert.ok(fieldIndex < splatRenderIndex);
+
+assert.match(mainHost, /boundsMin: voxelSystem\.volumeMin/);
+assert.match(mainHost, /boundsMax: voxelSystem\.volumeMax/);
+assert.match(mainHost, /splatTranslation/);
+assert.match(mainHost, /splatRotation/);
+assert.match(mainHost, /splatScale/);
+assert.match(mainHost, /splatRenderScale/);
+assert.match(mainHost, /splatDepthOcclusionEnabled/);
+assert.match(mainHost, /splatCullToEncodingEnabled/);
+assert.match(mainHost, /actionField\("remote source", "loadSplatUrl", "Load URL"\)/);
+assert.match(mainHost, /actionField\("local source", "loadSplatFile", "Load File\.\.\."\)/);
+assert.match(mainHost, /function loadSplatUrlFromControls/);
+assert.match(mainHost, /function loadLocalSplatFile/);
+assert.match(mainHost, /splatFilePicker\.click\(\)/);
+assert.match(mainHost, /fieldRenderEnabled/);
+assert.match(mainHost, /fieldVoxelizeEnabled/);
+assert.match(mainHost, /spec\.key === "fieldVoxelizeEnabled"/);
+assert.match(mainHost, /spec\.key === "splatVoxelizeEnabled"/);
+assert.match(mainHost, /voxelSystem\.requestRebuild\(\)/);
+assert.match(mainHost, /name: "source data"/);
+assert.match(mainHost, /subgroup\("implicit function"/);
+assert.match(mainHost, /subgroup\("gaussian splat"/);
+assert.ok(mainHost.includes('subgroup("render"'));
+assert.ok(mainHost.includes('subgroup("encode"'));
+assert.doesNotMatch(mainHost, /name: "encode"/);
+assert.match(mainHost, /migrateV27ToV28/);
+assert.match(mainHost, /splatVoxelIsoAlpha/);
+assert.match(mainHost, /migrateV26ToV27/);
+assert.match(mainHost, /fitSplatToVoxelVolume/);
+assert.match(mainHost, /Field Depth/);
+assert.match(mainHost, /setFieldDepthView/);
+assert.match(mainHost, /splatSystem\.sortMilliseconds/);
+assert.match(mainHost, /field\("sort hz", "splatSortHz"/);
+assert.match(mainHost, /sortHz: cpuInput\.splatSortHz/);
+assert.match(mainHost, /migrateV29ToV30/);
+assert.match(splatHost, /positionStep = volumeSpan \* 0\.25/);
+assert.match(splatHost, /frustumMargin: 2\.25/);
+assert.match(splatHost, /depthGuard: volumeSpan \* 0\.35/);
+assert.match(sortWorker, /depth <= -depthGuard/);
+assert.match(splatHost, /minSortInterval = 1000 \/ Math\.min\(Math\.max\(sortHz \?\? 30, 1\), 120\)/);
+assert.match(mainHost, /readOnly: true, text: true/);
+assert.match(mainHost, /endsWith\("\.ply"\)/);
+assert.match(mainHost, /voxelSystem\.requestRebuild\(\)/);
+
+console.log("Fox Gaussian splat render/voxel integration tests passed");

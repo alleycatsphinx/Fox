@@ -1,0 +1,1255 @@
+const SPLAT_RECORD_BYTES = 32;
+const GPU_RECORD_FLOATS = 16;
+const GPU_RECORD_BYTES = GPU_RECORD_FLOATS * 4;
+const PROJECTED_RECORD_BYTES = 3 * 16;
+const UNIFORM_BYTES = 11 * 16;
+const VOXEL_DIM = 128;
+const VOXEL_COUNT = VOXEL_DIM ** 3;
+
+function normalizeQuaternion(q) {
+  const length = Math.hypot(q[0], q[1], q[2], q[3]);
+  if (!Number.isFinite(length) || length < 1e-8) {
+    return [0, 0, 0, 1];
+  }
+  return q.map((v) => v / length);
+}
+
+const SH_C0 = 0.28209479177387814;
+
+function clamp01(v) {
+  return Math.min(Math.max(v, 0), 1);
+}
+
+function sigmoid(v) {
+  if (v >= 0) return 1 / (1 + Math.exp(-v));
+  const e = Math.exp(v);
+  return e / (1 + e);
+}
+
+function orderedFloatBits(value) {
+  const f32 = new Float32Array([value]);
+  const u32 = new Uint32Array(f32.buffer)[0];
+  return value >= 0 ? (u32 ^ 0x80000000) >>> 0 : (~u32) >>> 0;
+}
+
+function depthRangeForBounds(cameraPosition, cameraForward, boundsMin, boundsMax) {
+  let minDepth = Infinity;
+  let maxDepth = -Infinity;
+  for (let mask = 0; mask < 8; mask++) {
+    const x = (mask & 1) ? boundsMax[0] : boundsMin[0];
+    const y = (mask & 2) ? boundsMax[1] : boundsMin[1];
+    const z = (mask & 4) ? boundsMax[2] : boundsMin[2];
+    const depth =
+      (x - cameraPosition[0]) * cameraForward[0] +
+      (y - cameraPosition[1]) * cameraForward[1] +
+      (z - cameraPosition[2]) * cameraForward[2];
+    minDepth = Math.min(minDepth, depth);
+    maxDepth = Math.max(maxDepth, depth);
+  }
+  const pad = Math.max((maxDepth - minDepth) * 0.05, 1e-4);
+  return [minDepth - pad, maxDepth + pad];
+}
+
+const PLY_TYPES = Object.freeze({
+  char: [1, "getInt8"],
+  int8: [1, "getInt8"],
+  uchar: [1, "getUint8"],
+  uint8: [1, "getUint8"],
+  short: [2, "getInt16"],
+  int16: [2, "getInt16"],
+  ushort: [2, "getUint16"],
+  uint16: [2, "getUint16"],
+  int: [4, "getInt32"],
+  int32: [4, "getInt32"],
+  uint: [4, "getUint32"],
+  uint32: [4, "getUint32"],
+  float: [4, "getFloat32"],
+  float32: [4, "getFloat32"],
+  double: [8, "getFloat64"],
+  float64: [8, "getFloat64"],
+});
+
+function readPlyScalar(view, offset, property) {
+  const [size, getter] = PLY_TYPES[property.type];
+  return size === 1
+    ? view[getter](offset)
+    : view[getter](offset, true);
+}
+
+function parsePlyBuffer(buffer, options = {}) {
+  const bytes = new Uint8Array(buffer);
+  const headerProbeBytes = Math.min(bytes.byteLength, 1024 * 1024);
+  const headerProbe = new TextDecoder("ascii").decode(
+    bytes.subarray(0, headerProbeBytes)
+  );
+  if (!headerProbe.startsWith("ply")) {
+    throw new Error("PLY header missing");
+  }
+  const endMarker = headerProbe.indexOf("end_header");
+  if (endMarker < 0) {
+    throw new Error("PLY header exceeds 1 MiB or is missing end_header");
+  }
+  const dataOffset = headerProbe.indexOf("\n", endMarker);
+  if (dataOffset < 0) {
+    throw new Error("PLY header is not newline terminated");
+  }
+
+  const header = headerProbe.slice(0, dataOffset + 1);
+  const lines = header.split(/\r?\n/);
+  const formatLine = lines.find((line) => line.startsWith("format "));
+  if (!formatLine?.includes("binary_little_endian")) {
+    throw new Error(
+      "Unsupported PLY format: Fox currently expects binary_little_endian"
+    );
+  }
+
+  let vertexCount = 0;
+  let inVertex = false;
+  let stride = 0;
+  const properties = [];
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("comment ") || line.startsWith("obj_info ")) {
+      continue;
+    }
+    const parts = line.split(/\s+/);
+    if (parts[0] === "element") {
+      inVertex = parts[1] === "vertex";
+      if (inVertex) vertexCount = Number(parts[2]);
+      continue;
+    }
+    if (!inVertex || parts[0] !== "property") continue;
+    if (parts[1] === "list") {
+      throw new Error("Unsupported PLY vertex list property");
+    }
+    const type = parts[1].toLowerCase();
+    const layout = PLY_TYPES[type];
+    if (!layout) throw new Error("Unsupported PLY scalar type: " + type);
+    properties.push({ name: parts[2], type, offset: stride });
+    stride += layout[0];
+  }
+
+  if (!Number.isInteger(vertexCount) || vertexCount < 0) {
+    throw new Error("Invalid PLY vertex count");
+  }
+  if (!stride && vertexCount) {
+    throw new Error("PLY vertex element has no scalar properties");
+  }
+  const payloadOffset = dataOffset + 1;
+  const requiredBytes = payloadOffset + vertexCount * stride;
+  if (requiredBytes > buffer.byteLength) {
+    throw new Error(
+      "Truncated PLY payload: need " + requiredBytes +
+      " bytes, got " + buffer.byteLength
+    );
+  }
+
+  const byName = new Map(properties.map((property) => [property.name, property]));
+  const lumaMeta = options.lumaMeta ?? null;
+  const lumaBounds = lumaMeta?.gaussians?.bounds ?? null;
+
+  const quantizedGaussian =
+    ["x", "scale_0", "rot_0"].every((name) => {
+      const property = byName.get(name);
+      return property &&
+        ["ushort", "uint16", "uchar", "uint8"].includes(property.type);
+    });
+  if (quantizedGaussian && !lumaBounds) {
+    throw new Error(
+      "Quantized Gaussian PLY requires Luma gs_point_cloud_meta metadata"
+    );
+  }
+
+  const required = [
+    "x", "y", "z", "scale_0", "scale_1", "scale_2",
+    "rot_0", "rot_1", "rot_2", "rot_3",
+  ];
+  for (const name of required) {
+    if (!byName.has(name)) {
+      throw new Error("PLY Gaussian property missing: " + name);
+    }
+  }
+
+  const view = new DataView(buffer);
+  const out = new Float32Array(vertexCount * GPU_RECORD_FLOATS);
+
+  const lumaQuantization = (name, property) => {
+    if (!lumaBounds || !property) return null;
+    let minValues;
+    let maxValues;
+    let axis = 0;
+
+    if (name === "x" || name === "y" || name === "z") {
+      minValues = lumaBounds.xyz_min;
+      maxValues = lumaBounds.xyz_max;
+      axis = name === "x" ? 0 : name === "y" ? 1 : 2;
+    } else {
+      let match = /^f_dc_(\d+)$/.exec(name);
+      if (match) {
+        minValues = lumaBounds.f_dc_min;
+        maxValues = lumaBounds.f_dc_max;
+        axis = Number(match[1]);
+      } else if (name === "opacity") {
+        minValues = lumaBounds.opacity_min;
+        maxValues = lumaBounds.opacity_max;
+        axis = 0;
+      } else {
+        match = /^scale_(\d+)$/.exec(name);
+        if (match) {
+          minValues = lumaBounds.scale_min;
+          maxValues = lumaBounds.scale_max;
+          axis = Number(match[1]);
+        } else {
+          match = /^rot_(\d+)$/.exec(name);
+          if (match) {
+            minValues = lumaBounds.rotation_min;
+            maxValues = lumaBounds.rotation_max;
+            axis = Number(match[1]);
+          }
+        }
+      }
+    }
+
+    if (
+      !Array.isArray(minValues) ||
+      !Array.isArray(maxValues) ||
+      !Number.isFinite(minValues[axis]) ||
+      !Number.isFinite(maxValues[axis])
+    ) {
+      return null;
+    }
+
+    const codeMax =
+      property.type === "ushort" || property.type === "uint16"
+        ? 65535
+        : property.type === "uchar" || property.type === "uint8"
+          ? 255
+          : null;
+    if (!codeMax) return null;
+
+    return {
+      min: minValues[axis],
+      max: maxValues[axis],
+      codeMax,
+    };
+  };
+
+  const value = (base, name, fallback = 0) => {
+    const property = byName.get(name);
+    if (!property) return fallback;
+    const raw = readPlyScalar(view, base + property.offset, property);
+    const quantization = lumaQuantization(name, property);
+    if (!quantization) return raw;
+    const t = raw / quantization.codeMax;
+    return quantization.min +
+      (quantization.max - quantization.min) * t;
+  };
+  const hasDc = ["f_dc_0", "f_dc_1", "f_dc_2"].every((name) => byName.has(name));
+  const hasRgb = ["red", "green", "blue"].every((name) => byName.has(name));
+  const colorValue = (base, name) => {
+    const property = byName.get(name);
+    if (!property) return 1;
+    const v = readPlyScalar(view, base + property.offset, property);
+    return property.type.includes("char") || property.type.includes("int8")
+      ? clamp01(v / 255)
+      : clamp01(v > 1 ? v / 255 : v);
+  };
+
+  for (let i = 0; i < vertexCount; i++) {
+    const source = payloadOffset + i * stride;
+    const target = i * GPU_RECORD_FLOATS;
+
+    out[target + 0] = value(source, "x");
+    out[target + 1] = value(source, "y");
+    out[target + 2] = value(source, "z");
+    out[target + 3] = byName.has("opacity")
+      ? sigmoid(value(source, "opacity"))
+      : byName.has("alpha")
+        ? colorValue(source, "alpha")
+        : 1;
+
+    out[target + 4] = Math.max(Math.exp(Math.min(value(source, "scale_0"), 20)), 1e-6);
+    out[target + 5] = Math.max(Math.exp(Math.min(value(source, "scale_1"), 20)), 1e-6);
+    out[target + 6] = Math.max(Math.exp(Math.min(value(source, "scale_2"), 20)), 1e-6);
+    out[target + 7] = 0;
+
+    if (hasDc) {
+      out[target + 8] = clamp01(0.5 + SH_C0 * value(source, "f_dc_0"));
+      out[target + 9] = clamp01(0.5 + SH_C0 * value(source, "f_dc_1"));
+      out[target + 10] = clamp01(0.5 + SH_C0 * value(source, "f_dc_2"));
+    } else if (hasRgb) {
+      out[target + 8] = colorValue(source, "red");
+      out[target + 9] = colorValue(source, "green");
+      out[target + 10] = colorValue(source, "blue");
+    } else {
+      out[target + 8] = 1;
+      out[target + 9] = 1;
+      out[target + 10] = 1;
+    }
+    out[target + 11] = 1;
+
+    // Graphdeco/Luma PLY convention is rot_0=w, rot_1=x, rot_2=y, rot_3=z.
+    const q = normalizeQuaternion([
+      value(source, "rot_1"),
+      value(source, "rot_2"),
+      value(source, "rot_3"),
+      value(source, "rot_0"),
+    ]);
+    out[target + 12] = q[0];
+    out[target + 13] = q[1];
+    out[target + 14] = q[2];
+    out[target + 15] = q[3];
+  }
+
+  return { count: vertexCount, data: out, format: "ply" };
+}
+
+function computeCenterBounds(parsed) {
+  if (!parsed.count) {
+    return { ...parsed, boundsMin: [0, 0, 0], boundsMax: [0, 0, 0] };
+  }
+  const min = [Infinity, Infinity, Infinity];
+  const max = [-Infinity, -Infinity, -Infinity];
+  for (let i = 0; i < parsed.count; i++) {
+    const offset = i * GPU_RECORD_FLOATS;
+    for (let axis = 0; axis < 3; axis++) {
+      const value = parsed.data[offset + axis];
+      if (!Number.isFinite(value)) continue;
+      min[axis] = Math.min(min[axis], value);
+      max[axis] = Math.max(max[axis], value);
+    }
+  }
+  for (let axis = 0; axis < 3; axis++) {
+    if (!Number.isFinite(min[axis]) || !Number.isFinite(max[axis])) {
+      min[axis] = 0;
+      max[axis] = 0;
+    }
+  }
+  return { ...parsed, boundsMin: min, boundsMax: max };
+}
+
+export function parseGaussianSplatBuffer(buffer, options = {}) {
+  const bytes = new Uint8Array(buffer, 0, Math.min(buffer.byteLength, 4));
+  const isPly =
+    bytes.length >= 3 &&
+    bytes[0] === 0x70 &&
+    bytes[1] === 0x6c &&
+    bytes[2] === 0x79;
+  return computeCenterBounds(
+    isPly
+      ? parsePlyBuffer(buffer, options)
+      : { ...parseSplatBuffer(buffer), format: "splat" }
+  );
+}
+
+function parseSplatBuffer(buffer) {
+  if (buffer.byteLength % SPLAT_RECORD_BYTES !== 0) {
+    throw new Error(
+      "Unsupported .splat payload: expected 32-byte records, got " +
+      buffer.byteLength + " bytes"
+    );
+  }
+  const count = buffer.byteLength / SPLAT_RECORD_BYTES;
+  const view = new DataView(buffer);
+  const out = new Float32Array(count * GPU_RECORD_FLOATS);
+  for (let i = 0; i < count; i++) {
+    const source = i * SPLAT_RECORD_BYTES;
+    const target = i * GPU_RECORD_FLOATS;
+    out[target + 0] = view.getFloat32(source + 0, true);
+    out[target + 1] = view.getFloat32(source + 4, true);
+    out[target + 2] = view.getFloat32(source + 8, true);
+    out[target + 3] = view.getUint8(source + 27) / 255;
+
+    out[target + 4] = Math.max(view.getFloat32(source + 12, true), 1e-6);
+    out[target + 5] = Math.max(view.getFloat32(source + 16, true), 1e-6);
+    out[target + 6] = Math.max(view.getFloat32(source + 20, true), 1e-6);
+    out[target + 7] = 0;
+
+    out[target + 8] = view.getUint8(source + 24) / 255;
+    out[target + 9] = view.getUint8(source + 25) / 255;
+    out[target + 10] = view.getUint8(source + 26) / 255;
+    out[target + 11] = 1;
+
+    const w = (view.getUint8(source + 28) - 128) / 128;
+    const x = (view.getUint8(source + 29) - 128) / 128;
+    const y = (view.getUint8(source + 30) - 128) / 128;
+    const z = (view.getUint8(source + 31) - 128) / 128;
+    const q = normalizeQuaternion([x, y, z, w]);
+    out[target + 12] = q[0];
+    out[target + 13] = q[1];
+    out[target + 14] = q[2];
+    out[target + 15] = q[3];
+  }
+  return { count, data: out };
+}
+
+export async function createGaussianSplatSystem(device, activeCameraBuffer) {
+  const [shaderCode, compositeCode] = await Promise.all([
+    fetch("./src/shaders/splat.wgsl?v=20261011-29").then((response) => {
+      if (!response.ok) throw new Error("splat.wgsl: " + response.status);
+      return response.text();
+    }),
+    fetch("./src/shaders/splat-composite.wgsl?v=20261009-14").then((response) => {
+      if (!response.ok) throw new Error("splat-composite.wgsl: " + response.status);
+      return response.text();
+    }),
+  ]);
+  const module = device.createShaderModule({
+    label: "Fox Gaussian Splats",
+    code: shaderCode,
+  });
+  const compositeModule = device.createShaderModule({
+    label: "Fox Gaussian Splat Composite",
+    code: compositeCode,
+  });
+  for (const [label, shaderModule] of [
+    ["Fox Splat", module],
+    ["Fox Splat Composite", compositeModule],
+  ]) {
+    if (!shaderModule.getCompilationInfo) continue;
+    const info = await shaderModule.getCompilationInfo();
+    const errors = info.messages.filter((message) => message.type === "error");
+    if (errors.length) {
+      throw new Error(
+        errors.map((message) =>
+          label + ":" + message.lineNum + ":" + message.linePos + " " +
+          message.message
+        ).join("\n")
+      );
+    }
+  }
+
+  const uniformBuffer = device.createBuffer({
+    label: "Splat / Uniforms",
+    size: UNIFORM_BYTES,
+    usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+  });
+  let splatBuffer = device.createBuffer({
+    label: "Splat / Empty",
+    size: GPU_RECORD_BYTES,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+  });
+  let orderBuffer = device.createBuffer({
+    label: "Splat / Empty Order",
+    size: 4,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+  });
+  device.queue.writeBuffer(orderBuffer, 0, new Uint32Array([0]));
+
+  let projectedBuffer = device.createBuffer({
+    label: "Splat / Empty Projected",
+    size: PROJECTED_RECORD_BYTES,
+    usage: GPUBufferUsage.STORAGE,
+  });
+
+  const sortWorker = new Worker(
+    "./src/splat-sort-worker.js?v=20261011-26",
+    { name: "Fox Splat Depth Sort" }
+  );
+  let sortGeneration = 0;
+  let sortSequence = 0;
+  let sortBusy = false;
+  let lastSortKey = "";
+  let lastSortMilliseconds = 0;
+  let lastSortRequestTime = -Infinity;
+  let visibleCount = 0;
+  let projectionDirty = true;
+  let lastProjectionKey = "";
+
+  const voxelBuffer = device.createBuffer({
+    label: "Splat / Voxel Field 128^3",
+    size: (VOXEL_COUNT + 1) * 4,
+    usage:
+      GPUBufferUsage.STORAGE |
+      GPUBufferUsage.COPY_SRC |
+      GPUBufferUsage.COPY_DST,
+  });
+  const opticalDepthBuffer = device.createBuffer({
+    label: "Splat / Optical Depth 128^3",
+    size: VOXEL_COUNT * 4,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+  });
+  const sentinelBits = orderedFloatBits(1e6);
+  const initialVoxelBits = new Uint32Array(VOXEL_COUNT + 1);
+  initialVoxelBits.fill(sentinelBits, 0, VOXEL_COUNT);
+  initialVoxelBits[VOXEL_COUNT] = 0;
+  device.queue.writeBuffer(voxelBuffer, 0, initialVoxelBits);
+
+  const projectPipeline = device.createComputePipeline({
+    label: "Splat / Project Once",
+    layout: "auto",
+    compute: { module, entryPoint: "projectMain" },
+  });
+
+  const renderPipeline = device.createRenderPipeline({
+    label: "Splat / Sorted Alpha",
+    layout: "auto",
+    vertex: { module, entryPoint: "vertexMain" },
+    fragment: {
+      module,
+      entryPoint: "fragmentMain",
+      targets: [{
+        format: "rgba8unorm",
+        blend: {
+          color: {
+            srcFactor: "src-alpha",
+            dstFactor: "one-minus-src-alpha",
+            operation: "add",
+          },
+          alpha: {
+            srcFactor: "one",
+            dstFactor: "one-minus-src-alpha",
+            operation: "add",
+          },
+        },
+        writeMask: GPUColorWrite.ALL,
+      }],
+    },
+    primitive: {
+      topology: "triangle-strip",
+      cullMode: "none",
+    },
+  });
+  const compositeSampler = device.createSampler({
+    label: "Splat / Composite Sampler",
+    magFilter: "linear",
+    minFilter: "linear",
+  });
+
+  const compositePipeline = device.createRenderPipeline({
+    label: "Splat / Composite",
+    layout: "auto",
+    vertex: { module: compositeModule, entryPoint: "vertexMain" },
+    fragment: {
+      module: compositeModule,
+      entryPoint: "fragmentMain",
+      targets: [{
+        format: "rgba8unorm",
+        blend: {
+          color: {
+            srcFactor: "one",
+            dstFactor: "one-minus-src-alpha",
+            operation: "add",
+          },
+          alpha: {
+            srcFactor: "one",
+            dstFactor: "one-minus-src-alpha",
+            operation: "add",
+          },
+        },
+      }],
+    },
+    primitive: { topology: "triangle-list" },
+  });
+  const clearPipeline = device.createComputePipeline({
+    label: "Splat / Clear Voxel Field",
+    layout: "auto",
+    compute: { module, entryPoint: "voxelClearMain" },
+  });
+  const voxelizePipeline = device.createComputePipeline({
+    label: "Splat / Accumulate Optical Depth",
+    layout: "auto",
+    compute: { module, entryPoint: "voxelizeMain" },
+  });
+  const voxelFinalizePipeline = device.createComputePipeline({
+    label: "Splat / Reconstruct Signed Distance",
+    layout: "auto",
+    compute: { module, entryPoint: "voxelFinalizeMain" },
+  });
+
+  let count = 0;
+  let projectBindGroup = null;
+  let renderBindGroup = null;
+  let fieldDepthView = null;
+  let clearBindGroup = null;
+  let voxelizeBindGroup = null;
+  let voxelFinalizeBindGroup = null;
+  let accumulationTexture = null;
+  let accumulationView = null;
+  let compositeBindGroup = null;
+  let accumulationWidth = 0;
+  let accumulationHeight = 0;
+  let sourceUrl = "";
+  let sourceBoundsMin = [0, 0, 0];
+  let sourceBoundsMax = [0, 0, 0];
+  let voxelDirty = false;
+  let voxelSourceEnabled = false;
+  let lastTransformKey = "";
+
+  function rebuildBindGroups() {
+    projectBindGroup = device.createBindGroup({
+      label: "Splat / Projection Bind Group",
+      layout: projectPipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: uniformBuffer } },
+        { binding: 1, resource: { buffer: splatBuffer } },
+        { binding: 3, resource: { buffer: orderBuffer } },
+        { binding: 6, resource: { buffer: projectedBuffer } },
+        { binding: 8, resource: { buffer: activeCameraBuffer } },
+      ],
+    });
+    renderBindGroup = fieldDepthView
+      ? device.createBindGroup({
+          label: "Splat / Render Bind Group",
+          layout: renderPipeline.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: uniformBuffer } },
+            { binding: 5, resource: fieldDepthView },
+            { binding: 7, resource: { buffer: projectedBuffer } },
+          ],
+        })
+      : null;
+    clearBindGroup = device.createBindGroup({
+      label: "Splat / Clear Bind Group",
+      layout: clearPipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 2, resource: { buffer: voxelBuffer } },
+        { binding: 4, resource: { buffer: opticalDepthBuffer } },
+      ],
+    });
+    voxelizeBindGroup = device.createBindGroup({
+      label: "Splat / Optical Accumulation Bind Group",
+      layout: voxelizePipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: uniformBuffer } },
+        { binding: 1, resource: { buffer: splatBuffer } },
+        { binding: 4, resource: { buffer: opticalDepthBuffer } },
+      ],
+    });
+    voxelFinalizeBindGroup = device.createBindGroup({
+      label: "Splat / Distance Reconstruction Bind Group",
+      layout: voxelFinalizePipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: uniformBuffer } },
+        { binding: 2, resource: { buffer: voxelBuffer } },
+        { binding: 4, resource: { buffer: opticalDepthBuffer } },
+      ],
+    });
+  }
+  rebuildBindGroups();
+
+  function ensureAccumulationTarget(width, height) {
+    const nextWidth = Math.max(1, Math.floor(width));
+    const nextHeight = Math.max(1, Math.floor(height));
+    if (
+      accumulationTexture &&
+      nextWidth === accumulationWidth &&
+      nextHeight === accumulationHeight
+    ) {
+      return;
+    }
+
+    accumulationTexture?.destroy();
+    accumulationWidth = nextWidth;
+    accumulationHeight = nextHeight;
+    accumulationTexture = device.createTexture({
+      label: "Splat / Sorted Render Target",
+      size: [nextWidth, nextHeight],
+      format: "rgba8unorm",
+      usage:
+        GPUTextureUsage.RENDER_ATTACHMENT |
+        GPUTextureUsage.TEXTURE_BINDING,
+    });
+    accumulationView = accumulationTexture.createView();
+    compositeBindGroup = device.createBindGroup({
+      label: "Splat / Composite Bind Group",
+      layout: compositePipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: accumulationView },
+        { binding: 1, resource: { buffer: uniformBuffer } },
+        { binding: 2, resource: compositeSampler },
+      ],
+    });
+  }
+
+  function syncVoxelSourceFlag() {
+    device.queue.writeBuffer(
+      voxelBuffer,
+      VOXEL_COUNT * 4,
+      new Uint32Array([
+        voxelSourceEnabled && count > 0 ? 1 : 0,
+      ])
+    );
+  }
+
+  async function loadArrayBuffer(buffer, label = "splat", parseOptions = {}) {
+    const parsed = parseGaussianSplatBuffer(buffer, parseOptions);
+    const next = device.createBuffer({
+      label: "Splat / " + label,
+      size: Math.max(parsed.data.byteLength, GPU_RECORD_BYTES),
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+    if (parsed.data.byteLength) {
+      device.queue.writeBuffer(next, 0, parsed.data);
+    }
+    splatBuffer.destroy();
+    splatBuffer = next;
+    count = parsed.count;
+
+    orderBuffer.destroy();
+    orderBuffer = device.createBuffer({
+      label: "Splat / Depth Order",
+      size: Math.max(count * 4, 4),
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+
+    projectedBuffer.destroy();
+    projectedBuffer = device.createBuffer({
+      label: "Splat / Projected Screen Data",
+      size: Math.max(count * PROJECTED_RECORD_BYTES, PROJECTED_RECORD_BYTES),
+      usage: GPUBufferUsage.STORAGE,
+    });
+
+    visibleCount = 0;
+    projectionDirty = true;
+    lastProjectionKey = "";
+
+    if (count) {
+      const geometry = new Float32Array(count * 5);
+      for (let i = 0; i < count; i++) {
+        const source = i * GPU_RECORD_FLOATS;
+        const target = i * 5;
+        geometry[target + 0] = parsed.data[source + 0];
+        geometry[target + 1] = parsed.data[source + 1];
+        geometry[target + 2] = parsed.data[source + 2];
+        geometry[target + 3] = Math.max(
+          parsed.data[source + 4],
+          parsed.data[source + 5],
+          parsed.data[source + 6]
+        );
+        geometry[target + 4] = parsed.data[source + 3];
+      }
+      sortGeneration++;
+      sortBusy = false;
+      lastSortKey = "";
+      sortWorker.postMessage(
+        {
+          type: "geometry",
+          generation: sortGeneration,
+          geometry: geometry.buffer,
+        },
+        [geometry.buffer]
+      );
+    }
+
+    sourceBoundsMin = [...parsed.boundsMin];
+    sourceBoundsMax = [...parsed.boundsMax];
+    rebuildBindGroups();
+    syncVoxelSourceFlag();
+    voxelDirty = true;
+    return count;
+  }
+
+  function lumaCaptureUuid(url) {
+    let parsed;
+    try {
+      parsed = new URL(String(url ?? "").trim(), location.href);
+    } catch {
+      return null;
+    }
+    if (!/(^|\.)lumalabs\.ai$/i.test(parsed.hostname)) return null;
+    const match = /^\/capture\/([0-9a-f-]{36})(?:\/|$)/i.exec(parsed.pathname);
+    return match ? match[1] : null;
+  }
+
+  async function resolveLumaCaptureUrl(url) {
+    const uuid = lumaCaptureUuid(url);
+    if (!uuid) return null;
+
+    const metadataUrl =
+      "https://webapp.engineeringlumalabs.com/api/v3/captures/" +
+      encodeURIComponent(uuid) +
+      "/public";
+    let response;
+    try {
+      response = await fetch(metadataUrl, { mode: "cors" });
+    } catch (error) {
+      throw new Error(
+        "could not resolve Luma capture metadata: " +
+        (error?.message ?? String(error))
+      );
+    }
+    if (!response.ok) {
+      throw new Error(
+        "Luma capture metadata " + response.status + ": " + uuid
+      );
+    }
+
+    const document = await response.json();
+    const run = document.response ?? document.latestRun ?? document;
+    const artifacts = Array.isArray(run?.artifacts) ? run.artifacts : [];
+    const byType = new Map(
+      artifacts
+        .filter((artifact) => artifact?.type && artifact?.url)
+        .map((artifact) => [artifact.type, artifact.url])
+    );
+
+    // Prefer Luma's direct Gaussian point cloud. It is an ordinary binary PLY
+    // and is CORS-enabled on cdn-luma.com, so Fox can feed it directly into
+    // the native PLY parser/render/voxel path.
+    const directPly = byType.get("gs_point_cloud");
+    const fallbackPly = byType.get("gaussian_splatting_point_cloud.ply");
+    const resolved = directPly ?? fallbackPly;
+    if (!resolved) {
+      throw new Error(
+        "Luma capture has no directly loadable Gaussian PLY artifact"
+      );
+    }
+    if (/\.zip(?:$|\?)/i.test(resolved)) {
+      throw new Error(
+        "Luma capture only exposes a zipped Gaussian PLY; direct ZIP loading is not supported yet"
+      );
+    }
+
+    let lumaMeta = null;
+    const metaUrl = byType.get("gs_point_cloud_meta");
+    if (directPly) {
+      if (!metaUrl) {
+        throw new Error(
+          "Luma quantized Gaussian PLY is missing gs_point_cloud_meta"
+        );
+      }
+      let metaResponse;
+      try {
+        metaResponse = await fetch(metaUrl, { mode: "cors" });
+      } catch (error) {
+        throw new Error(
+          "could not fetch Luma Gaussian metadata: " +
+          (error?.message ?? String(error))
+        );
+      }
+      if (!metaResponse.ok) {
+        throw new Error(
+          "Luma Gaussian metadata " + metaResponse.status + ": " + uuid
+        );
+      }
+      lumaMeta = await metaResponse.json();
+    }
+
+    return {
+      url: resolved,
+      label: "Luma " + uuid,
+      captureUuid: uuid,
+      lumaMeta,
+    };
+  }
+
+  async function loadUrl(url) {
+    const trimmed = String(url ?? "").trim();
+    if (!trimmed) {
+      sourceUrl = "";
+      count = 0;
+      syncVoxelSourceFlag();
+      voxelDirty = true;
+      return 0;
+    }
+
+    const luma = await resolveLumaCaptureUrl(trimmed);
+    const fetchUrl = luma?.url ?? trimmed;
+
+    let response;
+    try {
+      response = await fetch(fetchUrl, { mode: "cors" });
+    } catch (error) {
+      throw new Error(
+        "could not fetch remote splat (network/CORS): " +
+        (error?.message ?? String(error))
+      );
+    }
+    if (!response.ok) {
+      throw new Error("splat source " + response.status + ": " + fetchUrl);
+    }
+
+    sourceUrl = trimmed;
+    let label = luma?.label ?? "remote splat";
+    if (!luma) {
+      try {
+        const pathname = new URL(fetchUrl, location.href).pathname;
+        label = pathname.split("/").filter(Boolean).pop() || label;
+      } catch {}
+    }
+    return loadArrayBuffer(
+      await response.arrayBuffer(),
+      label,
+      luma?.lumaMeta ? { lumaMeta: luma.lumaMeta } : {}
+    );
+  }
+
+  async function loadFile(file) {
+    sourceUrl = file.name;
+    return loadArrayBuffer(await file.arrayBuffer(), file.name);
+  }
+
+  sortWorker.onmessage = (event) => {
+    const message = event.data;
+    if (
+      message.type !== "order" ||
+      message.generation !== sortGeneration ||
+      !message.order
+    ) {
+      return;
+    }
+    sortBusy = false;
+    lastSortMilliseconds = message.milliseconds ?? 0;
+    const orderBufferData = message.order;
+    visibleCount = Math.min(message.visibleCount ?? 0, count);
+    const order = new Uint32Array(orderBufferData, 0, visibleCount);
+    if (visibleCount > 0) {
+      device.queue.writeBuffer(orderBuffer, 0, order);
+    }
+    sortWorker.postMessage(
+      {
+        type: "recycle",
+        generation: sortGeneration,
+        order: orderBufferData,
+      },
+      [orderBufferData]
+    );
+    projectionDirty = true;
+  };
+
+  function requestDepthSort({
+    cameraPosition,
+    cameraForward,
+    cameraRight,
+    cameraUp,
+    fovY,
+    width,
+    height,
+    opacity,
+    cullToEncoding,
+    translation,
+    rotation,
+    scale,
+    boundsMin,
+    boundsMax,
+    sortHz,
+  }) {
+    if (!count || sortBusy) return;
+
+    const volumeSpan = Math.max(
+      boundsMax[0] - boundsMin[0],
+      boundsMax[1] - boundsMin[1],
+      boundsMax[2] - boundsMin[2],
+      1e-3
+    );
+    // Translation does not change relative Gaussian depth order. Treat camera
+    // position as a residency/hysteresis trigger rather than a sort trigger:
+    // the worker builds an oversized guarded resident set and exact visibility
+    // remains GPU-side against the current camera every frame.
+    const positionStep = volumeSpan * 0.25;
+    const quantizedPosition = cameraPosition.map(
+      (value) => Math.round(value / positionStep)
+    );
+    const quantized = [
+      ...quantizedPosition,
+      ...cameraForward.map((value) => Math.round(value * 500)),
+      ...cameraRight.map((value) => Math.round(value * 500)),
+      ...cameraUp.map((value) => Math.round(value * 500)),
+      Math.round(fovY * 500),
+      width,
+      height,
+      Math.round(opacity * 500),
+      cullToEncoding ? 1 : 0,
+      ...translation.map((value) => Math.round(value * 2000)),
+      ...rotation.map((value) => Math.round(value * 2000)),
+      ...scale.map((value) => Math.round(value * 2000)),
+      ...boundsMin.map((value) => Math.round(value * 2000)),
+      ...boundsMax.map((value) => Math.round(value * 2000)),
+    ];
+    const key = quantized.join("|");
+    if (key === lastSortKey) return;
+
+    const sortNow = performance.now();
+    const minSortInterval = 1000 / Math.min(Math.max(sortHz ?? 30, 1), 120);
+    if (sortNow - lastSortRequestTime < minSortInterval) return;
+    lastSortRequestTime = sortNow;
+    lastSortKey = key;
+    sortBusy = true;
+    sortSequence++;
+
+    const staticKey = [
+      opacity,
+      cullToEncoding ? 1 : 0,
+      ...translation,
+      ...rotation,
+      ...scale,
+      ...boundsMin,
+      ...boundsMax,
+    ].map((value) => Math.round(value * 2000)).join("|");
+
+    const [depthMin, depthMax] = depthRangeForBounds(
+      cameraPosition,
+      cameraForward,
+      boundsMin,
+      boundsMax
+    );
+    sortWorker.postMessage({
+      type: "sort",
+      generation: sortGeneration,
+      sequence: sortSequence,
+      staticKey,
+      cameraPosition: [...cameraPosition],
+      cameraForward: [...cameraForward],
+      cameraRight: [...cameraRight],
+      cameraUp: [...cameraUp],
+      fovY,
+      aspect: width / Math.max(height, 1),
+      frustumMargin: 2.25,
+      depthGuard: volumeSpan * 0.35,
+      opacity,
+      cullToEncoding,
+      boundsMin: [...boundsMin],
+      boundsMax: [...boundsMax],
+      translation: [...translation],
+      scale: [...scale],
+      trig: [
+        Math.cos(rotation[0]), Math.sin(rotation[0]),
+        Math.cos(rotation[1]), Math.sin(rotation[1]),
+        Math.cos(rotation[2]), Math.sin(rotation[2]),
+      ],
+      depthMin,
+      depthMax,
+    });
+  }
+
+  function updateFrame({
+    width,
+    height,
+    fovY,
+    opacity = 1,
+    renderEnabled = true,
+    depthOcclusion = true,
+    cullToEncoding = true,
+    renderScale = 0.6,
+    sortHz = 30,
+    nearFadeDistance = 0.05,
+    voxelIsoAlpha = 0.2,
+    cameraPosition,
+    cameraRight,
+    cameraUp,
+    cameraForward,
+    translation,
+    rotation,
+    scale,
+    boundsMin = [-0.5, -0.5, -0.5],
+    boundsMax = [0.5, 0.5, 0.5],
+  }) {
+    const safeScale = scale.map((value) => {
+      if (!Number.isFinite(value)) return 1;
+      if (Math.abs(value) >= 1e-5) return value;
+      return value < 0 ? -1e-5 : 1e-5;
+    });
+
+    const clampedRenderScale = Math.min(Math.max(renderScale, 0.25), 1);
+    const splatWidth = Math.max(1, Math.floor(width * clampedRenderScale));
+    const splatHeight = Math.max(1, Math.floor(height * clampedRenderScale));
+    ensureAccumulationTarget(splatWidth, splatHeight);
+
+    const data = new Float32Array(UNIFORM_BYTES / 4);
+    data.set([splatWidth, splatHeight, fovY, opacity], 0);
+    data.set([cameraPosition[0], cameraPosition[1], cameraPosition[2], 0], 4);
+    data.set([cameraRight[0], cameraRight[1], cameraRight[2], 0], 8);
+    data.set([cameraUp[0], cameraUp[1], cameraUp[2], 0], 12);
+    data.set([cameraForward[0], cameraForward[1], cameraForward[2], 0], 16);
+    data.set([
+      translation[0],
+      translation[1],
+      translation[2],
+      depthOcclusion ? 1 : 0,
+    ], 20);
+    data.set([rotation[0], rotation[1], rotation[2], 0], 24);
+    data.set([
+      safeScale[0],
+      safeScale[1],
+      safeScale[2],
+      cullToEncoding ? 1 : 0,
+    ], 28);
+    data.set([boundsMin[0], boundsMin[1], boundsMin[2], 0], 32);
+    data.set([boundsMax[0], boundsMax[1], boundsMax[2], 0], 36);
+    data.set([
+      width,
+      height,
+      Math.max(nearFadeDistance, 0),
+      Math.min(Math.max(voxelIsoAlpha, 0.01), 0.95),
+    ], 40);
+    device.queue.writeBuffer(uniformBuffer, 0, data);
+
+    // The projection buffer depends on the live GPU navigation position.
+    // Reproject every rendered frame; sorting/residency remains decoupled.
+    if (renderEnabled) {
+      projectionDirty = true;
+    }
+
+    if (renderEnabled) requestDepthSort({
+      cameraPosition,
+      cameraForward,
+      cameraRight,
+      cameraUp,
+      fovY,
+      width: splatWidth,
+      height: splatHeight,
+      opacity,
+      cullToEncoding,
+      translation,
+      rotation,
+      scale: safeScale,
+      boundsMin,
+      boundsMax,
+      sortHz,
+    });
+
+    const projectionKey = [
+      splatWidth,
+      splatHeight,
+      fovY,
+      opacity,
+      cullToEncoding ? 1 : 0,
+      ...cameraPosition,
+      ...cameraRight,
+      ...cameraUp,
+      ...cameraForward,
+      ...translation,
+      ...rotation,
+      ...safeScale,
+      ...boundsMin,
+      ...boundsMax,
+    ].map((value) => Number(value).toFixed(6)).join("|");
+    if (projectionKey !== lastProjectionKey) {
+      lastProjectionKey = projectionKey;
+      projectionDirty = true;
+    }
+
+    const transformKey = [
+      ...translation,
+      ...rotation,
+      ...safeScale,
+      voxelIsoAlpha,
+      ...boundsMin,
+      ...boundsMax,
+    ].join("|");
+    if (transformKey !== lastTransformKey) {
+      lastTransformKey = transformKey;
+      voxelDirty = true;
+    }
+  }
+
+  function encodeRender(encoder, targetView) {
+    if (
+      !count ||
+      !renderBindGroup ||
+      !accumulationView ||
+      !compositeBindGroup
+    ) {
+      return false;
+    }
+
+    if (projectionDirty && visibleCount > 0) {
+      const projectPass = encoder.beginComputePass({
+        label: "Splat / Project Visible",
+      });
+      projectPass.setPipeline(projectPipeline);
+      projectPass.setBindGroup(0, projectBindGroup);
+      projectPass.dispatchWorkgroups(Math.ceil(visibleCount / 64));
+      projectPass.end();
+      projectionDirty = false;
+    }
+
+    const accumulationPass = encoder.beginRenderPass({
+      label: "Splat / Sorted Alpha",
+      colorAttachments: [{
+        view: accumulationView,
+        clearValue: { r: 0, g: 0, b: 0, a: 0 },
+        loadOp: "clear",
+        storeOp: "store",
+      }],
+    });
+    accumulationPass.setPipeline(renderPipeline);
+    accumulationPass.setBindGroup(0, renderBindGroup);
+    if (visibleCount > 0) {
+      accumulationPass.draw(4, visibleCount);
+    }
+    accumulationPass.end();
+
+    const compositePass = encoder.beginRenderPass({
+      label: "Splat / Composite",
+      colorAttachments: [{
+        view: targetView,
+        loadOp: "load",
+        storeOp: "store",
+      }],
+    });
+    compositePass.setPipeline(compositePipeline);
+    compositePass.setBindGroup(0, compositeBindGroup);
+    compositePass.draw(3);
+    compositePass.end();
+    return true;
+  }
+
+  function encodeVoxelize(encoder) {
+    if (!voxelDirty) return false;
+    const clear = encoder.beginComputePass({
+      label: "Splat / Clear Voxel Field",
+    });
+    clear.setPipeline(clearPipeline);
+    clear.setBindGroup(0, clearBindGroup);
+    clear.dispatchWorkgroups(Math.ceil(VOXEL_COUNT / 256));
+    clear.end();
+
+    if (voxelSourceEnabled && count > 0) {
+      const voxelize = encoder.beginComputePass({
+        label: "Splat / Accumulate Optical Depth",
+      });
+      voxelize.setPipeline(voxelizePipeline);
+      voxelize.setBindGroup(0, voxelizeBindGroup);
+      voxelize.dispatchWorkgroups(Math.ceil(count / 64));
+      voxelize.end();
+
+      const finalize = encoder.beginComputePass({
+        label: "Splat / Reconstruct Signed Distance",
+      });
+      finalize.setPipeline(voxelFinalizePipeline);
+      finalize.setBindGroup(0, voxelFinalizeBindGroup);
+      finalize.dispatchWorkgroups(Math.ceil(VOXEL_COUNT / 256));
+      finalize.end();
+    }
+    voxelDirty = false;
+    return true;
+  }
+
+  return {
+    loadUrl,
+    loadFile,
+    updateFrame,
+    encodeRender,
+    encodeVoxelize,
+    setVoxelizeEnabled(enabled) {
+      const next = !!enabled;
+      if (next === voxelSourceEnabled) return;
+      voxelSourceEnabled = next;
+      syncVoxelSourceFlag();
+      voxelDirty = true;
+    },
+    requestVoxelize() { voxelDirty = true; },
+    setFieldDepthView(view) {
+      if (view === fieldDepthView) return;
+      fieldDepthView = view;
+      rebuildBindGroups();
+    },
+    get count() { return count; },
+    get visibleCount() { return visibleCount; },
+    get sourceUrl() { return sourceUrl; },
+    get sourceBounds() {
+      return {
+        min: [...sourceBoundsMin],
+        max: [...sourceBoundsMax],
+      };
+    },
+    get voxelBuffer() { return voxelBuffer; },
+    get voxelDim() { return VOXEL_DIM; },
+    get voxelDirty() { return voxelDirty; },
+    get voxelSourceEnabled() { return voxelSourceEnabled; },
+    get sortBusy() { return sortBusy; },
+    get sortMilliseconds() { return lastSortMilliseconds; },
+  };
+}
