@@ -2,7 +2,7 @@ import { CONFIG, CONFIG_BYTES, createDefaultState, packConfig } from "./config.j
 import { createVoxelSystem } from "./voxel.js?v=20261011-34";
 import { createNavigationSystem } from "./navigation.js";
 import { createGaussianSplatSystem } from "./splat.js?v=20261011-29";
-import { createParticleSystem } from "./particles.js?v=20261011-43";
+import { createParticleSystem } from "./particles.js?v=20261012-48";
 import { createFluidSystem } from "./fluid.js?v=20261011-43";
 
 const CONFIG_SCHEMA_VERSION = 34;
@@ -41,7 +41,8 @@ controlsTitle.append(controlsToggle, controlsTitleText);
 
 const controlsBody = document.createElement("div");
 controlsBody.id = "controls-body";
-controlsBody.append(cameraStatus, configActions, controlFields, analysisPanel);
+controlsBody.append(cameraStatus, configActions, controlFields);
+analysisPanel.querySelector("summary").textContent = "tests";
 controlsPanel.append(controlsBody);
 saveConfigButton.textContent = "Save";
 loadConfigButton.textContent = "Load";
@@ -113,7 +114,7 @@ const [
     if (!r.ok) throw new Error("present.wgsl: " + r.status);
     return r.text();
   }),
-  fetch("./src/shaders/particles.wgsl?v=20261011-47").then((r) => {
+  fetch("./src/shaders/particles.wgsl?v=20261012-48").then((r) => {
     if (!r.ok) throw new Error("particles.wgsl: " + r.status);
     return r.text();
   }),
@@ -507,7 +508,7 @@ const cpuInput = {
   particleDamping: 0.05,
   particleRestitution: 0.5,
   particleFlow: 0.2,
-  particlePointSize: 2,
+  particleRenderMode: 0,
 
   fluidSimEnabled: false,
   fluidRenderEnabled: false,
@@ -729,9 +730,6 @@ const CONFIG_GROUPS = [
       subgroup("particles", [
         field("neighbor edges", "particleEdgesEnabled", null, {
           cpuOnly: true, boolean: true,
-        }),
-        field("scale", "particlePointSize", null, {
-          cpuOnly: true, min: 0.1, max: 10, step: 0.05,
         }),
       ]),
       subgroup("voxel", [
@@ -1284,7 +1282,160 @@ const CONFIG_GROUPS = [
       }),
     ],
   },
+
 ];
+
+function configGroupNamed(name) {
+  return CONFIG_GROUPS.find((group) => group.name === name) ?? null;
+}
+
+function removeConfigGroup(name) {
+  const index = CONFIG_GROUPS.findIndex((group) => group.name === name);
+  return index >= 0 ? CONFIG_GROUPS.splice(index, 1)[0] : null;
+}
+
+function directSubgroup(fields, name) {
+  return fields.find((spec) => spec.subgroup && spec.name === name) ?? null;
+}
+
+function removeDirectSubgroup(fields, name) {
+  const index = fields.findIndex((spec) => spec.subgroup && spec.name === name);
+  return index >= 0 ? fields.splice(index, 1)[0] : null;
+}
+
+function removeSubgroupRecursive(fields, name) {
+  for (let index = 0; index < fields.length; index++) {
+    const spec = fields[index];
+    if (!spec.subgroup) continue;
+    if (spec.name === name) return fields.splice(index, 1)[0];
+    const nested = removeSubgroupRecursive(spec.fields, name);
+    if (nested) return nested;
+  }
+  return null;
+}
+
+function nestedConfigGroup(group) {
+  return subgroup(group.name, group.fields, { open: !!group.open });
+}
+
+function restructureConfigGroups() {
+  const input = removeConfigGroup("input");
+  const motion = removeConfigGroup("motion");
+  const position = removeConfigGroup("position");
+  if (input && motion && position) {
+    CONFIG_GROUPS.unshift({
+      name: "view",
+      open: true,
+      fields: [
+        nestedConfigGroup(input),
+        nestedConfigGroup(motion),
+        nestedConfigGroup(position),
+      ],
+    });
+  }
+
+  const rendering = configGroupNamed("rendering");
+  if (rendering) {
+    const scaleIndex = rendering.fields.findIndex((spec) =>
+      !spec.subgroup && spec.key === "render" && spec.index === 0
+    );
+    if (scaleIndex >= 0) {
+      const scale = rendering.fields.splice(scaleIndex, 1)[0];
+      scale.label = "sub sample";
+      rendering.fields.unshift(scale);
+    }
+
+    const voxels = directSubgroup(rendering.fields, "voxel");
+    if (voxels) voxels.name = "voxels";
+
+    const particles = directSubgroup(rendering.fields, "particles");
+    if (particles) {
+      const edge = particles.fields.find(
+        (spec) => spec.key === "particleEdgesEnabled"
+      );
+      particles.fields = [
+        ...(edge ? [edge] : []),
+        field("mode", "particleRenderMode", null, {
+          cpuOnly: true,
+          integer: true,
+          choices: [
+            { value: 0, label: "white" },
+            { value: 1, label: "density" },
+            { value: 2, label: "velocity" },
+            { value: 3, label: "direction" },
+          ],
+        }),
+        subgroup("gradient", [
+          field("reverse", "diagnosticReverseEnabled", null, {
+            cpuOnly: true, boolean: true,
+          }),
+          field("multiplier", "diagnostic", 0, {
+            min: 0, max: 10, step: 0.01,
+          }),
+          field("minimum", "diagnostic", 1, {
+            min: 0, max: 1, step: 0.001,
+          }),
+          field("maximum", "diagnostic", 2, {
+            min: 0, max: 1, step: 0.001,
+          }),
+        ]),
+      ];
+    }
+
+    const renderDiagnostics = removeSubgroupRecursive(
+      rendering.fields,
+      "diagnostic"
+    );
+    if (renderDiagnostics) {
+      renderDiagnostics.name = "rendering";
+      const renderingIndex = CONFIG_GROUPS.indexOf(rendering);
+      CONFIG_GROUPS.splice(renderingIndex + 1, 0, {
+        name: "diagnostics",
+        fields: [renderDiagnostics],
+      });
+    }
+  }
+
+  const sourceData = configGroupNamed("source data");
+  const simulation = configGroupNamed("simulation");
+  if (sourceData && simulation) {
+    const sourceRender = directSubgroup(sourceData.fields, "render");
+    if (sourceRender) {
+      sourceRender.fields = sourceRender.fields.filter(
+        (spec) => spec.key !== "particleRenderEnabled"
+      );
+    }
+
+    const particles = removeDirectSubgroup(sourceData.fields, "particles");
+    if (particles) {
+      const simulateIndex = particles.fields.findIndex(
+        (spec) => spec.key === "particleSimEnabled"
+      );
+      particles.fields.splice(
+        simulateIndex >= 0 ? simulateIndex + 1 : 0,
+        0,
+        field("render", "particleRenderEnabled", null, {
+          cpuOnly: true, boolean: true,
+        })
+      );
+      simulation.fields.unshift(particles);
+    }
+  }
+
+  const encoder = configGroupNamed("encoder");
+  if (encoder) encoder.name = "encoding";
+
+  const telemetry = configGroupNamed("telemetry");
+  if (telemetry) {
+    telemetry.name = "display";
+    const toggle = telemetry.fields.find(
+      (spec) => spec.key === "telemetryUiEnabled"
+    );
+    if (toggle) toggle.label = "telemetry";
+  }
+}
+
+restructureConfigGroups();
 
 const controlInputs = [];
 
@@ -1753,6 +1904,7 @@ function buildControls() {
     summary.textContent = group.name;
     details.append(summary);
     appendSpecs(details, group.fields);
+    if (group.name === "diagnostics") details.append(analysisPanel);
     controlFields.append(details);
   }
 }
@@ -2069,7 +2221,7 @@ function configSnapshot() {
         damping: cpuInput.particleDamping,
         restitution: cpuInput.particleRestitution,
         flow: cpuInput.particleFlow,
-        pointSize: cpuInput.particlePointSize,
+        renderMode: cpuInput.particleRenderMode,
       },
       fluid: {
         simulate: cpuInput.fluidSimEnabled,
@@ -3161,7 +3313,7 @@ function applyConfig(document) {
     ["damping", "particleDamping", 0, 10, false],
     ["restitution", "particleRestitution", 0, 1, false],
     ["flow", "particleFlow", -10, 10, false],
-    ["pointSize", "particlePointSize", 0.1, 10, false],
+    ["renderMode", "particleRenderMode", 0, 3, true],
   ];
   for (const [savedKey, inputKey, minimum, maximum, integer] of particleNumbers) {
     if (!Number.isFinite(particles[savedKey])) continue;
@@ -4268,7 +4420,7 @@ function frame(now) {
     restitution: cpuInput.particleRestitution,
     radius: cpuInput.particleRadius,
     neighborRadius: cpuInput.particleNeighborRadius,
-    renderScale: cpuInput.particlePointSize,
+    renderMode: cpuInput.particleRenderMode,
     flow: cpuInput.particleFlow,
     time: state.time,
     volumeMin: voxelSystem.volumeMin,
