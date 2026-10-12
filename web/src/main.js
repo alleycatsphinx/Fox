@@ -2,7 +2,7 @@ import { CONFIG, CONFIG_BYTES, createDefaultState, packConfig } from "./config.j
 import { createVoxelSystem } from "./voxel.js?v=20261011-34";
 import { createNavigationSystem } from "./navigation.js";
 import { createGaussianSplatSystem } from "./splat.js?v=20261012-52";
-import { createParticleSystem } from "./particles.js?v=20261012-57";
+import { createParticleSystem } from "./particles.js?v=20261012-58";
 import { createFluidSystem } from "./fluid.js?v=20261011-43";
 
 const CONFIG_SCHEMA_VERSION = 34;
@@ -108,7 +108,7 @@ const [
   refineSelectWGSL,
   refineSelectSubgroupWGSL,
 ] = await Promise.all([
-  fetch("./src/shaders/field.wgsl?v=20261012-57").then((r) => {
+  fetch("./src/shaders/field.wgsl?v=20261012-58").then((r) => {
     if (!r.ok) throw new Error("field.wgsl: " + r.status);
     return r.text();
   }),
@@ -116,7 +116,7 @@ const [
     if (!r.ok) throw new Error("present.wgsl: " + r.status);
     return r.text();
   }),
-  fetch("./src/shaders/particles.wgsl?v=20261012-57").then((r) => {
+  fetch("./src/shaders/particles.wgsl?v=20261012-58").then((r) => {
     if (!r.ok) throw new Error("particles.wgsl: " + r.status);
     return r.text();
   }),
@@ -492,6 +492,7 @@ const cpuInput = {
   particleSimEnabled: false,
   particleRenderEnabled: false,
   particleEdgesEnabled: false,
+  particleEdgeOpacity: 0.22,
   particleRainEnabled: false,
   particleImplicitCollision: true,
   particleVoxelCollision: false,
@@ -502,6 +503,7 @@ const cpuInput = {
   particleGravity: 0,
   particleDamping: 0.05,
   particleRestitution: 0.5,
+  particleWallRestitution: 1.0,
   particleSurfaceAttraction: 0,
   particleBoidsSeparation: 1.0,
   particleBoidsAlignment: 0.5,
@@ -734,6 +736,9 @@ const CONFIG_GROUPS = [
       subgroup("particles", [
         field("neighbor edges", "particleEdgesEnabled", null, {
           cpuOnly: true, boolean: true,
+        }),
+        field("edge opacity", "particleEdgeOpacity", null, {
+          cpuOnly: true, min: 0, max: 1, step: 0.01,
         }),
       ]),
       subgroup("voxel", [
@@ -1039,6 +1044,9 @@ const CONFIG_GROUPS = [
             cpuOnly: true, boolean: true,
           }),
           field("restitution", "particleRestitution", null, {
+            cpuOnly: true, min: 0, max: 1, step: 0.01,
+          }),
+          field("wall restitution", "particleWallRestitution", null, {
             cpuOnly: true, min: 0, max: 1, step: 0.01,
           }),
         ]),
@@ -2278,6 +2286,7 @@ function configSnapshot() {
         simulate: cpuInput.particleSimEnabled,
         render: cpuInput.particleRenderEnabled,
         edges: cpuInput.particleEdgesEnabled,
+        edgeOpacity: cpuInput.particleEdgeOpacity,
         rain: cpuInput.particleRainEnabled,
         implicitCollision: cpuInput.particleImplicitCollision,
         voxelCollision: cpuInput.particleVoxelCollision,
@@ -2288,6 +2297,7 @@ function configSnapshot() {
         gravity: cpuInput.particleGravity,
         damping: cpuInput.particleDamping,
         restitution: cpuInput.particleRestitution,
+        wallRestitution: cpuInput.particleWallRestitution,
         surfaceAttraction: cpuInput.particleSurfaceAttraction,
         boidsSeparation: cpuInput.particleBoidsSeparation,
         boidsAlignment: cpuInput.particleBoidsAlignment,
@@ -3412,9 +3422,11 @@ function applyConfig(document) {
     ["radius", "particleRadius", 0.00001, 0.1, false],
     ["neighborRadius", "particleNeighborRadius", 0.0001, 0.25, false],
     ["neighborCount", "particleNeighborCount", 1, 8, true],
+    ["edgeOpacity", "particleEdgeOpacity", 0, 1, false],
     ["gravity", "particleGravity", -10, 10, false],
     ["damping", "particleDamping", 0, 10, false],
     ["restitution", "particleRestitution", 0, 1, false],
+    ["wallRestitution", "particleWallRestitution", 0, 1, false],
     ["surfaceAttraction", "particleSurfaceAttraction", 0, 10, false],
     ["boidsSeparation", "particleBoidsSeparation", 0, 10, false],
     ["boidsAlignment", "particleBoidsAlignment", 0, 10, false],
@@ -3998,6 +4010,18 @@ const travel = {
 };
 
 loadConfig({ silent: true });
+
+function scheduleParticleStartupReset() {
+  window.setTimeout(() => {
+    particleSystem.requestReset();
+  }, 1000);
+}
+if (document.readyState === "complete") {
+  scheduleParticleStartupReset();
+} else {
+  window.addEventListener("load", scheduleParticleStartupReset, { once: true });
+}
+
 refreshCameraStatus();
 document.addEventListener("pointerlockchange", refreshCameraStatus);
 
@@ -4635,6 +4659,7 @@ function frame(now) {
     simulate: cpuInput.particleSimEnabled,
     render: cpuInput.particleRenderEnabled,
     renderEdges: cpuInput.particleEdgesEnabled,
+    edgeOpacity: cpuInput.particleEdgeOpacity,
     implicitCollision: cpuInput.particleImplicitCollision,
     voxelCollision: cpuInput.particleVoxelCollision,
     rain: cpuInput.particleRainEnabled,
@@ -4652,6 +4677,7 @@ function frame(now) {
     gravity: cpuInput.particleGravity,
     damping: cpuInput.particleDamping,
     restitution: cpuInput.particleRestitution,
+    wallRestitution: cpuInput.particleWallRestitution,
     surfaceAttraction: cpuInput.particleSurfaceAttraction,
     radius: cpuInput.particleRadius,
     neighborRadius: cpuInput.particleNeighborRadius,
