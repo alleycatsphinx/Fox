@@ -150,6 +150,12 @@ fn particleBaseColorForIndex(index: u32) -> vec3<f32> {
   return particleDiagnosticGradient(particleMetricForIndex(index));
 }
 
+fn particleHiddenClip() -> vec4<f32> {
+  // WebGPU clip depth is 0..w. A negative z guarantees clipping without
+  // collapsing rejected primitives onto a visible screen-space corner.
+  return vec4<f32>(0.0, 0.0, -1.0, 1.0);
+}
+
 fn particleSplatTransmission(pixel: vec2<f32>) -> f32 {
   let outputSize = max(vec2<f32>(config.resolution), vec2<f32>(1.0));
   let uv = clamp(
@@ -174,7 +180,7 @@ fn projectParticle(position: vec3<f32>) -> vec4<f32> {
   let delta = position - activeCamera.positionClearance.xyz;
   let depth = dot(delta, config.cameraForward.xyz);
   if (depth <= max(config.nearPlane, 1e-5)) {
-    return vec4<f32>(2.0, 2.0, 1.0, 1.0);
+    return particleHiddenClip();
   }
 
   let viewX = dot(delta, config.cameraRight.xyz);
@@ -216,7 +222,7 @@ fn particlePointVertex(
 
   if ((particleConfig.control.w & 2u) == 0u) {
     var hidden: PointOut;
-    hidden.position = vec4<f32>(2.0, 2.0, 1.0, 1.0);
+    hidden.position = particleHiddenClip();
     hidden.local = vec2<f32>(0.0);
     hidden.speed = 0.0;
     hidden.viewDepth = 0.0;
@@ -319,7 +325,7 @@ fn particleEdgeVertex(
 ) -> EdgeOut {
   if ((particleConfig.control.w & 4u) == 0u) {
     var hidden: EdgeOut;
-    hidden.position = vec4<f32>(2.0, 2.0, 1.0, 1.0);
+    hidden.position = particleHiddenClip();
     hidden.alpha = 0.0;
     hidden.viewDepth = 0.0;
     hidden.color = vec3<f32>(1.0);
@@ -339,7 +345,7 @@ fn particleEdgeVertex(
     neighbor >= particleConfig.control.x ||
     neighbor <= particleIndex
   ) {
-    out.position = vec4<f32>(2.0, 2.0, 1.0, 1.0);
+    out.position = particleHiddenClip();
     out.alpha = 0.0;
     out.viewDepth = 0.0;
     out.color = vec3<f32>(1.0);
@@ -362,7 +368,7 @@ fn particleEdgeVertex(
   // one endpoint: that produces a giant diagonal to the sentinel corner.
   // Cull both vertices whenever either endpoint is behind the near plane.
   if (particleDepth <= nearLimit || neighborDepth <= nearLimit) {
-    out.position = vec4<f32>(2.0, 2.0, 1.0, 1.0);
+    out.position = particleHiddenClip();
     out.alpha = 0.0;
     out.viewDepth = 0.0;
     out.color = vec3<f32>(1.0);
