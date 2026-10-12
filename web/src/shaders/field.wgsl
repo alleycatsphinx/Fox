@@ -154,6 +154,7 @@ struct ParticleState {
 @group(0) @binding(37) var<storage, read_write> particleCellHeads: array<atomic<u32>>;
 @group(0) @binding(38) var<storage, read_write> particleNext: array<u32>;
 @group(0) @binding(39) var<storage, read_write> particleNeighbors: array<u32>;
+@group(0) @binding(41) var<storage, read_write> particleSteering: array<vec4<f32>>;
 
 const PARTICLE_CELL_DIM: u32 = 64u;
 const PARTICLE_NEIGHBOR_SLOTS: u32 = 8u;
@@ -4164,19 +4165,67 @@ fn particleResetMain(@builtin(global_invocation_id) id: vec3<u32>) {
     particleRandom01(index * 3u + 3u)
   );
   let position = innerMin + random * innerExtent;
-  let center = (particleConfig.volumeMin.xyz + particleConfig.volumeMax.xyz) * 0.5;
-  let relative = position - center;
-  let swirl = vec3<f32>(-relative.z, relative.y * 0.05, relative.x);
-
   particleStates[index] = ParticleState(
     vec4<f32>(position, particleConfig.shapeTime.x),
-    vec4<f32>(swirl * particleConfig.flow.x, 1.0)
+    vec4<f32>(vec3<f32>(0.0), 1.0)
   );
+  particleSteering[index] = vec4<f32>(0.0);
 
   let base = index * PARTICLE_NEIGHBOR_SLOTS;
   for (var slot = 0u; slot < PARTICLE_NEIGHBOR_SLOTS; slot = slot + 1u) {
     particleNeighbors[base + slot] = PARTICLE_EMPTY;
   }
+}
+
+@compute @workgroup_size(256)
+fn particleFlockingMain(@builtin(global_invocation_id) id: vec3<u32>) {
+  let index = id.x;
+  if (index >= particleConfig.control.x) { return; }
+
+  let self = particleStates[index];
+  let selfPosition = self.positionRadius.xyz;
+  let selfVelocity = self.velocityLife.xyz;
+  let count = max(min(particleConfig.control.z, PARTICLE_NEIGHBOR_SLOTS), 1u);
+
+  var separation = vec3<f32>(0.0);
+  var alignment = vec3<f32>(0.0);
+  var cohesionCenter = vec3<f32>(0.0);
+  var neighbors = 0.0;
+
+  for (var slot = 0u; slot < PARTICLE_NEIGHBOR_SLOTS; slot = slot + 1u) {
+    if (slot >= count) { break; }
+    let neighborIndex =
+      particleNeighbors[index * PARTICLE_NEIGHBOR_SLOTS + slot];
+    if (
+      neighborIndex == PARTICLE_EMPTY ||
+      neighborIndex >= particleConfig.control.x ||
+      neighborIndex == index
+    ) {
+      continue;
+    }
+
+    let other = particleStates[neighborIndex];
+    let delta = selfPosition - other.positionRadius.xyz;
+    let distance2 = max(dot(delta, delta), 1e-8);
+    separation = separation + delta / distance2;
+    alignment = alignment + other.velocityLife.xyz;
+    cohesionCenter = cohesionCenter + other.positionRadius.xyz;
+    neighbors = neighbors + 1.0;
+  }
+
+  var steering = vec3<f32>(0.0);
+  if (neighbors > 0.0) {
+    let invCount = 1.0 / neighbors;
+    let separationForce = separation * invCount;
+    let alignmentForce = alignment * invCount - selfVelocity;
+    let cohesionForce = cohesionCenter * invCount - selfPosition;
+    steering =
+      separationForce * particleConfig.flow.x +
+      alignmentForce * particleConfig.flow.y +
+      cohesionForce * particleConfig.flow.z;
+  }
+
+  particleSteering[index] = vec4<f32>(steering, 0.0);
 }
 
 @compute @workgroup_size(256)
@@ -4186,18 +4235,48 @@ fn particleSimulateMain(@builtin(global_invocation_id) id: vec3<u32>) {
 
   var state = particleStates[index];
   var position = state.positionRadius.xyz;
-  let startPosition = position;
   let radius = max(state.positionRadius.w, 1e-6);
   var velocity = state.velocityLife.xyz;
+  var generation = state.velocityLife.w;
   let dt = min(max(particleConfig.dynamics.x, 0.0), 0.05);
 
-  let center = (particleConfig.volumeMin.xyz + particleConfig.volumeMax.xyz) * 0.5;
-  let relative = position - center;
-  velocity = velocity + vec3<f32>(
-    -relative.z * particleConfig.flow.x,
-    particleConfig.dynamics.y,
-    relative.x * particleConfig.flow.x
-  ) * dt;
+  let mouseEnabled = (particleConfig.control.w & 8u) != 0u;
+  if (mouseEnabled && particleConfig.volumeMax.w > 0.0 && dt > 0.0) {
+    let rate = particleConfig.volumeMax.w;
+    let chance = clamp(rate * dt / max(f32(particleConfig.control.x), 1.0), 0.0, 1.0);
+    let randomPick = particleRandom01(
+      particleHash(index * 747796405u + config.frame * 2891336453u)
+    );
+    if (randomPick < chance) {
+      generation = generation + 1.0;
+      let seed = particleHash(index * 1664525u + u32(generation) * 1013904223u);
+      let jitterX = particleRandom01(seed + 11u) * 2.0 - 1.0;
+      let jitterY = particleRandom01(seed + 29u) * 2.0 - 1.0;
+      let spread = radius * 4.0;
+      let emitDistance = max(config.nearPlane * 4.0, radius * 8.0);
+      position =
+        activeCamera.positionClearance.xyz +
+        config.cameraForward.xyz * emitDistance +
+        config.cameraRight.xyz * (jitterX * spread) +
+        config.cameraUp.xyz * (jitterY * spread);
+      let launch = normalize(
+        config.cameraForward.xyz +
+        config.cameraRight.xyz * (jitterX * 0.08) +
+        config.cameraUp.xyz * (jitterY * 0.08)
+      );
+      velocity = launch * particleConfig.flow.w;
+    }
+  }
+
+  let startPosition = position;
+  let boidsEnabled =
+    particleConfig.flow.x +
+    particleConfig.flow.y +
+    particleConfig.flow.z > 1e-6;
+  if (boidsEnabled) {
+    velocity = velocity + particleSteering[index].xyz * dt;
+  }
+  velocity = velocity + vec3<f32>(0.0, particleConfig.dynamics.y, 0.0) * dt;
   velocity = velocity * exp(-max(particleConfig.dynamics.z, 0.0) * dt);
 
   let displacement = velocity * dt;
@@ -4246,15 +4325,24 @@ fn particleSimulateMain(@builtin(global_invocation_id) id: vec3<u32>) {
 
   let minBound = particleConfig.volumeMin.xyz + vec3<f32>(radius);
   let maxBound = particleConfig.volumeMax.xyz - vec3<f32>(radius);
-  var generation = state.velocityLife.w;
   let rainEnabled = (particleConfig.control.w & 1u) != 0u;
+  let rainMinimumY = clamp(
+    particleConfig.shapeTime.z,
+    minBound.y,
+    maxBound.y
+  );
+  let rainStartingY = clamp(
+    particleConfig.volumeMin.w,
+    rainMinimumY,
+    maxBound.y
+  );
   let sweptBottomCrossing =
-    startPosition.y > minBound.y &&
-    startPosition.y + displacement.y <= minBound.y;
+    startPosition.y > rainMinimumY &&
+    startPosition.y + displacement.y <= rainMinimumY;
 
   if (
     rainEnabled &&
-    (position.y <= minBound.y || sweptBottomCrossing)
+    (position.y <= rainMinimumY || sweptBottomCrossing)
   ) {
     generation = generation + 1.0;
     let generationIndex = u32(generation);
@@ -4263,7 +4351,7 @@ fn particleSimulateMain(@builtin(global_invocation_id) id: vec3<u32>) {
     let randomZ = particleRandom01(seed + 43u);
     position = vec3<f32>(
       mix(minBound.x, maxBound.x, randomX),
-      maxBound.y,
+      rainStartingY,
       mix(minBound.z, maxBound.z, randomZ)
     );
     velocity = vec3<f32>(0.0);
