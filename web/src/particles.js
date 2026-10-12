@@ -2,6 +2,7 @@ const PARTICLE_MAX_COUNT = 262144;
 const PARTICLE_CELL_DIM = 64;
 const PARTICLE_CELL_COUNT = PARTICLE_CELL_DIM ** 3;
 const PARTICLE_NEIGHBOR_SLOTS = 8;
+const PARTICLE_LOCALITY_SLICE_TARGET = 8192;
 const PARTICLE_STATE_BYTES = 32;
 const PARTICLE_CONFIG_BYTES = 96;
 
@@ -237,6 +238,7 @@ export function createParticleSystem(
   let flockingActive = false;
   let resetRequested = true;
   let spatialDirty = true;
+  let localityStart = 0;
 
   function updateFrame({
     particleCount = PARTICLE_MAX_COUNT,
@@ -274,6 +276,7 @@ export function createParticleSystem(
       count = nextCount;
       resetRequested = true;
       spatialDirty = true;
+      localityStart = 0;
     }
 
     const nextEnabled = !!simulate;
@@ -283,16 +286,31 @@ export function createParticleSystem(
       // enter simulation before being seeded from the current Fox volume.
       resetRequested = true;
       spatialDirty = true;
+      localityStart = 0;
     }
     enabled = nextEnabled;
     renderEnabled = !!render;
     edgeEnabled = !!renderEdges;
-    neighborCount = Math.min(Math.max(Math.floor(nearestNeighbors), 1), 8);
+    const nextNeighborCount = Math.min(
+      Math.max(Math.floor(nearestNeighbors), 1),
+      8
+    );
+    if (nextNeighborCount !== neighborCount) {
+      neighborCount = nextNeighborCount;
+      spatialDirty = true;
+      localityStart = 0;
+    }
+
     renderModeValue = Math.min(Math.max(Math.floor(renderMode), 0), 3);
-    flockingActive =
+    const nextFlockingActive =
       Math.abs(boidsSeparation) +
       Math.abs(boidsAlignment) +
       Math.abs(boidsCohesion) > 1e-6;
+    if (nextFlockingActive && !flockingActive) {
+      spatialDirty = true;
+      localityStart = 0;
+    }
+    flockingActive = nextFlockingActive;
 
     const buffer = new ArrayBuffer(PARTICLE_CONFIG_BYTES);
     const u32 = new Uint32Array(buffer);
@@ -316,7 +334,9 @@ export function createParticleSystem(
     f32[8] = Math.max(radius, 1e-6);
     f32[9] = Math.max(neighborRadius, 0);
     f32[10] = rainMinimumHeight;
-    f32[11] = time;
+    // Reuse the previously unused shapeTime.w lane for the first particle
+    // index in this frame's staggered nearest-neighbor slice.
+    f32[11] = localityStart;
 
     f32.set(
       [volumeMin[0], volumeMin[1], volumeMin[2], rainStartingHeight],
@@ -336,26 +356,49 @@ export function createParticleSystem(
     device.queue.writeBuffer(particleConfigBuffer, 0, buffer);
   }
 
-  function encodeLocality(encoder, workgroups) {
-    encoder.clearBuffer(cellHeadBuffer);
+  function encodeLocality(encoder, fullWorkgroups) {
+    const sliceStart = Math.min(localityStart, Math.max(count - 1, 0));
+    const sliceCount = Math.min(
+      PARTICLE_LOCALITY_SLICE_TARGET,
+      Math.max(count - sliceStart, 0)
+    );
+    if (sliceCount <= 0) {
+      localityStart = 0;
+      spatialDirty = false;
+      return false;
+    }
 
-    const build = encoder.beginComputePass({
-      label: "Particles / Build 64^3 Locality",
-    });
-    build.setPipeline(buildPipeline);
-    build.setBindGroup(0, buildBindGroup);
-    build.dispatchWorkgroups(workgroups);
-    build.end();
+    // Rebuild the linked-cell grid once at the start of each locality cycle.
+    // The expensive nearest-neighbor graph is then refreshed in slices over
+    // subsequent frames so it cannot monopolize the frame ahead of rendering.
+    if (sliceStart === 0) {
+      encoder.clearBuffer(cellHeadBuffer);
+
+      const build = encoder.beginComputePass({
+        label: "Particles / Build 64^3 Locality",
+      });
+      build.setPipeline(buildPipeline);
+      build.setBindGroup(0, buildBindGroup);
+      build.dispatchWorkgroups(fullWorkgroups);
+      build.end();
+    }
 
     const neighbors = encoder.beginComputePass({
-      label: "Particles / Nearest Neighbor Graph",
+      label: "Particles / Nearest Neighbor Graph / Slice",
     });
     neighbors.setPipeline(neighborPipeline);
     neighbors.setBindGroup(0, neighborBindGroup);
-    neighbors.dispatchWorkgroups(workgroups);
+    neighbors.dispatchWorkgroups(Math.ceil(sliceCount / 256));
     neighbors.end();
 
-    spatialDirty = false;
+    localityStart = sliceStart + sliceCount;
+    if (localityStart >= count) {
+      localityStart = 0;
+      spatialDirty = enabled;
+    } else {
+      spatialDirty = true;
+    }
+    return true;
   }
 
   function encodeSimulation(encoder) {
@@ -371,12 +414,17 @@ export function createParticleSystem(
       reset.end();
       resetRequested = false;
       spatialDirty = true;
+      localityStart = 0;
       return true;
     }
 
+    let localityUpdated = false;
+
     if (enabled) {
       if (flockingActive) {
-        if (spatialDirty) encodeLocality(encoder, workgroups);
+        if (spatialDirty) {
+          localityUpdated = encodeLocality(encoder, workgroups);
+        }
 
         const flocking = encoder.beginComputePass({
           label: "Particles / Boids Steering",
@@ -397,7 +445,11 @@ export function createParticleSystem(
       spatialDirty = true;
     }
 
-    if ((edgeEnabled || renderModeValue === 1) && spatialDirty) {
+    if (
+      (edgeEnabled || renderModeValue === 1) &&
+      spatialDirty &&
+      !localityUpdated
+    ) {
       encodeLocality(encoder, workgroups);
     }
 
