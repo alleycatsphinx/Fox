@@ -108,7 +108,7 @@ const [
   refineSelectWGSL,
   refineSelectSubgroupWGSL,
 ] = await Promise.all([
-  fetch("./src/shaders/field.wgsl?v=20261012-54").then((r) => {
+  fetch("./src/shaders/field.wgsl?v=20261012-55").then((r) => {
     if (!r.ok) throw new Error("field.wgsl: " + r.status);
     return r.text();
   }),
