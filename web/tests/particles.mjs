@@ -223,6 +223,9 @@ assert.match(field, /separation = separation \+ particleSafeDirection\(delta\)/)
 assert.match(field, /particleSafeDirection\(\s*alignment \* invCount - selfVelocity/);
 assert.match(field, /particleSafeDirection\(\s*cohesionCenter \* invCount - selfPosition/);
 assert.match(field, /particleClampMagnitude\(rawSteering, 4\.0\)/);
+assert.match(field, /let wallMargin = max/);
+assert.match(field, /var wallSteering = vec3<f32>\(0\.0\)/);
+assert.match(field, /particleClampMagnitude\(wallSteering, 1\.0\) \* 4\.0 \* dt/);
 assert.doesNotMatch(field, /delta \/ max\(distance2/);
 assert.doesNotMatch(field, /var launch = particleSafeDirection/);
 assert.match(render, /return 1\.0 - coverage \* 0\.7/);
