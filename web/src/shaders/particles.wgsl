@@ -61,6 +61,7 @@ struct ActiveCamera {
 
 @group(0) @binding(30) var<uniform> activeCamera: ActiveCamera;
 @group(0) @binding(40) var fieldDepthTexture: texture_2d<f32>;
+@group(0) @binding(42) var splatCoverageTexture: texture_2d<f32>;
 
 const PARTICLE_NEIGHBOR_SLOTS: u32 = 8u;
 const PARTICLE_EMPTY: u32 = 0xffffffffu;
@@ -123,6 +124,44 @@ fn particleDensity(index: u32) -> f32 {
 fn particleDirectionValue(velocity: vec3<f32>) -> f32 {
   if (length(velocity) <= 1e-8) { return 0.5; }
   return fract(atan2(velocity.z, velocity.x) / TAU + 1.0);
+}
+
+fn particleMetricForIndex(index: u32) -> f32 {
+  let mode = particleRenderMode();
+  if (mode == 1u) {
+    return particleDensity(index);
+  }
+  if (mode == 2u) {
+    return length(particleStates[index].velocityLife.xyz);
+  }
+  if (mode == 3u) {
+    return particleDirectionValue(particleStates[index].velocityLife.xyz);
+  }
+  return 0.0;
+}
+
+fn particleBaseColorForIndex(index: u32) -> vec3<f32> {
+  if (particleRenderMode() == 0u) {
+    return vec3<f32>(1.0);
+  }
+  return particleDiagnosticGradient(particleMetricForIndex(index));
+}
+
+fn particleSplatTransmission(pixel: vec2<f32>) -> f32 {
+  let outputSize = max(vec2<f32>(config.resolution), vec2<f32>(1.0));
+  let uv = clamp(
+    pixel / outputSize,
+    vec2<f32>(0.0),
+    vec2<f32>(0.999999)
+  );
+  let dims = textureDimensions(splatCoverageTexture);
+  let coord = clamp(
+    vec2<i32>(uv * vec2<f32>(dims)),
+    vec2<i32>(0),
+    vec2<i32>(dims) - vec2<i32>(1)
+  );
+  let coverage = textureLoad(splatCoverageTexture, coord, 0).a;
+  return 1.0 - clamp(coverage, 0.0, 1.0);
 }
 
 fn projectParticle(position: vec3<f32>) -> vec4<f32> {
@@ -209,16 +248,7 @@ fn particlePointVertex(
   out.viewDepth = centerDepth;
   out.worldRadius = worldRadius;
   out.centerWorld = state.positionRadius.xyz;
-  let mode = particleRenderMode();
-  if (mode == 1u) {
-    out.metric = particleDensity(instanceIndex);
-  } else if (mode == 2u) {
-    out.metric = length(state.velocityLife.xyz);
-  } else if (mode == 3u) {
-    out.metric = particleDirectionValue(state.velocityLife.xyz);
-  } else {
-    out.metric = 0.0;
-  }
+  out.metric = particleMetricForIndex(instanceIndex);
   return out;
 }
 
@@ -263,7 +293,9 @@ fn particlePointFragment(in: PointOut) -> @location(0) vec4<f32> {
     baseColor = particleDiagnosticGradient(in.metric);
   }
   let color = baseColor * (0.28 + 0.72 * diffuse + 0.18 * rim);
-  let alpha = smoothstep(1.0, 0.82, r2) * 0.95;
+  let transmission = particleSplatTransmission(in.position.xy);
+  let alpha = smoothstep(1.0, 0.82, r2) * 0.95 * transmission;
+  if (alpha <= 1.0 / 255.0) { discard; }
   return vec4<f32>(color, alpha);
 }
 
@@ -271,6 +303,7 @@ struct EdgeOut {
   @builtin(position) position: vec4<f32>,
   @location(0) alpha: f32,
   @location(1) viewDepth: f32,
+  @location(2) color: vec3<f32>,
 };
 
 @vertex
@@ -283,6 +316,7 @@ fn particleEdgeVertex(
     hidden.position = vec4<f32>(2.0, 2.0, 1.0, 1.0);
     hidden.alpha = 0.0;
     hidden.viewDepth = 0.0;
+    hidden.color = vec3<f32>(1.0);
     return hidden;
   }
 
@@ -302,6 +336,7 @@ fn particleEdgeVertex(
     out.position = vec4<f32>(2.0, 2.0, 1.0, 1.0);
     out.alpha = 0.0;
     out.viewDepth = 0.0;
+    out.color = vec3<f32>(1.0);
     return out;
   }
 
@@ -324,14 +359,17 @@ fn particleEdgeVertex(
     out.position = vec4<f32>(2.0, 2.0, 1.0, 1.0);
     out.alpha = 0.0;
     out.viewDepth = 0.0;
+    out.color = vec3<f32>(1.0);
     return out;
   }
 
   let useParticle = vertexIndex == 0u;
+  let endpointIndex = select(neighbor, particleIndex, useParticle);
   let point = select(neighborPoint, particlePoint, useParticle);
   out.position = projectParticle(point);
   out.alpha = 0.22;
   out.viewDepth = select(neighborDepth, particleDepth, useParticle);
+  out.color = particleBaseColorForIndex(endpointIndex);
   return out;
 }
 
@@ -340,6 +378,8 @@ fn particleEdgeFragment(in: EdgeOut) -> @location(0) vec4<f32> {
   if (in.alpha <= 0.0 || particleOccluded(in.position.xy, in.viewDepth)) {
     discard;
   }
-  let alpha = in.alpha;
-  return vec4<f32>(vec3<f32>(1.0), alpha);
+  let transmission = particleSplatTransmission(in.position.xy);
+  let alpha = in.alpha * transmission;
+  if (alpha <= 1.0 / 255.0) { discard; }
+  return vec4<f32>(in.color, alpha);
 }
