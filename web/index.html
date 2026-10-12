@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>🦊</title>
+  <style>
+    html, body { width:100%; height:100%; margin:0; overflow:hidden; background:#000; color:#ddd; }
+    body { font:var(--fox-ui-font-size, 12px)/1.3 ui-monospace,SFMono-Regular,Menlo,monospace; }
+    canvas { width:100%; height:100%; display:block; }
+    #hud {
+      position:fixed; right:12px; top:10px; padding:5px 7px;
+      background:rgb(0 0 0 / .45); user-select:none; pointer-events:none;
+      white-space:pre; opacity:.8;
+    }
+    #controls {
+      position:fixed; left:12px; top:10px; width:min(380px, calc(100vw - 46px)); box-sizing:border-box; max-height:calc(100vh - 20px); overflow:auto; padding:8px 10px 10px;
+      background:rgb(0 0 0 / .55); border:1px solid rgb(255 255 255 / .12);
+      backdrop-filter:blur(6px); user-select:none;
+    }
+    #controls .title { margin-bottom:6px; opacity:.8; letter-spacing:.08em; }
+    #config-actions { display:flex; align-items:center; gap:6px; margin-bottom:7px; }
+    #config-actions button { padding:3px 8px; border:1px solid rgb(255 255 255 / .18); border-radius:2px; background:rgb(20 20 20 / .8); color:#ddd; font:inherit; cursor:pointer; }
+    #config-status { margin-left:auto; opacity:.6; font-size:11px; }
+    #camera-status { margin:0 0 7px; padding:5px 7px; border:1px solid rgb(255 255 255 / .12); background:rgb(255 255 255 / .035); font-weight:700; }
+    #controls details { border-top:1px solid rgb(255 255 255 / .08); padding-top:3px; margin-top:3px; }
+    #controls summary { cursor:pointer; opacity:.9; padding:3px 0; font-weight:700; }
+    #controls details.subgroup { margin-top:4px; margin-bottom:4px; padding-left:7px; border-left:1px solid rgb(255 255 255 / .08); border-top:0; }
+    #controls details.subgroup > summary { opacity:.82; }
+    #controls details > :not(summary) { margin-left:14px; }
+    #controls .readonly { opacity:.55; }
+    #controls label {
+      display:grid; grid-template-columns:minmax(0, 1fr) 142px; gap:10px; align-items:center;
+      margin:4px 0;
+    }
+    #controls input {
+      width:88px; box-sizing:border-box; padding:2px 4px;
+      border:1px solid rgb(255 255 255 / .18); border-radius:2px;
+      background:rgb(20 20 20 / .8); color:#ddd; font:inherit; text-align:right;
+    }
+    #controls select {
+      width:142px; box-sizing:border-box; padding:2px 4px;
+      border:1px solid rgb(255 255 255 / .18); border-radius:2px;
+      background:rgb(20 20 20 / .8); color:#ddd; font:inherit;
+    }
+    #controls input:read-only { opacity:.6; cursor:default;
+    }
+    #controls input[type="checkbox"] { width:auto; justify-self:end; }
+    #analysis-actions { display:flex; align-items:center; gap:6px; margin:5px 0; }
+    #analysis-actions button { padding:3px 8px; border:1px solid rgb(255 255 255 / .18); border-radius:2px; background:rgb(20 20 20 / .8); color:#ddd; font:inherit; cursor:pointer; }
+    #analysis-actions button:disabled { opacity:.45; cursor:default; }
+    #analysis-results { margin-top:6px; margin-bottom:2px; padding:8px; box-sizing:border-box; width:calc(100% - 14px); overflow-wrap:anywhere; white-space:pre-wrap; background:rgb(255 255 255 / .035); border:1px solid rgb(255 255 255 / .08); color:#ccc; font:inherit; line-height:1.5; }
+    #controls { width:min(470px,calc(100vw - 32px)); height:min(80vh,760px); min-width:320px; min-height:120px; max-width:calc(100vw - 8px); max-height:calc(100vh - 8px); overflow:hidden; padding:0; resize:both; display:flex; flex-direction:column; z-index:20; }
+    #controls.collapsed { height:auto !important; min-height:0; resize:none; }
+    #controls.collapsed #controls-body { display:none; }
+    #controls-title { flex:0 0 auto; padding:7px 9px; opacity:.9; letter-spacing:.08em; cursor:move; display:flex; align-items:center; gap:5px; border-bottom:1px solid rgb(255 255 255 / .09); }
+    #controls-toggle { width:18px; padding:0; border:0; background:transparent; color:#ddd; cursor:pointer; text-align:left; }
+    #controls-body { overflow:auto; min-height:0; padding:6px 18px 10px 9px; }
+    #controls .control-row { display:grid; grid-template-columns:minmax(100px,1fr) minmax(210px,58%); gap:10px; align-items:center; margin:4px 0; }
+    #controls details > .control-row,
+    #controls details > details.subgroup,
+    #controls #analysis > label,
+    #controls #analysis > #analysis-actions,
+    #controls #analysis > #analysis-results { margin-left:14px; }
+    #controls .control-widget { justify-self:end; width:100%; max-width:275px; }
+    #controls .bool-toggle { width:28px; border:0; padding:0; background:transparent; color:#ddd; text-align:right; cursor:pointer; font-size:18px; line-height:1; }
+    #controls .action-control { box-sizing:border-box; padding:3px 8px; border:1px solid rgb(255 255 255 / .18); border-radius:2px; background:rgb(20 20 20 / .8); color:#ddd; font:inherit; cursor:pointer; text-align:center; }
+    #controls .color-control { width:72px; height:22px; padding:0; border:1px solid rgb(255 255 255 / .18); background:transparent; cursor:pointer; justify-self:end; }
+    #controls .numeric-control { display:grid; grid-template-columns:48px var(--fox-slider-width, 82px) 48px 18px 68px; gap:3px; align-items:center; width:auto; max-width:none; }
+    #controls .numeric-control input[type="number"] { min-width:0; width:100%; box-sizing:border-box; padding:2px 3px; }
+    #controls input[type="range"] { width:100%; min-width:50px; margin:0; padding:0; accent-color:#bbb; }
+    #controls .precision-toggle { padding:0; border:0; background:transparent; color:#bbb; cursor:pointer; }
+    #precision-slider-panel { position:fixed; left:12px; right:12px; bottom:12px; z-index:30; padding:8px 10px; box-sizing:border-box; background:rgb(0 0 0 / .72); border:1px solid rgb(255 255 255 / .15); backdrop-filter:blur(8px); display:grid; grid-template-columns:82px minmax(120px,1fr) 82px; gap:8px; align-items:center; }
+    #precision-slider-panel[hidden] { display:none; }
+    #precision-slider-panel input[type="number"] { width:82px; padding:3px; box-sizing:border-box; background:#111; color:#ddd; border:1px solid rgb(255 255 255 / .18); text-align:right; }
+    #precision-slider-panel input[type="range"] { width:100%; }
+    #error {
+      position:fixed; inset:0; display:none; place-items:center; padding:10vw;
+      background:#080808; color:#eee; font:14px/1.5 system-ui,sans-serif;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="view"></canvas>
+  <div id="hud"></div>
+  <div id="controls">
+    <div class="title">FOX CONFIGURATION</div>
+    <div id="camera-status">camera free | input speed 0.550</div>
+    <div id="config-actions"><button id="save-config">Save</button><button id="load-config">Load</button><span id="config-status">v24</span></div>
+    <details id="analysis">
+      <summary>analysis</summary>
+      <label><span>test</span><select id="analysis-test"><option value="traversal-bakeoff">Traversal bake-off</option><option value="subdivision-scaling">Subdivision scaling</option></select></label>
+      <div id="analysis-actions"><button id="run-analysis">Run analysis</button></div>
+      <pre id="analysis-results">idle</pre>
+    </details>
+    <div id="control-fields"></div>
+  </div>
+  <div id="error"></div>
+  <script>
+    (() => {
+      const showStartupError = (message) => {
+        const error = document.querySelector("#error");
+        if (!error) return;
+        error.style.display = "grid";
+        error.style.whiteSpace = "pre-wrap";
+        error.style.overflowWrap = "anywhere";
+        error.textContent = "Fox startup error\n\n" + message;
+      };
+      window.addEventListener("error", (event) => {
+        if (window.__foxReady) return;
+        showStartupError(
+          (event.message || "Unknown JavaScript error") +
+          (event.filename
+            ? "\n" + event.filename +
+              ":" + event.lineno + ":" + event.colno
+            : "")
+        );
+      });
+      window.addEventListener("unhandledrejection", (event) => {
+        if (window.__foxReady) return;
+        const reason = event.reason;
+        showStartupError(
+          (reason && (reason.stack || reason.message)) ||
+          String(reason)
+        );
+      });
+    })();
+  </script>
+  <script type="module" src="./src/main.js?v=20261011-44"></script>
+</body>
+</html>
