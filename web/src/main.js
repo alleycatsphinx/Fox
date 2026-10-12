@@ -108,7 +108,7 @@ const [
   refineSelectWGSL,
   refineSelectSubgroupWGSL,
 ] = await Promise.all([
-  fetch("./src/shaders/field.wgsl?v=20261012-59").then((r) => {
+  fetch("./src/shaders/field.wgsl?v=20261012-61").then((r) => {
     if (!r.ok) throw new Error("field.wgsl: " + r.status);
     return r.text();
   }),
@@ -1425,8 +1425,12 @@ function restructureConfigGroups() {
       const edge = particles.fields.find(
         (spec) => spec.key === "particleEdgesEnabled"
       );
+      const edgeOpacity = particles.fields.find(
+        (spec) => spec.key === "particleEdgeOpacity"
+      );
       particles.fields = [
         ...(edge ? [edge] : []),
+        ...(edgeOpacity ? [edgeOpacity] : []),
         field("mode", "particleRenderMode", null, {
           cpuOnly: true,
           integer: true,
