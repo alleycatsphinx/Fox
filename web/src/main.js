@@ -1,8 +1,8 @@
 import { CONFIG, CONFIG_BYTES, createDefaultState, packConfig } from "./config.js?v=20261009-17";
 import { createVoxelSystem } from "./voxel.js?v=20261011-34";
 import { createNavigationSystem } from "./navigation.js";
-import { createGaussianSplatSystem } from "./splat.js?v=20261011-29";
-import { createParticleSystem } from "./particles.js?v=20261012-51";
+import { createGaussianSplatSystem } from "./splat.js?v=20261012-52";
+import { createParticleSystem } from "./particles.js?v=20261012-52";
 import { createFluidSystem } from "./fluid.js?v=20261011-43";
 
 const CONFIG_SCHEMA_VERSION = 34;
@@ -108,7 +108,7 @@ const [
   refineSelectWGSL,
   refineSelectSubgroupWGSL,
 ] = await Promise.all([
-  fetch("./src/shaders/field.wgsl?v=20261012-51").then((r) => {
+  fetch("./src/shaders/field.wgsl?v=20261012-52").then((r) => {
     if (!r.ok) throw new Error("field.wgsl: " + r.status);
     return r.text();
   }),
@@ -116,7 +116,7 @@ const [
     if (!r.ok) throw new Error("present.wgsl: " + r.status);
     return r.text();
   }),
-  fetch("./src/shaders/particles.wgsl?v=20261012-48").then((r) => {
+  fetch("./src/shaders/particles.wgsl?v=20261012-52").then((r) => {
     if (!r.ok) throw new Error("particles.wgsl: " + r.status);
     return r.text();
   }),
@@ -4731,6 +4731,11 @@ function frame(now) {
       boundsMax: voxelSystem.volumeMax,
     });
   }
+  particleSystem.setSplatCoverageView(
+    cpuInput.splatEnabled && splatSystem.count > 0
+      ? splatSystem.coverageView
+      : null
+  );
 
   packEffectiveConfig();
   device.queue.writeBuffer(configBuffer, 0, packedConfig);
