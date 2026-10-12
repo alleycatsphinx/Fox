@@ -4153,7 +4153,7 @@ fn particleCollisionNormal(position: vec3<f32>, epsilon: f32) -> vec3<f32> {
   );
 }
 
-fn particleSurfaceNormal(position: vec3<f32>, epsilon: f32) -> vec3<f32> {
+fn particleSurfaceGradient(position: vec3<f32>, epsilon: f32) -> vec3<f32> {
   let e = max(epsilon, 1e-6);
   let k1 = vec3<f32>(1.0, -1.0, -1.0);
   let k2 = vec3<f32>(-1.0, -1.0, 1.0);
@@ -4164,7 +4164,7 @@ fn particleSurfaceNormal(position: vec3<f32>, epsilon: f32) -> vec3<f32> {
     k2 * mapScene(position + k2 * e).distance +
     k3 * mapScene(position + k3 * e).distance +
     k4 * mapScene(position + k4 * e).distance;
-  return particleSafeDirection(gradient);
+  return gradient / (4.0 * e);
 }
 
 fn particleSurfaceAttraction(
@@ -4176,23 +4176,39 @@ fn particleSurfaceAttraction(
 
   let sample = mapScene(position);
   let distance = sample.distance;
-  let epsilon = max(particleRadius * 0.5, 1e-5);
-  let normal = particleSurfaceNormal(position, epsilon);
-  if (dot(normal, normal) <= 1e-12) {
+  let epsilonMinimum = max(particleRadius * 0.5, 1e-5);
+  let epsilonMaximum = max(
+    epsilonMinimum,
+    particleConfig.shapeTime.y * 0.5
+  );
+  let epsilon = clamp(
+    abs(distance) * 0.25,
+    epsilonMinimum,
+    epsilonMaximum
+  );
+  let gradient = particleSurfaceGradient(position, epsilon);
+  let gradient2 = dot(gradient, gradient);
+  if (
+    !particleVectorValid(gradient) ||
+    !(gradient2 > 1e-12) ||
+    !(gradient2 < 1e20)
+  ) {
     return vec3<f32>(0.0);
   }
 
-  let towardSurface = select(normal, -normal, distance > 0.0);
   let falloffDistance = max(
     particleConfig.shapeTime.y,
     particleRadius * 8.0
   );
-  let magnitude = strength * clamp(
-    abs(distance) / max(falloffDistance, 1e-6),
-    0.0,
-    1.0
+  let regularization = 1e-4;
+  let projection =
+    -distance * gradient / (gradient2 + regularization);
+  let attraction = projection *
+    (strength / max(falloffDistance, 1e-6));
+  return particleClampMagnitude(
+    attraction,
+    strength
   );
-  return towardSurface * magnitude;
 }
 
 @compute @workgroup_size(256)
