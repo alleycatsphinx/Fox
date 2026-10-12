@@ -43,6 +43,9 @@ struct ParticleConfig {
   volumeMin: vec4<f32>,
   volumeMax: vec4<f32>,
   flow: vec4<f32>,
+  capsuleA: vec4<f32>,
+  capsuleB: vec4<f32>,
+  capsuleVelocityActive: vec4<f32>,
 };
 
 struct ParticleState {
@@ -160,8 +163,11 @@ fn particleSplatTransmission(pixel: vec2<f32>) -> f32 {
     vec2<i32>(0),
     vec2<i32>(dims) - vec2<i32>(1)
   );
-  let coverage = textureLoad(splatCoverageTexture, coord, 0).a;
-  return 1.0 - clamp(coverage, 0.0, 1.0);
+  let coverage = clamp(textureLoad(splatCoverageTexture, coord, 0).a, 0.0, 1.0);
+  // Coverage alone has no splat depth, so it must never hard-occlude a
+  // particle. Keep this as a soft blend until the splat renderer exposes a
+  // true per-pixel depth surface.
+  return 1.0 - coverage * 0.7;
 }
 
 fn projectParticle(position: vec3<f32>) -> vec4<f32> {
