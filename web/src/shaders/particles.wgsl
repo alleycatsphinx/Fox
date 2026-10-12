@@ -64,6 +64,66 @@ struct ActiveCamera {
 
 const PARTICLE_NEIGHBOR_SLOTS: u32 = 8u;
 const PARTICLE_EMPTY: u32 = 0xffffffffu;
+const DIAGNOSTIC_REVERSE: u32 = 16384u;
+const TAU: f32 = 6.283185307179586;
+
+fn particleRenderMode() -> u32 {
+  return (particleConfig.control.w >> 8u) & 3u;
+}
+
+fn particleDiagnosticReverse() -> bool {
+  let effects = u32(config.cameraPosition.w + 0.5);
+  return (effects & DIAGNOSTIC_REVERSE) != 0u;
+}
+
+fn particleBump3y(x: vec3<f32>, yoffset: vec3<f32>) -> vec3<f32> {
+  let y = vec3<f32>(1.0) - x * x - yoffset;
+  return clamp(y, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn particleSpectralZucconi6(x0: f32) -> vec3<f32> {
+  let x = clamp(x0, 0.0, 1.0);
+  let c1 = vec3<f32>(3.54585104, 2.93225262, 2.41593945);
+  let x1 = vec3<f32>(0.69549072, 0.49228336, 0.27699880);
+  let y1 = vec3<f32>(0.02312639, 0.15225084, 0.52607955);
+  let c2 = vec3<f32>(3.90307140, 3.21182957, 3.96587128);
+  let x2 = vec3<f32>(0.11748627, 0.86755042, 0.66077860);
+  let y2 = vec3<f32>(0.84897130, 0.88445281, 0.73949448);
+  return particleBump3y(c1 * (x - x1), y1)
+    + particleBump3y(c2 * (x - x2), y2);
+}
+
+fn particleDiagnosticGradient(value0: f32) -> vec3<f32> {
+  var value = value0;
+  if (particleDiagnosticReverse()) {
+    value = 1.0 - value;
+  }
+  value = clamp(
+    value * max(config.diagnosticSettings.x, 0.0),
+    0.0,
+    1.0
+  );
+  value = mix(config.diagnosticSettings.y, config.diagnosticSettings.z, value);
+  return particleSpectralZucconi6(clamp(value, 0.0, 1.0));
+}
+
+fn particleDensity(index: u32) -> f32 {
+  let count = max(min(particleConfig.control.z, PARTICLE_NEIGHBOR_SLOTS), 1u);
+  var occupied = 0u;
+  for (var slot = 0u; slot < PARTICLE_NEIGHBOR_SLOTS; slot = slot + 1u) {
+    if (slot >= count) { break; }
+    let neighbor = particleNeighbors[index * PARTICLE_NEIGHBOR_SLOTS + slot];
+    if (neighbor != PARTICLE_EMPTY && neighbor < particleConfig.control.x) {
+      occupied = occupied + 1u;
+    }
+  }
+  return f32(occupied) / f32(count);
+}
+
+fn particleDirectionValue(velocity: vec3<f32>) -> f32 {
+  if (length(velocity) <= 1e-8) { return 0.5; }
+  return fract(atan2(velocity.z, velocity.x) / TAU + 1.0);
+}
 
 fn projectParticle(position: vec3<f32>) -> vec4<f32> {
   let delta = position - activeCamera.positionClearance.xyz;
@@ -94,6 +154,7 @@ struct PointOut {
   @location(2) viewDepth: f32,
   @location(3) worldRadius: f32,
   @location(4) centerWorld: vec3<f32>,
+  @location(5) metric: f32,
 };
 
 @vertex
@@ -116,6 +177,7 @@ fn particlePointVertex(
     hidden.viewDepth = 0.0;
     hidden.worldRadius = 0.0;
     hidden.centerWorld = vec3<f32>(0.0);
+    hidden.metric = 0.0;
     return hidden;
   }
 
@@ -124,8 +186,7 @@ fn particlePointVertex(
     state.positionRadius.xyz - activeCamera.positionClearance.xyz,
     config.cameraForward.xyz
   );
-  let renderScale = max(particleConfig.shapeTime.z, 0.01);
-  let worldRadius = max(state.positionRadius.w * renderScale, 1e-7);
+  let worldRadius = max(state.positionRadius.w, 1e-7);
   var clip = projectParticle(state.positionRadius.xyz);
   let corner = corners[vertexIndex];
 
@@ -148,6 +209,16 @@ fn particlePointVertex(
   out.viewDepth = centerDepth;
   out.worldRadius = worldRadius;
   out.centerWorld = state.positionRadius.xyz;
+  let mode = particleRenderMode();
+  if (mode == 1u) {
+    out.metric = particleDensity(instanceIndex);
+  } else if (mode == 2u) {
+    out.metric = length(state.velocityLife.xyz);
+  } else if (mode == 3u) {
+    out.metric = particleDirectionValue(state.velocityLife.xyz);
+  } else {
+    out.metric = 0.0;
+  }
   return out;
 }
 
@@ -186,14 +257,12 @@ fn particlePointFragment(in: PointOut) -> @location(0) vec4<f32> {
   let lightDirection = toLight / max(length(toLight), 1e-6);
   let diffuse = max(dot(worldNormal, lightDirection), 0.0);
   let rim = pow(max(1.0 - sphereZ, 0.0), 2.0);
-  let speedGlow = clamp(in.speed * 0.5, 0.0, 1.0);
-  let baseColor = mix(
-    vec3<f32>(0.4, 0.75, 1.0),
-    vec3<f32>(1.0, 0.72, 0.28),
-    speedGlow
-  );
-  let color = baseColor * (0.28 + 0.72 * diffuse) +
-    vec3<f32>(0.18, 0.28, 0.4) * rim;
+  let mode = particleRenderMode();
+  var baseColor = vec3<f32>(1.0);
+  if (mode != 0u) {
+    baseColor = particleDiagnosticGradient(in.metric);
+  }
+  let color = baseColor * (0.28 + 0.72 * diffuse + 0.18 * rim);
   let alpha = smoothstep(1.0, 0.82, r2) * 0.95;
   return vec4<f32>(color, alpha);
 }
@@ -272,5 +341,5 @@ fn particleEdgeFragment(in: EdgeOut) -> @location(0) vec4<f32> {
     discard;
   }
   let alpha = in.alpha;
-  return vec4<f32>(vec3<f32>(0.5, 0.82, 1.0), alpha);
+  return vec4<f32>(vec3<f32>(1.0), alpha);
 }
