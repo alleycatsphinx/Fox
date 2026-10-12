@@ -47,6 +47,11 @@ export function createParticleSystem(
     size: PARTICLE_MAX_COUNT * PARTICLE_NEIGHBOR_SLOTS * 4,
     usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
   });
+  const steeringBuffer = device.createBuffer({
+    label: "Particles / Boids Steering",
+    size: PARTICLE_MAX_COUNT * 16,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+  });
   const particleConfigBuffer = device.createBuffer({
     label: "Particles / Configuration",
     size: PARTICLE_CONFIG_BYTES,
@@ -57,6 +62,11 @@ export function createParticleSystem(
     label: "Particles / Reset",
     layout: "auto",
     compute: { module: fieldModule, entryPoint: "particleResetMain" },
+  });
+  const flockingPipeline = device.createComputePipeline({
+    label: "Particles / Boids Steering",
+    layout: "auto",
+    compute: { module: fieldModule, entryPoint: "particleFlockingMain" },
   });
   const simulatePipeline = device.createComputePipeline({
     label: "Particles / Simulate",
@@ -81,6 +91,7 @@ export function createParticleSystem(
       { binding: 35, resource: { buffer: particleConfigBuffer } },
       { binding: 36, resource: { buffer: particleBuffer } },
       { binding: 39, resource: { buffer: neighborBuffer } },
+      { binding: 41, resource: { buffer: steeringBuffer } },
     ],
   });
 
@@ -95,8 +106,22 @@ export function createParticleSystem(
       { binding: 15, resource: { buffer: voxelResources.refinedDistanceBuffer } },
       { binding: 20, resource: { buffer: voxelResources.refinedNodeBuffer } },
       { binding: 25, resource: { buffer: voxelResources.grandchildDistanceBuffer } },
+      { binding: 30, resource: { buffer: activeCameraBuffer } },
       { binding: 35, resource: { buffer: particleConfigBuffer } },
       { binding: 36, resource: { buffer: particleBuffer } },
+      { binding: 39, resource: { buffer: neighborBuffer } },
+      { binding: 41, resource: { buffer: steeringBuffer } },
+    ],
+  });
+
+  const flockingBindGroup = device.createBindGroup({
+    label: "Particles / Boids Steering Bind Group",
+    layout: flockingPipeline.getBindGroupLayout(0),
+    entries: [
+      { binding: 35, resource: { buffer: particleConfigBuffer } },
+      { binding: 36, resource: { buffer: particleBuffer } },
+      { binding: 39, resource: { buffer: neighborBuffer } },
+      { binding: 41, resource: { buffer: steeringBuffer } },
     ],
   });
 
@@ -191,6 +216,7 @@ export function createParticleSystem(
   let edgeEnabled = false;
   let neighborCount = 8;
   let renderModeValue = 0;
+  let flockingActive = false;
   let resetRequested = true;
   let spatialDirty = true;
 
@@ -202,6 +228,11 @@ export function createParticleSystem(
     implicitCollision = true,
     voxelCollision = false,
     rain = false,
+    rainMinimumHeight = -0.5,
+    rainStartingHeight = 0.5,
+    mouseInjection = false,
+    mouseRate = 1024,
+    mouseForce = 2,
     dt = 0,
     gravity = 0,
     damping = 0.05,
@@ -209,7 +240,9 @@ export function createParticleSystem(
     radius = 0.002,
     neighborRadius = 0.015,
     renderMode = 0,
-    flow = 0.2,
+    boidsSeparation = 1,
+    boidsAlignment = 0.5,
+    boidsCohesion = 0.35,
     time = 0,
     volumeMin = [-0.5, -0.5, -0.5],
     volumeMax = [0.5, 0.5, 0.5],
@@ -238,6 +271,10 @@ export function createParticleSystem(
     edgeEnabled = !!renderEdges;
     neighborCount = Math.min(Math.max(Math.floor(nearestNeighbors), 1), 8);
     renderModeValue = Math.min(Math.max(Math.floor(renderMode), 0), 3);
+    flockingActive =
+      Math.abs(boidsSeparation) +
+      Math.abs(boidsAlignment) +
+      Math.abs(boidsCohesion) > 1e-6;
 
     const buffer = new ArrayBuffer(PARTICLE_CONFIG_BYTES);
     const u32 = new Uint32Array(buffer);
@@ -250,6 +287,7 @@ export function createParticleSystem(
       (rain ? 1 : 0) |
       (renderEnabled ? 2 : 0) |
       (edgeEnabled ? 4 : 0) |
+      (mouseInjection ? 8 : 0) |
       (renderModeValue << 8);
 
     f32[4] = Math.min(Math.max(dt, 0), 0.05);
@@ -259,14 +297,47 @@ export function createParticleSystem(
 
     f32[8] = Math.max(radius, 1e-6);
     f32[9] = Math.max(neighborRadius, 0);
-    f32[10] = 1.0;
+    f32[10] = rainMinimumHeight;
     f32[11] = time;
 
-    f32.set([volumeMin[0], volumeMin[1], volumeMin[2], 0], 12);
-    f32.set([volumeMax[0], volumeMax[1], volumeMax[2], 0], 16);
-    f32[20] = flow;
+    f32.set(
+      [volumeMin[0], volumeMin[1], volumeMin[2], rainStartingHeight],
+      12
+    );
+    f32.set(
+      [volumeMax[0], volumeMax[1], volumeMax[2], Math.max(mouseRate, 0)],
+      16
+    );
+    f32.set([
+      Math.max(boidsSeparation, 0),
+      Math.max(boidsAlignment, 0),
+      Math.max(boidsCohesion, 0),
+      Math.max(mouseForce, 0),
+    ], 20);
 
     device.queue.writeBuffer(particleConfigBuffer, 0, buffer);
+  }
+
+  function encodeLocality(encoder, workgroups) {
+    encoder.clearBuffer(cellHeadBuffer);
+
+    const build = encoder.beginComputePass({
+      label: "Particles / Build 64^3 Locality",
+    });
+    build.setPipeline(buildPipeline);
+    build.setBindGroup(0, buildBindGroup);
+    build.dispatchWorkgroups(workgroups);
+    build.end();
+
+    const neighbors = encoder.beginComputePass({
+      label: "Particles / Nearest Neighbor Graph",
+    });
+    neighbors.setPipeline(neighborPipeline);
+    neighbors.setBindGroup(0, neighborBindGroup);
+    neighbors.dispatchWorkgroups(workgroups);
+    neighbors.end();
+
+    spatialDirty = false;
   }
 
   function encodeSimulation(encoder) {
@@ -282,13 +353,22 @@ export function createParticleSystem(
       reset.end();
       resetRequested = false;
       spatialDirty = true;
-
-      // Keep initialization deterministic: render the freshly seeded state for
-      // one frame before any integration/collision step can modify it.
       return true;
     }
 
     if (enabled) {
+      if (flockingActive) {
+        if (spatialDirty) encodeLocality(encoder, workgroups);
+
+        const flocking = encoder.beginComputePass({
+          label: "Particles / Boids Steering",
+        });
+        flocking.setPipeline(flockingPipeline);
+        flocking.setBindGroup(0, flockingBindGroup);
+        flocking.dispatchWorkgroups(workgroups);
+        flocking.end();
+      }
+
       const simulate = encoder.beginComputePass({
         label: "Particles / Simulate",
       });
@@ -300,25 +380,7 @@ export function createParticleSystem(
     }
 
     if ((edgeEnabled || renderModeValue === 1) && spatialDirty) {
-      encoder.clearBuffer(cellHeadBuffer);
-
-      const build = encoder.beginComputePass({
-        label: "Particles / Build 64^3 Locality",
-      });
-      build.setPipeline(buildPipeline);
-      build.setBindGroup(0, buildBindGroup);
-      build.dispatchWorkgroups(workgroups);
-      build.end();
-
-      const neighbors = encoder.beginComputePass({
-        label: "Particles / Nearest Neighbor Graph",
-      });
-      neighbors.setPipeline(neighborPipeline);
-      neighbors.setBindGroup(0, neighborBindGroup);
-      neighbors.dispatchWorkgroups(workgroups);
-      neighbors.end();
-
-      spatialDirty = false;
+      encodeLocality(encoder, workgroups);
     }
 
     return true;
