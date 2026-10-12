@@ -4218,16 +4218,21 @@ fn particleCapsuleSdf(
   return length(point - particleCapsuleClosestPoint(point, a, b)) - radius;
 }
 
+struct ParticleCapsuleResult {
+  position: vec3<f32>,
+  velocity: vec3<f32>,
+};
+
 fn particleApplyCapsuleImpulse(
   position0: vec3<f32>,
   velocity0: vec3<f32>,
   particleRadius: f32
-) -> array<vec3<f32>, 2> {
+) -> ParticleCapsuleResult {
   var position = position0;
   var velocity = velocity0;
 
   if (particleConfig.capsuleVelocityActive.w <= 0.5) {
-    return array<vec3<f32>, 2>(position, velocity);
+    return ParticleCapsuleResult(position, velocity);
   }
 
   let a = particleConfig.capsuleA.xyz;
@@ -4239,7 +4244,7 @@ fn particleApplyCapsuleImpulse(
   let signedDistance = particleCapsuleSdf(position, a, b, combinedRadius);
 
   if (signedDistance >= 0.0) {
-    return array<vec3<f32>, 2>(position, velocity);
+    return ParticleCapsuleResult(position, velocity);
   }
 
   let closest = particleCapsuleClosestPoint(position, a, b);
@@ -4259,7 +4264,7 @@ fn particleApplyCapsuleImpulse(
     velocity = velocity - normal * inward * (1.0 + restitution);
   }
 
-  return array<vec3<f32>, 2>(position, velocity);
+  return ParticleCapsuleResult(position, velocity);
 }
 
 @compute @workgroup_size(256)
@@ -4397,8 +4402,8 @@ fn particleSimulateMain(@builtin(global_invocation_id) id: vec3<u32>) {
   velocity = velocity * exp(-max(particleConfig.dynamics.z, 0.0) * dt);
 
   let capsuleResult = particleApplyCapsuleImpulse(position, velocity, radius);
-  position = capsuleResult[0];
-  velocity = capsuleResult[1];
+  position = capsuleResult.position;
+  velocity = capsuleResult.velocity;
 
   // Keep pathological steering/collision states from driving every particle
   // into the same volume corner. The capsule speed expands this bound so an
