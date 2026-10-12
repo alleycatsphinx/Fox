@@ -100,31 +100,31 @@ const [
   refineSelectWGSL,
   refineSelectSubgroupWGSL,
 ] = await Promise.all([
-  fetch("./src/shaders/field.wgsl?v=20261011-43").then((r) => {
+  fetch("./src/shaders/field.wgsl?v=20261011-47").then((r) => {
     if (!r.ok) throw new Error("field.wgsl: " + r.status);
     return r.text();
   }),
-  fetch("./src/shaders/present.wgsl").then((r) => {
+  fetch("./src/shaders/present.wgsl?v=20261011-47").then((r) => {
     if (!r.ok) throw new Error("present.wgsl: " + r.status);
     return r.text();
   }),
-  fetch("./src/shaders/particles.wgsl?v=20261011-35").then((r) => {
+  fetch("./src/shaders/particles.wgsl?v=20261011-47").then((r) => {
     if (!r.ok) throw new Error("particles.wgsl: " + r.status);
     return r.text();
   }),
-  fetch("./src/shaders/fluid-sim.wgsl?v=20261011-43").then((r) => {
+  fetch("./src/shaders/fluid-sim.wgsl?v=20261011-47").then((r) => {
     if (!r.ok) throw new Error("fluid-sim.wgsl: " + r.status);
     return r.text();
   }),
-  fetch("./src/shaders/fluid-render.wgsl?v=20261011-43").then((r) => {
+  fetch("./src/shaders/fluid-render.wgsl?v=20261011-47").then((r) => {
     if (!r.ok) throw new Error("fluid-render.wgsl: " + r.status);
     return r.text();
   }),
-  fetch("./src/shaders/refine-select.wgsl").then((r) => {
+  fetch("./src/shaders/refine-select.wgsl?v=20261011-47").then((r) => {
     if (!r.ok) throw new Error("refine-select.wgsl: " + r.status);
     return r.text();
   }),
-  fetch("./src/shaders/refine-select-subgroups.wgsl").then((r) => {
+  fetch("./src/shaders/refine-select-subgroups.wgsl?v=20261011-47").then((r) => {
     if (!r.ok) throw new Error(
       "refine-select-subgroups.wgsl: " + r.status
     );
