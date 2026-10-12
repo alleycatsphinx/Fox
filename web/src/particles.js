@@ -266,6 +266,7 @@ export function createParticleSystem(
   let edgeEnabled = false;
   let neighborCount = 8;
   let renderModeValue = 0;
+  let initializationModeValue = 0;
   let flockingActive = false;
   let resetRequested = true;
   let spatialDirty = true;
@@ -278,6 +279,7 @@ export function createParticleSystem(
 
   function updateFrame({
     particleCount = PARTICLE_MAX_COUNT,
+    initializationMode = 0,
     simulate = false,
     render = false,
     renderEdges = false,
@@ -317,6 +319,16 @@ export function createParticleSystem(
     );
     if (nextCount !== count) {
       count = nextCount;
+      resetRequested = true;
+      spatialDirty = true;
+    }
+
+    const nextInitializationMode = Math.min(
+      Math.max(Math.round(initializationMode), 0),
+      1
+    );
+    if (nextInitializationMode !== initializationModeValue) {
+      initializationModeValue = nextInitializationMode;
       resetRequested = true;
       spatialDirty = true;
     }
@@ -417,6 +429,7 @@ export function createParticleSystem(
       (renderEnabled ? 2 : 0) |
       (edgeEnabled ? 4 : 0) |
       (capsuleActiveForFrame ? 8 : 0) |
+      (initializationModeValue << 4) |
       (renderModeValue << 8);
 
     f32[4] = Math.min(Math.max(dt, 0), 0.05);
