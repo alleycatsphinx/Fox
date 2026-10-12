@@ -2,7 +2,7 @@ import { CONFIG, CONFIG_BYTES, createDefaultState, packConfig } from "./config.j
 import { createVoxelSystem } from "./voxel.js?v=20261011-34";
 import { createNavigationSystem } from "./navigation.js";
 import { createGaussianSplatSystem } from "./splat.js?v=20261012-52";
-import { createParticleSystem } from "./particles.js?v=20261012-53";
+import { createParticleSystem } from "./particles.js?v=20261012-54";
 import { createFluidSystem } from "./fluid.js?v=20261011-43";
 
 const CONFIG_SCHEMA_VERSION = 34;
@@ -108,7 +108,7 @@ const [
   refineSelectWGSL,
   refineSelectSubgroupWGSL,
 ] = await Promise.all([
-  fetch("./src/shaders/field.wgsl?v=20261012-53").then((r) => {
+  fetch("./src/shaders/field.wgsl?v=20261012-54").then((r) => {
     if (!r.ok) throw new Error("field.wgsl: " + r.status);
     return r.text();
   }),
