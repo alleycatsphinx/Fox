@@ -4200,19 +4200,53 @@ fn particleResetMain(@builtin(global_invocation_id) id: vec3<u32>) {
   let index = id.x;
   if (index >= particleConfig.control.x) { return; }
 
-  let extent = particleConfig.volumeMax.xyz - particleConfig.volumeMin.xyz;
-  let margin = extent * 0.08;
-  let innerMin = particleConfig.volumeMin.xyz + margin;
-  let innerExtent = max(extent - margin * 2.0, vec3<f32>(1e-5));
-  let random = vec3<f32>(
-    particleRandom01(index * 3u + 1u),
-    particleRandom01(index * 3u + 2u),
-    particleRandom01(index * 3u + 3u)
+  let extent = max(
+    particleConfig.volumeMax.xyz - particleConfig.volumeMin.xyz,
+    vec3<f32>(1e-6)
   );
-  let position = innerMin + random * innerExtent;
+  let center =
+    (particleConfig.volumeMin.xyz + particleConfig.volumeMax.xyz) * 0.5;
+  let initializationMode = (particleConfig.control.w >> 4u) & 1u;
+
+  var position = center;
+  var velocity = vec3<f32>(0.0);
+
+  if (initializationMode == 1u) {
+    let count = max(f32(particleConfig.control.x), 1.0);
+    let sample = f32(index) + 0.5;
+    let y = 1.0 - 2.0 * sample / count;
+    let radial = sqrt(max(1.0 - y * y, 0.0));
+    let goldenAngle = 2.39996322972865332;
+    let angle = goldenAngle * f32(index);
+    let direction = vec3<f32>(
+      cos(angle) * radial,
+      y,
+      sin(angle) * radial
+    );
+    let shellRadius =
+      min(min(extent.x, extent.y), extent.z) * 0.42;
+    position = center + direction * shellRadius;
+    let inward = particleSafeDirection(center - position);
+    let initialSpeed = max(
+      shellRadius * 0.5,
+      particleConfig.shapeTime.x * 8.0
+    );
+    velocity = inward * initialSpeed;
+  } else {
+    let margin = extent * 0.08;
+    let innerMin = particleConfig.volumeMin.xyz + margin;
+    let innerExtent = max(extent - margin * 2.0, vec3<f32>(1e-5));
+    let random = vec3<f32>(
+      particleRandom01(index * 3u + 1u),
+      particleRandom01(index * 3u + 2u),
+      particleRandom01(index * 3u + 3u)
+    );
+    position = innerMin + random * innerExtent;
+  }
+
   particleStates[index] = ParticleState(
     vec4<f32>(position, particleConfig.shapeTime.x),
-    vec4<f32>(vec3<f32>(0.0), 1.0)
+    vec4<f32>(velocity, 1.0)
   );
   particleSteering[index] = vec4<f32>(0.0);
 
