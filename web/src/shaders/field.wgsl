@@ -4397,6 +4397,39 @@ fn particleSimulateMain(@builtin(global_invocation_id) id: vec3<u32>) {
     particleConfig.flow.z > 1e-6;
   if (boidsEnabled) {
     velocity = velocity + particleSteering[index].xyz * dt;
+
+    // Traditional flocking in a finite volume needs soft wall avoidance.
+    // Without it, a coherent flock can drift into a hard boundary and the
+    // clamp/bounce response turns that drift into a persistent corner pile.
+    let boundsExtent = max(
+      particleConfig.volumeMax.xyz - particleConfig.volumeMin.xyz,
+      vec3<f32>(1e-6)
+    );
+    let wallMargin = max(
+      min(min(boundsExtent.x, boundsExtent.y), boundsExtent.z) * 0.08,
+      radius * 8.0
+    );
+    let lowerWall = particleConfig.volumeMin.xyz + vec3<f32>(wallMargin);
+    let upperWall = particleConfig.volumeMax.xyz - vec3<f32>(wallMargin);
+    var wallSteering = vec3<f32>(0.0);
+
+    if (position.x < lowerWall.x) {
+      wallSteering.x += (lowerWall.x - position.x) / wallMargin;
+    } else if (position.x > upperWall.x) {
+      wallSteering.x -= (position.x - upperWall.x) / wallMargin;
+    }
+    if (position.y < lowerWall.y) {
+      wallSteering.y += (lowerWall.y - position.y) / wallMargin;
+    } else if (position.y > upperWall.y) {
+      wallSteering.y -= (position.y - upperWall.y) / wallMargin;
+    }
+    if (position.z < lowerWall.z) {
+      wallSteering.z += (lowerWall.z - position.z) / wallMargin;
+    } else if (position.z > upperWall.z) {
+      wallSteering.z -= (position.z - upperWall.z) / wallMargin;
+    }
+
+    velocity = velocity + particleClampMagnitude(wallSteering, 1.0) * 4.0 * dt;
   }
   velocity = velocity + vec3<f32>(0.0, particleConfig.dynamics.y, 0.0) * dt;
   velocity = velocity * exp(-max(particleConfig.dynamics.z, 0.0) * dt);
