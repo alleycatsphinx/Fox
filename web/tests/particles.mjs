@@ -29,6 +29,14 @@ assert.match(host, /PARTICLE_NEIGHBOR_SLOTS = 8/);
 assert.match(host, /activeCameraBuffer/);
 assert.match(host, /binding: 30, resource: \{ buffer: activeCameraBuffer \}/);
 assert.match(host, /binding: 40, resource: fieldDepthView/);
+assert.match(host, /binding: 42, resource: splatCoverageView/);
+assert.match(host, /setSplatCoverageView\(view\)/);
+assert.match(render, /@binding\(42\) var splatCoverageTexture/);
+assert.match(render, /fn particleSplatTransmission/);
+assert.match(render, /textureLoad\(splatCoverageTexture/);
+assert.match(render, /out\.color = particleBaseColorForIndex\(endpointIndex\)/);
+assert.match(render, /return vec4<f32>\(in\.color, alpha\)/);
+assert.match(render, /particleSplatTransmission\(in\.position\.xy\)/);
 assert.match(host, /setFieldDepthView\(view\)/);
 assert.match(host, /encoder\.clearBuffer\(cellHeadBuffer\)/);
 assert.match(host, /particleResetMain/);
@@ -163,3 +171,6 @@ assert.match(voxel, /refinedNodeBuffer/);
 assert.match(voxel, /grandchildDistanceBuffer/);
 
 console.log("Fox GPU particle/spatial integration tests passed");
+
+assert.doesNotMatch(field, /\blet self\b/);
+assert.doesNotMatch(field, /\bself\./);
