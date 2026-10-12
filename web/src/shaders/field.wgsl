@@ -142,6 +142,9 @@ struct ParticleConfig {
   volumeMin: vec4<f32>,
   volumeMax: vec4<f32>,
   flow: vec4<f32>,
+  capsuleA: vec4<f32>,
+  capsuleB: vec4<f32>,
+  capsuleVelocityActive: vec4<f32>,
 };
 
 struct ParticleState {
@@ -4194,6 +4197,71 @@ fn particleClampMagnitude(value: vec3<f32>, maximum: f32) -> vec3<f32> {
   return value * (limit / sqrt(magnitude2));
 }
 
+fn particleCapsuleClosestPoint(
+  point: vec3<f32>,
+  a: vec3<f32>,
+  b: vec3<f32>
+) -> vec3<f32> {
+  let ab = b - a;
+  let denominator = dot(ab, ab);
+  if (denominator <= 1e-12) { return a; }
+  let t = clamp(dot(point - a, ab) / denominator, 0.0, 1.0);
+  return a + ab * t;
+}
+
+fn particleCapsuleSdf(
+  point: vec3<f32>,
+  a: vec3<f32>,
+  b: vec3<f32>,
+  radius: f32
+) -> f32 {
+  return length(point - particleCapsuleClosestPoint(point, a, b)) - radius;
+}
+
+fn particleApplyCapsuleImpulse(
+  position0: vec3<f32>,
+  velocity0: vec3<f32>,
+  particleRadius: f32
+) -> array<vec3<f32>, 2> {
+  var position = position0;
+  var velocity = velocity0;
+
+  if (particleConfig.capsuleVelocityActive.w <= 0.5) {
+    return array<vec3<f32>, 2>(position, velocity);
+  }
+
+  let a = particleConfig.capsuleA.xyz;
+  let b = particleConfig.capsuleB.xyz;
+  let capsuleRadius = max(particleConfig.capsuleA.w, 1e-6);
+  let restitution = max(particleConfig.capsuleB.w, 0.0);
+  let capsuleVelocity = particleConfig.capsuleVelocityActive.xyz;
+  let combinedRadius = capsuleRadius + particleRadius;
+  let signedDistance = particleCapsuleSdf(position, a, b, combinedRadius);
+
+  if (signedDistance >= 0.0) {
+    return array<vec3<f32>, 2>(position, velocity);
+  }
+
+  let closest = particleCapsuleClosestPoint(position, a, b);
+  var normal = particleSafeDirection(position - closest);
+  if (dot(normal, normal) <= 1e-12) {
+    normal = -particleSafeDirection(capsuleVelocity);
+  }
+  if (dot(normal, normal) <= 1e-12) {
+    normal = vec3<f32>(0.0, 1.0, 0.0);
+  }
+
+  position = position + normal * (-signedDistance + particleRadius * 0.02);
+
+  let relativeVelocity = velocity - capsuleVelocity;
+  let inward = dot(relativeVelocity, normal);
+  if (inward < 0.0) {
+    velocity = velocity - normal * inward * (1.0 + restitution);
+  }
+
+  return array<vec3<f32>, 2>(position, velocity);
+}
+
 @compute @workgroup_size(256)
 fn particleFlockingMain(@builtin(global_invocation_id) id: vec3<u32>) {
   let index = id.x;
@@ -4317,37 +4385,6 @@ fn particleSimulateMain(@builtin(global_invocation_id) id: vec3<u32>) {
   var generation = state.velocityLife.w;
   let dt = min(max(particleConfig.dynamics.x, 0.0), 0.05);
 
-  let mouseEnabled = (particleConfig.control.w & 8u) != 0u;
-  if (mouseEnabled && particleConfig.volumeMax.w > 0.0 && dt > 0.0) {
-    let rate = particleConfig.volumeMax.w;
-    let chance = clamp(rate * dt / max(f32(particleConfig.control.x), 1.0), 0.0, 1.0);
-    let randomPick = particleRandom01(
-      particleHash(index * 747796405u + config.frame * 2891336453u)
-    );
-    if (randomPick < chance) {
-      generation = generation + 1.0;
-      let seed = particleHash(index * 1664525u + u32(generation) * 1013904223u);
-      let jitterX = particleRandom01(seed + 11u) * 2.0 - 1.0;
-      let jitterY = particleRandom01(seed + 29u) * 2.0 - 1.0;
-      let spread = radius * 4.0;
-      let emitDistance = max(config.nearPlane * 4.0, radius * 8.0);
-      position =
-        activeCamera.positionClearance.xyz +
-        config.cameraForward.xyz * emitDistance +
-        config.cameraRight.xyz * (jitterX * spread) +
-        config.cameraUp.xyz * (jitterY * spread);
-      var launch = particleSafeDirection(
-        config.cameraForward.xyz +
-        config.cameraRight.xyz * (jitterX * 0.08) +
-        config.cameraUp.xyz * (jitterY * 0.08)
-      );
-      if (dot(launch, launch) <= 1e-12) {
-        launch = particleSafeDirection(config.cameraForward.xyz);
-      }
-      velocity = launch * particleConfig.flow.w;
-    }
-  }
-
   let startPosition = position;
   let boidsEnabled =
     particleConfig.flow.x +
@@ -4358,6 +4395,26 @@ fn particleSimulateMain(@builtin(global_invocation_id) id: vec3<u32>) {
   }
   velocity = velocity + vec3<f32>(0.0, particleConfig.dynamics.y, 0.0) * dt;
   velocity = velocity * exp(-max(particleConfig.dynamics.z, 0.0) * dt);
+
+  let capsuleResult = particleApplyCapsuleImpulse(position, velocity, radius);
+  position = capsuleResult[0];
+  velocity = capsuleResult[1];
+
+  // Keep pathological steering/collision states from driving every particle
+  // into the same volume corner. The capsule speed expands this bound so an
+  // intentional projectile impulse is never silently discarded.
+  let volumeExtent = max(
+    particleConfig.volumeMax.xyz - particleConfig.volumeMin.xyz,
+    vec3<f32>(1e-6)
+  );
+  let normalSpeedLimit = max(length(volumeExtent) * 2.0, 0.25);
+  let capsuleSpeedLimit =
+    length(particleConfig.capsuleVelocityActive.xyz) *
+    (1.0 + max(particleConfig.capsuleB.w, 0.0)) * 1.5;
+  velocity = particleClampMagnitude(
+    velocity,
+    max(normalSpeedLimit, capsuleSpeedLimit)
+  );
 
   let displacement = velocity * dt;
   let travelLength = length(displacement);
