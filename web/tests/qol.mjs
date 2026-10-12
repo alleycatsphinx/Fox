@@ -154,3 +154,15 @@ console.log("Fox QoL, shading, and configuration tests passed");
 
 assert.doesNotMatch(main, /particles\.fields\.splice\([\s\S]*particleRenderEnabled/);
 assert.match(main, /sourceRender\.name = "systems"/);
+
+assert.match(main, /"collapseAllDropdowns"/);
+assert.match(main, /"Collapse all dropdowns"/);
+assert.match(main, /function configDropdownPath/);
+assert.match(main, /function configDropdownStateSnapshot/);
+assert.match(main, /function applyConfigDropdownState/);
+assert.match(main, /function collapseAllConfigDropdowns/);
+assert.match(main, /nested\.dataset\.configDropdownPath = dropdownPath/);
+assert.match(main, /details\.dataset\.configDropdownPath = groupPath/);
+assert.match(main, /analysisPanel\.dataset\.configDropdownPath/);
+assert.match(main, /dropdowns: configDropdownStateSnapshot\(\)/);
+assert.match(main, /applyConfigDropdownState\(saved\.ui\?\.dropdowns\)/);
