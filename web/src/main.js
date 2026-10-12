@@ -1334,6 +1334,11 @@ const CONFIG_GROUPS = [
       field("slider width", "uiSliderWidth", null, {
         cpuOnly: true, min: 48, max: 140, step: 1,
       }),
+      actionField(
+        "dropdowns",
+        "collapseAllDropdowns",
+        "Collapse all dropdowns"
+      ),
     ],
   },
 
@@ -1647,6 +1652,10 @@ function runControlAction(action) {
   }
   if (action === "resetFluid") {
     fluidSystem.requestReset();
+    return;
+  }
+  if (action === "collapseAllDropdowns") {
+    collapseAllConfigDropdowns();
   }
 }
 
@@ -1826,20 +1835,56 @@ precisionMax.addEventListener("change", () => {
   commitNumeric(activePrecisionControl, getSpecValue(activePrecisionControl.spec), false);
 });
 
+function configDropdownPath(parentPath, name) {
+  const segment = String(name ?? "").trim();
+  return parentPath ? parentPath + "/" + segment : segment;
+}
+
+function configDropdownElements() {
+  return controlFields.querySelectorAll("details[data-config-dropdown-path]");
+}
+
+function configDropdownStateSnapshot() {
+  const state = {};
+  for (const details of configDropdownElements()) {
+    state[details.dataset.configDropdownPath] = details.open;
+  }
+  return state;
+}
+
+function applyConfigDropdownState(state) {
+  if (!state || typeof state !== "object") return;
+  for (const details of configDropdownElements()) {
+    const key = details.dataset.configDropdownPath;
+    if (typeof state[key] === "boolean") {
+      details.open = state[key];
+    }
+  }
+}
+
+function collapseAllConfigDropdowns() {
+  closePrecisionPanel();
+  for (const details of configDropdownElements()) {
+    details.open = false;
+  }
+}
+
 function buildControls() {
   controlFields.textContent = "";
   controlInputs.length = 0;
 
-  const appendSpecs = (parent, specs) => {
+  const appendSpecs = (parent, specs, parentPath) => {
     for (const spec of specs) {
       if (spec.subgroup) {
         const nested = document.createElement("details");
         nested.open = !!spec.open;
         nested.classList.add("subgroup");
+        const dropdownPath = configDropdownPath(parentPath, spec.name);
+        nested.dataset.configDropdownPath = dropdownPath;
         const summary = document.createElement("summary");
         summary.textContent = spec.name;
         nested.append(summary);
-        appendSpecs(nested, spec.fields);
+        appendSpecs(nested, spec.fields, dropdownPath);
         parent.append(nested);
         continue;
       }
@@ -1985,11 +2030,17 @@ function buildControls() {
   for (const group of CONFIG_GROUPS) {
     const details = document.createElement("details");
     details.open = !!group.open;
+    const groupPath = configDropdownPath("", group.name);
+    details.dataset.configDropdownPath = groupPath;
     const summary = document.createElement("summary");
     summary.textContent = group.name;
     details.append(summary);
-    appendSpecs(details, group.fields);
-    if (group.name === "diagnostics") details.append(analysisPanel);
+    appendSpecs(details, group.fields, groupPath);
+    if (group.name === "diagnostics") {
+      analysisPanel.dataset.configDropdownPath =
+        configDropdownPath(groupPath, "tests");
+      details.append(analysisPanel);
+    }
     controlFields.append(details);
   }
 }
@@ -2394,6 +2445,7 @@ function configSnapshot() {
       panel: panelGeometrySnapshot(),
       fontSize: cpuInput.uiFontSize,
       sliderWidth: cpuInput.uiSliderWidth,
+      dropdowns: configDropdownStateSnapshot(),
     },
   };
 }
@@ -3634,6 +3686,7 @@ function applyConfig(document) {
   adaptiveRenderScale = null;
   applyUiPreferences();
   applyPanelGeometry(saved.ui?.panel);
+  applyConfigDropdownState(saved.ui?.dropdowns);
   hud.style.display = cpuInput.telemetryUiEnabled ? "" : "none";
   kernelHud.hidden = !cpuInput.kernelsUiEnabled;
   refreshControls();
