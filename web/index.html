@@ -75,8 +75,9 @@
     #precision-slider-panel input[type="number"] { width:82px; padding:3px; box-sizing:border-box; background:#111; color:#ddd; border:1px solid rgb(255 255 255 / .18); text-align:right; }
     #precision-slider-panel input[type="range"] { width:100%; }
     #error {
-      position:fixed; inset:0; display:none; place-items:center; padding:10vw;
-      background:#080808; color:#eee; font:14px/1.5 system-ui,sans-serif;
+      position:fixed; inset:0; display:none; padding:24px; box-sizing:border-box;
+      overflow:auto; z-index:1000; align-content:start; justify-content:start;
+      background:#080808; color:#eee; font:14px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;
     }
   </style>
 </head>
@@ -101,7 +102,11 @@
       const showStartupError = (message) => {
         const error = document.querySelector("#error");
         if (!error) return;
-        error.style.display = "grid";
+        const controls = document.querySelector("#controls");
+        const hud = document.querySelector("#hud");
+        if (controls) controls.style.display = "none";
+        if (hud) hud.style.display = "none";
+        error.style.display = "block";
         error.style.whiteSpace = "pre-wrap";
         error.style.overflowWrap = "anywhere";
         error.textContent = "Fox startup error\n\n" + message;
