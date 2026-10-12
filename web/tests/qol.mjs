@@ -151,3 +151,6 @@ assert.match(html, /#controls details > \.control-row/);
 assert.match(html, /margin-left:14px/);
 
 console.log("Fox QoL, shading, and configuration tests passed");
+
+assert.doesNotMatch(main, /particles\.fields\.splice\([\s\S]*particleRenderEnabled/);
+assert.match(main, /sourceRender\.name = "systems"/);
