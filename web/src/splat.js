@@ -1238,6 +1238,7 @@ export async function createGaussianSplatSystem(device, activeCameraBuffer) {
     },
     get count() { return count; },
     get visibleCount() { return visibleCount; },
+    get coverageView() { return accumulationView; },
     get sourceUrl() { return sourceUrl; },
     get sourceBounds() {
       return {
