@@ -281,6 +281,7 @@ export function createParticleSystem(
     simulate = false,
     render = false,
     renderEdges = false,
+    edgeOpacity = 0.22,
     implicitCollision = true,
     voxelCollision = false,
     rain = false,
@@ -297,6 +298,7 @@ export function createParticleSystem(
     gravity = 0,
     damping = 0.05,
     restitution = 0.5,
+    wallRestitution = 1,
     surfaceAttraction = 0,
     radius = 0.002,
     neighborRadius = 0.015,
@@ -432,7 +434,12 @@ export function createParticleSystem(
       12
     );
     f32.set(
-      [volumeMax[0], volumeMax[1], volumeMax[2], 0],
+      [
+        volumeMax[0],
+        volumeMax[1],
+        volumeMax[2],
+        Math.min(Math.max(wallRestitution, 0), 1),
+      ],
       16
     );
     f32.set([
@@ -457,7 +464,7 @@ export function createParticleSystem(
       capsuleVelocityVector[0],
       capsuleVelocityVector[1],
       capsuleVelocityVector[2],
-      capsuleActiveForFrame ? 1 : 0,
+      Math.min(Math.max(edgeOpacity, 0), 1),
     ], 32);
 
     device.queue.writeBuffer(particleConfigBuffer, 0, buffer);
