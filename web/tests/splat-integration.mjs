@@ -349,3 +349,8 @@ assert.match(mainHost, /endsWith\("\.ply"\)/);
 assert.match(mainHost, /voxelSystem\.requestRebuild\(\)/);
 
 console.log("Fox Gaussian splat render/voxel integration tests passed");
+
+assert.match(splatHost, /get coverageView\(\) \{ return accumulationView; \}/);
+assert.ok(mainHost.includes("particleSystem.setSplatCoverageView("));
+assert.match(mainHost, /cpuInput\.splatEnabled && splatSystem\.count > 0/);
+assert.match(mainHost, /splatSystem\.coverageView/);
