@@ -55,6 +55,12 @@ assert.match(render, /colorPressurePositive/);
 assert.match(render, /colorAcousticU/);
 assert.match(render, /colorAcousticV/);
 assert.match(render, /fluidCurlMagnitude/);
+assert.match(render, /Pressure is a global projection field, not fluid density/);
+assert.match(render, /scalar = max\(dye, acousticOpacity\)/);
+assert.doesNotMatch(
+  render,
+  /scalar = max\(dye, max\(abs\(pressure\) \* acousticGain/
+);
 
 assert.match(main, /name: "simulation"/);
 assert.match(main, /subgroup\("fluid \/ acoustic"/);
