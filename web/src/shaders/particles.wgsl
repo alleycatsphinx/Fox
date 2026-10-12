@@ -137,7 +137,8 @@ fn particlePointVertex(
     );
     let radiusY = worldRadius / (centerDepth * tanY);
     let radiusX = radiusY / aspect;
-    clip.xy = clip.xy + corner * vec2<f32>(radiusX, radiusY);
+    let expandedXY = clip.xy + corner * vec2<f32>(radiusX, radiusY);
+    clip = vec4<f32>(expandedXY, clip.zw);
   }
 
   var out: PointOut;
