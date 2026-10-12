@@ -4177,6 +4177,23 @@ fn particleResetMain(@builtin(global_invocation_id) id: vec3<u32>) {
   }
 }
 
+fn particleSafeDirection(value: vec3<f32>) -> vec3<f32> {
+  let magnitude2 = dot(value, value);
+  if (magnitude2 <= 1e-12) {
+    return vec3<f32>(0.0);
+  }
+  return value / sqrt(magnitude2);
+}
+
+fn particleClampMagnitude(value: vec3<f32>, maximum: f32) -> vec3<f32> {
+  let magnitude2 = dot(value, value);
+  let limit = max(maximum, 0.0);
+  if (magnitude2 <= limit * limit || magnitude2 <= 1e-12) {
+    return value;
+  }
+  return value * (limit / sqrt(magnitude2));
+}
+
 @compute @workgroup_size(256)
 fn particleFlockingMain(@builtin(global_invocation_id) id: vec3<u32>) {
   let index = id.x;
@@ -4247,9 +4264,8 @@ fn particleFlockingMain(@builtin(global_invocation_id) id: vec3<u32>) {
             let delta = selfPosition - other.positionRadius.xyz;
             let distance2 = dot(delta, delta);
 
-            if (distance2 <= maxDistance2) {
-              separation = separation +
-                delta / max(distance2, 1e-8);
+            if (distance2 <= maxDistance2 && distance2 > 1e-12) {
+              separation = separation + particleSafeDirection(delta);
               alignment = alignment + other.velocityLife.xyz;
               cohesionCenter =
                 cohesionCenter + other.positionRadius.xyz;
@@ -4266,16 +4282,24 @@ fn particleFlockingMain(@builtin(global_invocation_id) id: vec3<u32>) {
   var steering = vec3<f32>(0.0);
   if (found > 0u) {
     let invCount = 1.0 / f32(found);
-    let separationForce = separation * invCount;
-    let alignmentForce =
-      alignment * invCount - selfVelocity;
-    let cohesionForce =
-      cohesionCenter * invCount - selfPosition;
+    let separationForce =
+      particleSafeDirection(separation * invCount);
+    let alignmentForce = particleSafeDirection(
+      alignment * invCount - selfVelocity
+    );
+    let cohesionForce = particleSafeDirection(
+      cohesionCenter * invCount - selfPosition
+    );
 
-    steering =
+    let rawSteering =
       separationForce * particleConfig.flow.x +
       alignmentForce * particleConfig.flow.y +
       cohesionForce * particleConfig.flow.z;
+
+    // Coefficients control the blend, but the final acceleration remains
+    // bounded so close particles cannot launch the whole simulation into the
+    // volume boundaries in one step.
+    steering = particleClampMagnitude(rawSteering, 4.0);
   }
 
   particleSteering[index] = vec4<f32>(steering, 0.0);
@@ -4312,11 +4336,14 @@ fn particleSimulateMain(@builtin(global_invocation_id) id: vec3<u32>) {
         config.cameraForward.xyz * emitDistance +
         config.cameraRight.xyz * (jitterX * spread) +
         config.cameraUp.xyz * (jitterY * spread);
-      let launch = normalize(
+      var launch = particleSafeDirection(
         config.cameraForward.xyz +
         config.cameraRight.xyz * (jitterX * 0.08) +
         config.cameraUp.xyz * (jitterY * 0.08)
       );
+      if (dot(launch, launch) <= 1e-12) {
+        launch = particleSafeDirection(config.cameraForward.xyz);
+      }
       velocity = launch * particleConfig.flow.w;
     }
   }
