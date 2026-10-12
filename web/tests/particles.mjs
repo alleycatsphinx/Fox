@@ -235,10 +235,13 @@ assert.match(main, /field\("surface attraction", "particleSurfaceAttraction"/);
 assert.match(main, /surfaceAttraction: cpuInput\.particleSurfaceAttraction/);
 assert.match(host, /surfaceAttraction = 0/);
 assert.match(host, /Math\.max\(surfaceAttraction, 0\)/);
-assert.match(field, /fn particleSurfaceNormal/);
+assert.match(field, /fn particleSurfaceGradient/);
 assert.match(field, /fn particleSurfaceAttraction/);
-assert.match(field, /k1 \* mapScene\(position \+ k1 \* e\)\.distance/);
-assert.match(field, /let towardSurface = select\(normal, -normal, distance > 0\.0\)/);
+assert.match(field, /gradient \/ \(4\.0 \* e\)/);
+assert.match(field, /abs\(distance\) \* 0\.25/);
+assert.match(field, /particleConfig\.shapeTime\.y \* 0\.5/);
+assert.match(field, /-distance \* gradient \/ \(gradient2 \+ regularization\)/);
+assert.match(field, /particleClampMagnitude\(\s*attraction,\s*strength/);
 assert.match(field, /particleSurfaceAttraction\(position, radius\) \* dt/);
 
 assert.match(render, /fn particleHiddenClip\(\)/);
@@ -246,7 +249,9 @@ assert.match(render, /return vec4<f32>\(0\.0, 0\.0, -1\.0, 1\.0\)/);
 assert.doesNotMatch(render, /vec4<f32>\(2\.0, 2\.0, 1\.0, 1\.0\)/);
 assert.match(render, /if \(depth <= max\(config\.nearPlane, 1e-5\)\) \{\s*return particleHiddenClip\(\)/);
 
-assert.doesNotMatch(field, /fn particleSurfaceNormal[\s\S]*return normalize\(/);
+assert.doesNotMatch(field, /fn particleSurfaceGradient[\s\S]*return normalize\(/);
+assert.match(main, /const edgeOpacity = particles\.fields\.find/);
+assert.match(main, /spec\.key === "particleEdgeOpacity"/);
 
 assert.match(main, /particleEdgeOpacity: 0\.22/);
 assert.match(main, /field\("edge opacity", "particleEdgeOpacity"/);
