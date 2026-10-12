@@ -2,7 +2,7 @@ import { CONFIG, CONFIG_BYTES, createDefaultState, packConfig } from "./config.j
 import { createVoxelSystem } from "./voxel.js?v=20261011-34";
 import { createNavigationSystem } from "./navigation.js";
 import { createGaussianSplatSystem } from "./splat.js?v=20261011-29";
-import { createParticleSystem } from "./particles.js?v=20261012-48";
+import { createParticleSystem } from "./particles.js?v=20261012-51";
 import { createFluidSystem } from "./fluid.js?v=20261011-43";
 
 const CONFIG_SCHEMA_VERSION = 34;
@@ -108,7 +108,7 @@ const [
   refineSelectWGSL,
   refineSelectSubgroupWGSL,
 ] = await Promise.all([
-  fetch("./src/shaders/field.wgsl?v=20261011-47").then((r) => {
+  fetch("./src/shaders/field.wgsl?v=20261012-51").then((r) => {
     if (!r.ok) throw new Error("field.wgsl: " + r.status);
     return r.text();
   }),
@@ -502,7 +502,14 @@ const cpuInput = {
   particleGravity: 0,
   particleDamping: 0.05,
   particleRestitution: 0.5,
-  particleFlow: 0.2,
+  particleBoidsSeparation: 1.0,
+  particleBoidsAlignment: 0.5,
+  particleBoidsCohesion: 0.35,
+  particleRainMinimumHeight: -0.5,
+  particleRainStartingHeight: 0.5,
+  particleMouseInjectionEnabled: false,
+  particleMouseInjectionRate: 1024,
+  particleMouseInjectionForce: 2.0,
   particleRenderMode: 0,
 
   fluidSimEnabled: false,
@@ -1015,9 +1022,6 @@ const CONFIG_GROUPS = [
         field("simulate", "particleSimEnabled", null, {
           cpuOnly: true, boolean: true,
         }),
-        field("rain", "particleRainEnabled", null, {
-          cpuOnly: true, boolean: true,
-        }),
         actionField("state", "resetParticles", "Reset"),
         field("count", "particleCount", null, {
           cpuOnly: true, min: 1024, max: 262144, step: 1024, integer: true,
@@ -1043,9 +1047,17 @@ const CONFIG_GROUPS = [
           field("damping", "particleDamping", null, {
             cpuOnly: true, min: 0, max: 10, step: 0.01,
           }),
-          field("flow", "particleFlow", null, {
-            cpuOnly: true, min: -10, max: 10, step: 0.01,
-          }),
+          subgroup("flocking", [
+            field("separation", "particleBoidsSeparation", null, {
+              cpuOnly: true, min: 0, max: 10, step: 0.01,
+            }),
+            field("alignment", "particleBoidsAlignment", null, {
+              cpuOnly: true, min: 0, max: 10, step: 0.01,
+            }),
+            field("cohesion", "particleBoidsCohesion", null, {
+              cpuOnly: true, min: 0, max: 10, step: 0.01,
+            }),
+          ]),
         ]),
         subgroup("neighbors", [
           field("radius", "particleNeighborRadius", null, {
@@ -1053,6 +1065,28 @@ const CONFIG_GROUPS = [
           }),
           field("nearest", "particleNeighborCount", null, {
             cpuOnly: true, min: 1, max: 8, step: 1, integer: true,
+          }),
+        ]),
+        subgroup("mouse injection", [
+          field("active", "particleMouseInjectionEnabled", null, {
+            cpuOnly: true, boolean: true,
+          }),
+          field("rate", "particleMouseInjectionRate", null, {
+            cpuOnly: true, min: 0, max: 100000, step: 1,
+          }),
+          field("force", "particleMouseInjectionForce", null, {
+            cpuOnly: true, min: 0, max: 100, step: 0.01,
+          }),
+        ]),
+        subgroup("rain", [
+          field("active", "particleRainEnabled", null, {
+            cpuOnly: true, boolean: true,
+          }),
+          field("minimum height", "particleRainMinimumHeight", null, {
+            cpuOnly: true, min: -10, max: 10, step: 0.01,
+          }),
+          field("starting height", "particleRainStartingHeight", null, {
+            cpuOnly: true, min: -10, max: 10, step: 0.01,
           }),
         ]),
       ]),
@@ -1413,9 +1447,6 @@ function restructureConfigGroups() {
     const sourceRender = removeDirectSubgroup(sourceData.fields, "render");
     if (sourceRender) {
       sourceRender.name = "systems";
-      sourceRender.fields = sourceRender.fields.filter(
-        (spec) => spec.key !== "particleRenderEnabled"
-      );
       const rendering = configGroupNamed("rendering");
       if (rendering) {
         const insertAt = Math.min(2, rendering.fields.length);
@@ -1425,16 +1456,6 @@ function restructureConfigGroups() {
 
     const particles = removeDirectSubgroup(sourceData.fields, "particles");
     if (particles) {
-      const simulateIndex = particles.fields.findIndex(
-        (spec) => spec.key === "particleSimEnabled"
-      );
-      particles.fields.splice(
-        simulateIndex >= 0 ? simulateIndex + 1 : 0,
-        0,
-        field("render", "particleRenderEnabled", null, {
-          cpuOnly: true, boolean: true,
-        })
-      );
       simulation.fields.unshift(particles);
     }
   }
@@ -2259,7 +2280,14 @@ function configSnapshot() {
         gravity: cpuInput.particleGravity,
         damping: cpuInput.particleDamping,
         restitution: cpuInput.particleRestitution,
-        flow: cpuInput.particleFlow,
+        boidsSeparation: cpuInput.particleBoidsSeparation,
+        boidsAlignment: cpuInput.particleBoidsAlignment,
+        boidsCohesion: cpuInput.particleBoidsCohesion,
+        rainMinimumHeight: cpuInput.particleRainMinimumHeight,
+        rainStartingHeight: cpuInput.particleRainStartingHeight,
+        mouseInjection: cpuInput.particleMouseInjectionEnabled,
+        mouseRate: cpuInput.particleMouseInjectionRate,
+        mouseForce: cpuInput.particleMouseInjectionForce,
         renderMode: cpuInput.particleRenderMode,
       },
       fluid: {
@@ -3360,6 +3388,7 @@ function applyConfig(document) {
     ["render", "particleRenderEnabled"],
     ["edges", "particleEdgesEnabled"],
     ["rain", "particleRainEnabled"],
+    ["mouseInjection", "particleMouseInjectionEnabled"],
     ["implicitCollision", "particleImplicitCollision"],
     ["voxelCollision", "particleVoxelCollision"],
   ];
@@ -3376,7 +3405,13 @@ function applyConfig(document) {
     ["gravity", "particleGravity", -10, 10, false],
     ["damping", "particleDamping", 0, 10, false],
     ["restitution", "particleRestitution", 0, 1, false],
-    ["flow", "particleFlow", -10, 10, false],
+    ["boidsSeparation", "particleBoidsSeparation", 0, 10, false],
+    ["boidsAlignment", "particleBoidsAlignment", 0, 10, false],
+    ["boidsCohesion", "particleBoidsCohesion", 0, 10, false],
+    ["rainMinimumHeight", "particleRainMinimumHeight", -10, 10, false],
+    ["rainStartingHeight", "particleRainStartingHeight", -10, 10, false],
+    ["mouseRate", "particleMouseInjectionRate", 0, 100000, false],
+    ["mouseForce", "particleMouseInjectionForce", 0, 100, false],
     ["renderMode", "particleRenderMode", 0, 3, true],
   ];
   for (const [savedKey, inputKey, minimum, maximum, integer] of particleNumbers) {
@@ -4581,6 +4616,8 @@ function frame(now) {
   ) {
     syncVoxelSourceRevision();
   }
+  const cameraLocked = document.pointerLockElement === canvas;
+
   particleSystem.updateFrame({
     particleCount: cpuInput.particleCount,
     simulate: cpuInput.particleSimEnabled,
@@ -4589,6 +4626,14 @@ function frame(now) {
     implicitCollision: cpuInput.particleImplicitCollision,
     voxelCollision: cpuInput.particleVoxelCollision,
     rain: cpuInput.particleRainEnabled,
+    rainMinimumHeight: cpuInput.particleRainMinimumHeight,
+    rainStartingHeight: cpuInput.particleRainStartingHeight,
+    mouseInjection:
+      cpuInput.particleMouseInjectionEnabled &&
+      cameraLocked &&
+      fluidPointer.down,
+    mouseRate: cpuInput.particleMouseInjectionRate,
+    mouseForce: cpuInput.particleMouseInjectionForce,
     dt,
     gravity: cpuInput.particleGravity,
     damping: cpuInput.particleDamping,
@@ -4596,7 +4641,9 @@ function frame(now) {
     radius: cpuInput.particleRadius,
     neighborRadius: cpuInput.particleNeighborRadius,
     renderMode: cpuInput.particleRenderMode,
-    flow: cpuInput.particleFlow,
+    boidsSeparation: cpuInput.particleBoidsSeparation,
+    boidsAlignment: cpuInput.particleBoidsAlignment,
+    boidsCohesion: cpuInput.particleBoidsCohesion,
     time: state.time,
     volumeMin: voxelSystem.volumeMin,
     volumeMax: voxelSystem.volumeMax,
@@ -4611,10 +4658,11 @@ function frame(now) {
     voxelCollision: cpuInput.fluidVoxelCollision,
     wrapBounds: cpuInput.fluidWrapBounds,
     laminarEnabled: cpuInput.fluidLaminarEnabled,
-    mouseInjection: cpuInput.fluidMouseInjectionEnabled,
+    mouseInjection:
+      cpuInput.fluidMouseInjectionEnabled && cameraLocked,
     mouseDown: fluidPointer.down,
-    mouseX: document.pointerLockElement === canvas ? 0 : fluidPointer.x,
-    mouseY: document.pointerLockElement === canvas ? 0 : fluidPointer.y,
+    mouseX: 0,
+    mouseY: 0,
     pressureIterations: cpuInput.fluidPressureIterations,
     acousticSubsteps: cpuInput.fluidAcousticSubsteps,
     dt,
