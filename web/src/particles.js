@@ -166,6 +166,7 @@ export function createParticleSystem(
         { binding: 30, resource: { buffer: activeCameraBuffer } },
         { binding: 35, resource: { buffer: particleConfigBuffer } },
         { binding: 36, resource: { buffer: particleBuffer } },
+        { binding: 39, resource: { buffer: neighborBuffer } },
         { binding: 40, resource: fieldDepthView },
       ],
     });
@@ -189,6 +190,7 @@ export function createParticleSystem(
   let renderEnabled = false;
   let edgeEnabled = false;
   let neighborCount = 8;
+  let renderModeValue = 0;
   let resetRequested = true;
   let spatialDirty = true;
 
@@ -206,7 +208,7 @@ export function createParticleSystem(
     restitution = 0.5,
     radius = 0.002,
     neighborRadius = 0.015,
-    renderScale = 2,
+    renderMode = 0,
     flow = 0.2,
     time = 0,
     volumeMin = [-0.5, -0.5, -0.5],
@@ -235,6 +237,7 @@ export function createParticleSystem(
     renderEnabled = !!render;
     edgeEnabled = !!renderEdges;
     neighborCount = Math.min(Math.max(Math.floor(nearestNeighbors), 1), 8);
+    renderModeValue = Math.min(Math.max(Math.floor(renderMode), 0), 3);
 
     const buffer = new ArrayBuffer(PARTICLE_CONFIG_BYTES);
     const u32 = new Uint32Array(buffer);
@@ -246,7 +249,8 @@ export function createParticleSystem(
     u32[3] =
       (rain ? 1 : 0) |
       (renderEnabled ? 2 : 0) |
-      (edgeEnabled ? 4 : 0);
+      (edgeEnabled ? 4 : 0) |
+      (renderModeValue << 8);
 
     f32[4] = Math.min(Math.max(dt, 0), 0.05);
     f32[5] = gravity;
@@ -255,7 +259,7 @@ export function createParticleSystem(
 
     f32[8] = Math.max(radius, 1e-6);
     f32[9] = Math.max(neighborRadius, 0);
-    f32[10] = Math.max(renderScale, 0.01);
+    f32[10] = 1.0;
     f32[11] = time;
 
     f32.set([volumeMin[0], volumeMin[1], volumeMin[2], 0], 12);
@@ -295,7 +299,7 @@ export function createParticleSystem(
       spatialDirty = true;
     }
 
-    if (edgeEnabled && spatialDirty) {
+    if ((edgeEnabled || renderModeValue === 1) && spatialDirty) {
       encoder.clearBuffer(cellHeadBuffer);
 
       const build = encoder.beginComputePass({
