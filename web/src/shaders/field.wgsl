@@ -2151,4 +2151,2231 @@ fn voxelDebugAdaptiveBrickCellWire(
     }
 
     let cellInterval = voxelRayBox(
-      origin, direction, cellMin, cell
+      origin, direction, cellMin, cellMax
+    );
+    let nextT = cellInterval.y + nudge;
+    t = select(
+      nextT,
+      t + nudge,
+      nextT <= t + nudge
+    );
+  }
+  return best;
+}
+
+fn voxelDebugAdaptiveCellWire(
+  origin: vec3<f32>,
+  direction: vec3<f32>,
+  pageCoord: vec3<i32>,
+  pageMin: vec3<f32>,
+  pageSize: f32,
+  tint: vec3<f32>
+) -> DebugWire {
+  let halfSize = pageSize * 0.5;
+  let quarterSize = pageSize * 0.25;
+  var best = DebugWire(vec4<f32>(0.0), 1e30);
+  let childMask = voxelRefinedChildMask(pageCoord);
+  if (childMask == 0u) { return best; }
+
+  for (var child = 0u; child < 8u; child = child + 1u) {
+    if ((childMask & (1u << child)) == 0u) { continue; }
+    let childEntry = voxelRefinedChildEntry(pageCoord, child);
+    if (childEntry == 0u) { continue; }
+
+    let childCoord = vec3<f32>(
+      f32(child & 1u),
+      f32((child >> 1u) & 1u),
+      f32((child >> 2u) & 1u)
+    );
+    let childMin = pageMin + childCoord * halfSize;
+    let l1Wire = voxelDebugAdaptiveBrickCellWire(
+      origin, direction, childMin, halfSize,
+      childEntry - 1u, 1u, tint * 0.82, 0.56
+    );
+    if (l1Wire.colorAlpha.a > 0.0 &&
+        l1Wire.distance <=
+          best.distance + max(pixelFootprint(l1Wire.distance) * 0.01, 1e-8)) {
+      best = l1Wire;
+    }
+
+    if (voxelConfig.refinement.z > 0.5) {
+      let grandchildMask = voxelLevel2Node(childEntry - 1u).x;
+      for (
+        var grandchild = 0u;
+        grandchild < 8u;
+        grandchild = grandchild + 1u
+      ) {
+        if ((grandchildMask & (1u << grandchild)) == 0u) { continue; }
+        let grandchildEntry =
+          voxelGrandchildEntry(childEntry - 1u, grandchild);
+        if (grandchildEntry == 0u) { continue; }
+
+        let grandchildCoord = vec3<f32>(
+          f32(grandchild & 1u),
+          f32((grandchild >> 1u) & 1u),
+          f32((grandchild >> 2u) & 1u)
+        );
+        let grandchildMin =
+          childMin + grandchildCoord * quarterSize;
+        let l2Wire = voxelDebugAdaptiveBrickCellWire(
+          origin, direction, grandchildMin, quarterSize,
+          grandchildEntry - 1u, 2u,
+          min(tint * 1.12, vec3<f32>(1.0)), 0.82
+        );
+        if (l2Wire.colorAlpha.a > 0.0 &&
+            l2Wire.distance <=
+              best.distance + max(pixelFootprint(l2Wire.distance) * 0.01, 1e-8)) {
+          best = l2Wire;
+        }
+      }
+    }
+  }
+  return best;
+}
+
+
+// A refined parent may own any subset of its eight half-size child bricks.
+// Only one page crossed by this ray is considered at a time; no global
+// per-pixel enumeration of resident child bricks.
+fn voxelDebugAdaptiveChildWire(
+  origin: vec3<f32>,
+  direction: vec3<f32>,
+  pageCoord: vec3<i32>,
+  pageMin: vec3<f32>,
+  pageSize: f32,
+  tint: vec3<f32>
+) -> DebugWire {
+  let halfSize = pageSize * 0.5;
+  var best = DebugWire(vec4<f32>(0.0), 1e30);
+  let childMask = voxelRefinedChildMask(pageCoord);
+  if (childMask == 0u) { return best; }
+  for (var child = 0u; child < 8u; child = child + 1u) {
+    if ((childMask & (1u << child)) == 0u) { continue; }
+    let childCoord = vec3<f32>(
+      f32(child & 1u),
+      f32((child >> 1u) & 1u),
+      f32((child >> 2u) & 1u)
+    );
+    let childMin = pageMin + childCoord * halfSize;
+    let wire = voxelBoxWireSample(
+      origin, direction, childMin, childMin + vec3<f32>(halfSize)
+    );
+    if (wire.x > 0.0 &&
+        wire.y <= best.distance + max(pixelFootprint(wire.y) * 0.01, 1e-8)) {
+      best = DebugWire(vec4<f32>(tint * 0.98, wire.x * 0.82), wire.y);
+    }
+  }
+  return best;
+}
+
+fn voxelDebugAdaptiveGrandchildWire(
+  origin: vec3<f32>,
+  direction: vec3<f32>,
+  pageCoord: vec3<i32>,
+  pageMin: vec3<f32>,
+  pageSize: f32,
+  tint: vec3<f32>
+) -> DebugWire {
+  let halfSize = pageSize * 0.5;
+  let quarterSize = pageSize * 0.25;
+  var best = DebugWire(vec4<f32>(0.0), 1e30);
+  let childMask = voxelRefinedChildMask(pageCoord);
+  if (childMask == 0u) { return best; }
+
+  for (var child = 0u; child < 8u; child = child + 1u) {
+    if ((childMask & (1u << child)) == 0u) { continue; }
+    let childEntry = voxelRefinedChildEntry(pageCoord, child);
+    if (childEntry == 0u) { continue; }
+    let grandchildMask = voxelLevel2Node(childEntry - 1u).x;
+    if (grandchildMask == 0u) { continue; }
+
+    let childCoord = vec3<f32>(
+      f32(child & 1u),
+      f32((child >> 1u) & 1u),
+      f32((child >> 2u) & 1u)
+    );
+    let childMin = pageMin + childCoord * halfSize;
+    for (var grandchild = 0u; grandchild < 8u; grandchild = grandchild + 1u) {
+      if ((grandchildMask & (1u << grandchild)) == 0u) { continue; }
+      let grandchildCoord = vec3<f32>(
+        f32(grandchild & 1u),
+        f32((grandchild >> 1u) & 1u),
+        f32((grandchild >> 2u) & 1u)
+      );
+      let grandchildMin = childMin + grandchildCoord * quarterSize;
+      let wire = voxelBoxWireSample(
+        origin, direction,
+        grandchildMin, grandchildMin + vec3<f32>(quarterSize)
+      );
+      if (wire.x > 0.0 &&
+          wire.y <= best.distance + max(pixelFootprint(wire.y) * 0.01, 1e-8)) {
+        let brightTint = min(tint * 1.15, vec3<f32>(1.0));
+        best = DebugWire(vec4<f32>(brightTint, wire.x * 0.96), wire.y);
+      }
+    }
+  }
+  return best;
+}
+
+fn voxelDebugAdaptiveRayWire(
+  origin: vec3<f32>,
+  direction: vec3<f32>,
+  pageCoord: vec3<i32>,
+  pageMin: vec3<f32>,
+  pageSize: f32,
+  tint: vec3<f32>,
+  drawCells: bool
+) -> DebugWire {
+  let pageMax = pageMin + vec3<f32>(pageSize);
+  let interval = voxelRayBox(
+    origin, direction, pageMin, pageMax
+  );
+  var best = DebugWire(vec4<f32>(0.0), 1e30);
+  if (interval.y < max(interval.x, 0.0)) { return best; }
+
+  let maxDepth = min(
+    VOXEL_MAX_REFINEMENT_DEPTH,
+    max(1u, u32(round(voxelConfig.refinement.w)))
+  );
+  let baseNudge = max(pageSize * 1e-6, 1e-8);
+  let halfSize = pageSize * 0.5;
+  var t = max(interval.x, 0.0);
+
+  // Ray-local hierarchy walk: resolve only the deepest resident brick crossed
+  // by this pixel, draw it, then jump directly to that brick's exit.
+  for (var brickStep = 0u; brickStep < 128u; brickStep = brickStep + 1u) {
+    if (t > interval.y || t > best.distance) { break; }
+
+    let point = origin + direction * min(t + baseNudge, interval.y);
+    let pageP = clamp(
+      (point - pageMin) / pageSize,
+      vec3<f32>(0.0), vec3<f32>(0.999999)
+    );
+    let childCoord = vec3<u32>(floor(pageP * 2.0));
+    let childId =
+      childCoord.x + childCoord.y * 2u + childCoord.z * 4u;
+    let childMin =
+      pageMin + vec3<f32>(childCoord) * halfSize;
+    let childMax = childMin + vec3<f32>(halfSize);
+    let childEntry = voxelRefinedChildEntry(pageCoord, childId);
+
+    if (childEntry == 0u) {
+      let childInterval = voxelRayBox(
+        origin, direction, childMin, childMax
+      );
+      t = max(t + baseNudge, childInterval.y + baseNudge);
+      continue;
+    }
+
+    let l1Slot = childEntry - 1u;
+    var depth = 1u;
+    var slot = l1Slot;
+    var deepSlot = 0u;
+    var brickMin = childMin;
+    var brickSize = halfSize;
+    var local = clamp(
+      (point - brickMin) / brickSize,
+      vec3<f32>(0.0), vec3<f32>(0.999999)
+    );
+
+    for (
+      var nextDepth = 2u;
+      nextDepth <= VOXEL_MAX_REFINEMENT_DEPTH;
+      nextDepth = nextDepth + 1u
+    ) {
+      if (nextDepth > maxDepth) { break; }
+
+      let subCoord = vec3<u32>(floor(local * 2.0));
+      let subId =
+        subCoord.x + subCoord.y * 2u + subCoord.z * 4u;
+      var node = voxelLevel2Node(l1Slot);
+      if (nextDepth > 2u) {
+        node = voxelDeepNode(deepSlot);
+      }
+      let deepEntry = voxelNodeChildEntry(node, subId);
+      if (deepEntry == 0u) { break; }
+
+      brickSize = brickSize * 0.5;
+      brickMin =
+        brickMin + vec3<f32>(subCoord) * brickSize;
+      slot = deepEntry - 1u;
+      deepSlot = slot;
+      depth = nextDepth;
+      local = clamp(
+        local * 2.0 - vec3<f32>(subCoord),
+        vec3<f32>(0.0), vec3<f32>(0.999999)
+      );
+    }
+
+    let depthMix =
+      f32(depth - 1u) /
+      f32(max(VOXEL_MAX_REFINEMENT_DEPTH - 1u, 1u));
+    let wireTint = min(
+      tint * (0.90 + depthMix * 0.25),
+      vec3<f32>(1.0)
+    );
+    var wire = DebugWire(vec4<f32>(0.0), 1e30);
+    if (drawCells) {
+      wire = voxelDebugAdaptiveBrickCellWire(
+        origin,
+        direction,
+        brickMin,
+        brickSize,
+        slot,
+        depth,
+        wireTint,
+        0.55 + depthMix * 0.40
+      );
+    } else {
+      let sample = voxelBoxWireSample(
+        origin,
+        direction,
+        brickMin,
+        brickMin + vec3<f32>(brickSize)
+      );
+      if (sample.x > 0.0) {
+        wire = DebugWire(
+          vec4<f32>(
+            wireTint,
+            sample.x * (0.76 + depthMix * 0.22)
+          ),
+          sample.y
+        );
+      }
+    }
+
+    if (wire.colorAlpha.a > 0.0 &&
+        wire.distance <=
+          best.distance +
+          max(pixelFootprint(wire.distance) * 0.01, 1e-8)) {
+      best = wire;
+    }
+
+    let brickInterval = voxelRayBox(
+      origin,
+      direction,
+      brickMin,
+      brickMin + vec3<f32>(brickSize)
+    );
+    t = max(t + baseNudge, brickInterval.y + baseNudge);
+  }
+
+  return best;
+}
+
+fn voxelDebugWire(
+  origin: vec3<f32>,
+  direction: vec3<f32>,
+  debugFlags: u32
+) -> DebugWire {
+  let n = f32(voxelConfig.shape.x);
+  let pageSize = voxelConfig.originPageSize.w;
+  let rootMin = voxelConfig.originPageSize.xyz;
+  let rootMax = rootMin + vec3<f32>(n * pageSize);
+  let showPages = (debugFlags & 4u) != 0u;
+  let showCells = (debugFlags & 8u) != 0u;
+  let showRefinedParents = (debugFlags & 128u) != 0u;
+  let showRefinedChildren = (debugFlags & 256u) != 0u;
+  let showAdaptiveCells = (debugFlags & 1024u) != 0u;
+  let hasAdaptiveRefinement = (debugFlags & 64u) != 0u;
+  let tint = clamp(
+    voxelConfig.tintSurfaceBand.rgb,
+    vec3<f32>(0.0),
+    vec3<f32>(1.0)
+  );
+
+  var best = DebugWire(vec4<f32>(0.0), 1e30);
+  if (showPages) {
+    let rootSample = voxelBoxWireSample(
+      origin,
+      direction,
+      rootMin,
+      rootMax
+    );
+    if (rootSample.x > 0.0) {
+      best = DebugWire(
+        vec4<f32>(tint * 0.34, rootSample.x * 0.72),
+        rootSample.y
+      );
+    }
+  }
+
+  let interval = voxelRayBox(origin, direction, rootMin, rootMax);
+  if (interval.y < max(interval.x, 0.0)) {
+    return best;
+  }
+
+  let nudge = max(pageSize * 1e-5, 1e-7);
+  var t = max(interval.x, 0.0);
+
+  for (var pageStep = 0u; pageStep < 64u; pageStep = pageStep + 1u) {
+    if (t > interval.y || t > best.distance) {
+      break;
+    }
+
+    let pagePoint = origin + direction * min(t + nudge, interval.y);
+    let pageCoord = voxelPageCoord(pagePoint);
+    if (!voxelCoordInside(pageCoord)) {
+      break;
+    }
+
+    let entry = voxelPageEntry(pageCoord);
+    let exitDelta = voxelPageExitDelta(
+      pagePoint,
+      direction,
+      pageCoord
+    );
+    let pageExit = min(interval.y, t + max(exitDelta, nudge));
+
+    if (entry != 0u && entry != VOXEL_PAGE_OVERFLOW) {
+      let pageMin =
+        voxelConfig.originPageSize.xyz
+        + vec3<f32>(pageCoord) * pageSize;
+      let pageMax = pageMin + vec3<f32>(pageSize);
+      var isRefined = false;
+      if (hasAdaptiveRefinement &&
+          (showRefinedParents || showRefinedChildren || showAdaptiveCells)) {
+        isRefined = voxelRefinedChildMask(pageCoord) != 0u;
+      }
+
+      if (showPages && !(showRefinedParents && isRefined)) {
+        let pageSample = voxelBoxWireSample(
+          origin,
+          direction,
+          pageMin,
+          pageMax
+        );
+
+        if (
+          pageSample.x > 0.0 &&
+          pageSample.y < best.distance
+        ) {
+          best = DebugWire(
+            vec4<f32>(tint * 0.72, pageSample.x * 0.78),
+            pageSample.y
+          );
+        }
+      }
+
+      if (showRefinedParents && isRefined) {
+        let parentSample = voxelBoxWireSample(
+          origin, direction, pageMin, pageMax
+        );
+        if (parentSample.x > 0.0 &&
+            parentSample.y < best.distance) {
+          best = DebugWire(
+            vec4<f32>(tint * 0.82, parentSample.x * 0.76),
+            parentSample.y
+          );
+        }
+      }
+
+      if (showRefinedChildren && isRefined) {
+        let adaptiveWire = voxelDebugAdaptiveRayWire(
+          origin,
+          direction,
+          pageCoord,
+          pageMin,
+          pageSize,
+          tint,
+          false
+        );
+        if (adaptiveWire.colorAlpha.a > 0.0 &&
+            adaptiveWire.distance <=
+              best.distance +
+              max(pixelFootprint(adaptiveWire.distance) * 0.01, 1e-8)) {
+          best = adaptiveWire;
+        }
+      }
+
+      if (showAdaptiveCells && isRefined) {
+        let adaptiveCellWire = voxelDebugAdaptiveRayWire(
+          origin,
+          direction,
+          pageCoord,
+          pageMin,
+          pageSize,
+          tint,
+          true
+        );
+        if (adaptiveCellWire.colorAlpha.a > 0.0 &&
+            adaptiveCellWire.distance < best.distance) {
+          best = adaptiveCellWire;
+        }
+      }
+
+      if (showCells) {
+        let cellWire = voxelDebugCellWire(
+          origin,
+          direction,
+          pageCoord,
+          entry - 1u,
+          t,
+          pageExit
+        );
+        if (
+          cellWire.colorAlpha.a > 0.0 &&
+          cellWire.distance < best.distance
+        ) {
+          best = cellWire;
+        }
+      }
+    }
+
+    t = pageExit + nudge;
+  }
+
+  return best;
+}
+
+
+fn hash31(p0: vec3<f32>) -> f32 {
+  var p = fract(p0 * 0.1031);
+  p = p + dot(p, p.yzx + vec3<f32>(33.33));
+  return fract((p.x + p.y) * p.z);
+}
+
+fn starfield(ray: vec3<f32>) -> vec3<f32> {
+  let strength = max(config.lightingExtra.w, 0.0);
+  if (strength <= 0.0) { return vec3<f32>(0.0); }
+  let scale = 220.0;
+  let cell = floor(ray * scale);
+  let local = fract(ray * scale) - vec3<f32>(0.5);
+  let seed = hash31(cell);
+  let seed2 = hash31(cell + vec3<f32>(17.0, 41.0, 73.0));
+  let seed3 = hash31(cell + vec3<f32>(91.0, 13.0, 29.0));
+  let radius = mix(0.10, 0.28, seed2);
+  let core = pow(
+    clamp(1.0 - length(local) / max(radius, 1e-4), 0.0, 1.0),
+    mix(4.0, 9.0, seed3)
+  );
+  let present = smoothstep(0.992, 0.9995, seed);
+  let tint = mix(
+    vec3<f32>(0.72, 0.82, 1.0),
+    vec3<f32>(1.0, 0.82, 0.62),
+    seed3
+  );
+  return tint * present * core * strength * mix(0.55, 1.5, seed2);
+}
+
+fn background(ray: vec3<f32>) -> vec3<f32> {
+  let up = clamp(ray.y * 0.5 + 0.5, 0.0, 1.0);
+  let horizon = pow(clamp(1.0 - abs(ray.y), 0.0, 1.0), 4.0);
+  let base = mix(
+    vec3<f32>(0.008, 0.012, 0.020),
+    vec3<f32>(0.028, 0.045, 0.075),
+    up
+  );
+  return base
+    + horizon * vec3<f32>(0.018, 0.022, 0.020)
+    + starfield(ray);
+}
+
+fn lightFlare(ray: vec3<f32>) -> vec3<f32> {
+  if (!effectEnabled(EFFECT_LIGHT_FLARE)) {
+    return vec3<f32>(0.0);
+  }
+  let toLight = config.light.xyz - activeCameraPosition();
+  let lightDistance = length(toLight);
+  if (lightDistance <= 1e-6) { return vec3<f32>(0.0); }
+  let lightDirection = toLight / lightDistance;
+  let size = max(config.hazeColor.w, 1e-4);
+  let angularError = max(1.0 - dot(ray, lightDirection), 0.0);
+  let flare = exp(-angularError / max(size * size, 1e-7));
+  return config.paletteA.rgb * max(config.light.w, 0.0) * flare;
+}
+
+fn finishColor(color: vec3<f32>) -> vec3<f32> {
+  var result = color * config.atmosphere.z * config.render.y;
+  let contrast = max(config.ambientColor.w, 0.0);
+  result = (result - vec3<f32>(0.5)) * contrast + vec3<f32>(0.5);
+  let gamma = max(config.atmosphere.w, 0.01);
+  return pow(max(result, vec3<f32>(0.0)), vec3<f32>(1.0 / gamma));
+}
+
+fn shadowProbeScale(distance: f32) -> f32 {
+  let base = max(normalEpsilon(distance) * 2.0, 1e-8);
+  let footprint = pixelFootprint(distance) * max(config.field.w, 0.0);
+  return sqrt(base * base + footprint * footprint);
+}
+
+fn ambientOcclusion(p: vec3<f32>, n: vec3<f32>, distance: f32) -> f32 {
+  let strength = clamp(config.reserved.y, 0.0, 1.0);
+  if (strength <= 0.0) {
+    return 1.0;
+  }
+
+  let base = max(normalEpsilon(distance) * 4.0, 1e-8);
+  let footprint = pixelFootprint(distance) * max(config.reserved.z, 0.0);
+  let radius = sqrt(base * base + footprint * footprint);
+
+  var occlusion = 0.0;
+  var weight = 1.0;
+
+  for (var i = 1u; i <= 5u; i = i + 1u) {
+    let fi = f32(i);
+    let h = radius * fi * fi;
+    let fieldDistance = mapScene(p + n * h).distance;
+
+    // Outside an isolated surface an ideal distance field grows roughly by h.
+    // Nearby geometry makes it grow more slowly; accumulate that deficit.
+    occlusion = occlusion + max(h - fieldDistance, 0.0) / max(h, 1e-8) * weight;
+    weight = weight * 0.55;
+  }
+
+  return clamp(1.0 - strength * occlusion, 0.0, 1.0);
+}
+
+fn softShadow(
+  p: vec3<f32>,
+  normal: vec3<f32>,
+  lightDirection: vec3<f32>,
+  distance: f32
+) -> f32 {
+  let probeScale = shadowProbeScale(distance);
+  let origin =
+    p
+    + normal * probeScale * 2.0
+    + lightDirection * probeScale;
+  let maxDistance = min(config.farPlane, length(config.light.xyz - p));
+
+  var t = probeScale;
+  var visibility = 1.0;
+
+  for (var i = 0u; i < 18u; i = i + 1u) {
+    if (t >= maxDistance) {
+      break;
+    }
+
+    let samplePosition = origin + lightDirection * t;
+    let fieldDistance = mapScene(samplePosition).distance;
+    let viewDistance = length(samplePosition - activeCameraPosition());
+    let shadowFootprint =
+      pixelFootprint(viewDistance) * max(config.field.w, 0.0);
+    let epsilon = sqrt(
+      probeScale * probeScale +
+      shadowFootprint * shadowFootprint
+    );
+
+    if (fieldDistance <= epsilon * 0.5) {
+      visibility = 0.0;
+      break;
+    }
+
+    visibility = min(
+      visibility,
+      12.0 * fieldDistance / max(t, epsilon)
+    );
+    let stepLength = clamp(
+      fieldDistance * max(config.march.z, 0.05),
+      epsilon,
+      max(config.march.w, epsilon)
+    );
+    t = t + stepLength;
+  }
+
+  return clamp(visibility, 0.0, 1.0);
+}
+
+const PI: f32 = 3.14159265358979323846;
+
+fn D_GGX(NoH: f32, roughness: f32) -> f32 {
+  let a2 = roughness * roughness;
+  let f = (NoH * a2 - NoH) * NoH + 1.0;
+  return a2 / max(PI * f * f, 1e-7);
+}
+
+fn F_Schlick(u: f32, f0: vec3<f32>) -> vec3<f32> {
+  let f = pow(1.0 - u, 5.0);
+  return vec3<f32>(f) + f0 * (1.0 - f);
+}
+
+fn V_SmithGGXCorrelated(NoV: f32, NoL: f32, roughness: f32) -> f32 {
+  let a2 = roughness * roughness;
+  let GGXL = NoV * sqrt((-NoL * a2 + NoL) * NoL + a2);
+  let GGXV = NoL * sqrt((-NoV * a2 + NoV) * NoV + a2);
+  return 0.5 / max(GGXV + GGXL, 1e-7);
+}
+
+fn bump3y(x: vec3<f32>, yoffset: vec3<f32>) -> vec3<f32> {
+  let y = vec3<f32>(1.0) - x * x - yoffset;
+  return clamp(y, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn spectralZucconi6(x0: f32) -> vec3<f32> {
+  let x = clamp(x0, 0.0, 1.0);
+  let c1 = vec3<f32>(3.54585104, 2.93225262, 2.41593945);
+  let x1 = vec3<f32>(0.69549072, 0.49228336, 0.27699880);
+  let y1 = vec3<f32>(0.02312639, 0.15225084, 0.52607955);
+  let c2 = vec3<f32>(3.90307140, 3.21182957, 3.96587128);
+  let x2 = vec3<f32>(0.11748627, 0.86755042, 0.66077860);
+  let y2 = vec3<f32>(0.84897130, 0.88445281, 0.73949448);
+  return bump3y(c1 * (x - x1), y1)
+    + bump3y(c2 * (x - x2), y2);
+}
+
+fn spectralZucconi6W(w: f32) -> vec3<f32> {
+  return spectralZucconi6(clamp((w - 400.0) / 300.0, 0.0, 1.0));
+}
+
+fn fieldCurvature(p: vec3<f32>, width: f32) -> f32 {
+  let w = max(width, 1e-8);
+  let e = vec2<f32>(-1.0, 1.0) * w;
+  let t1 = mapScene(p + e.yxx).distance;
+  let t2 = mapScene(p + e.xxy).distance;
+  let t3 = mapScene(p + e.xyx).distance;
+  let t4 = mapScene(p + e.yyy).distance;
+  return 0.25 / e.y *
+    (t1 + t2 + t3 + t4 - 4.0 * mapScene(p).distance);
+}
+
+fn diagnosticGradient(value0: f32) -> vec3<f32> {
+  var value = value0;
+  if (effectEnabled(DIAGNOSTIC_REVERSE)) {
+    value = 1.0 - value;
+  }
+  value = clamp(
+    value * max(config.diagnosticSettings.x, 0.0),
+    0.0, 1.0
+  );
+  value = mix(config.diagnosticSettings.y, config.diagnosticSettings.z, value);
+  return spectralZucconi6(clamp(value, 0.0, 1.0));
+}
+
+fn shade(
+  hit: TraceHit,
+  ray: vec3<f32>,
+  voxelSurface: bool
+) -> vec3<f32> {
+  let effort = f32(hit.steps) / max(f32(config.maxSteps), 1.0);
+
+  if (hit.hit == 0u) {
+    var sky = vec3<f32>(0.0);
+    if (effectEnabled(EFFECT_SKY)) {
+      sky = background(ray) + lightFlare(ray);
+      if (effectEnabled(EFFECT_FIELD)) {
+        sky += config.marchDifficulty.rgb
+          * effort
+          * max(config.diagnosticSettings.w, 0.0);
+      }
+    }
+
+    if (effectEnabled(DIAGNOSTIC_DEPTH)) {
+      return diagnosticGradient(1.0);
+    }
+    if (effectEnabled(DIAGNOSTIC_COMPUTE)) {
+      return diagnosticGradient(effort);
+    }
+    return finishColor(sky);
+  }
+
+  let surfaceNormal = select(
+    fieldNormal(hit.position, hit.distance),
+    voxelNormal(hit.position),
+    voxelSurface
+  );
+  let n = faceNormalToRay(surfaceNormal, ray);
+  let toLight = config.light.xyz - hit.position;
+  let lightDistance = max(length(toLight), 1e-6);
+  let l = toLight / lightDistance;
+  let v = normalize(-ray);
+  let h = normalize(v + l);
+
+  let NoV = abs(dot(n, v)) + 1e-5;
+  let NoL = clamp(dot(n, l), 0.0, 1.0);
+  let NoH = clamp(dot(n, h), 0.0, 1.0);
+  let LoH = clamp(dot(l, h), 0.0, 1.0);
+
+  var baseColor = vec3<f32>(1.0);
+  if (effectEnabled(EFFECT_ALBEDO)) {
+    baseColor =
+      config.paletteB.rgb * max(config.paletteB.a, 0.0);
+  }
+
+  let metallic = clamp(config.render.z, 0.0, 1.0);
+  let perceptualRoughness =
+    clamp(config.render.w, 0.045, 1.0);
+  let roughness = perceptualRoughness * perceptualRoughness;
+  let f0 = mix(vec3<f32>(0.04), baseColor, metallic);
+  let diffuseColor = baseColor * (1.0 - metallic);
+
+  let D = D_GGX(NoH, roughness);
+  let F = F_Schlick(LoH, f0);
+  let V = V_SmithGGXCorrelated(NoV, NoL, roughness);
+  let Fr = (D * V) * F;
+  let Fd = diffuseColor * (1.0 / PI);
+
+  var shadow = 1.0;
+  if (!voxelSurface && effectEnabled(EFFECT_SHADOWS) && NoL > 0.0) {
+    shadow = softShadow(hit.position, n, l, hit.distance);
+  }
+
+  var directLobe = vec3<f32>(0.0);
+  if (effectEnabled(EFFECT_DIFFUSE)) {
+    directLobe += Fd;
+  }
+  if (effectEnabled(EFFECT_MATERIAL)) {
+    directLobe += Fr;
+  }
+  let direct =
+    directLobe
+    * NoL
+    * max(config.light.w, 0.0)
+    * config.paletteA.rgb
+    * shadow;
+
+  var ao = 1.0;
+  if (
+    !voxelSurface &&
+    effectEnabled(EFFECT_AMBIENT_OCCLUSION) &&
+    config.reserved.y > 0.0
+  ) {
+    ao = ambientOcclusion(hit.position, n, hit.distance);
+  }
+
+  let ambientDiffuse =
+    baseColor
+    * config.atmosphere.x
+    * config.ambientColor.rgb;
+  var ambientSpecular = vec3<f32>(0.0);
+  if (effectEnabled(EFFECT_MATERIAL)) {
+    ambientSpecular =
+      F_Schlick(NoV, f0)
+      * config.atmosphere.x
+      * config.ambientColor.rgb
+      * 0.15;
+  }
+
+  var color = direct + (ambientDiffuse + ambientSpecular) * ao;
+
+  if (!voxelSurface && effectEnabled(EFFECT_CURVATURE)) {
+    let baseWidth = max(normalEpsilon(hit.distance), 1e-8);
+    let footprintWidth =
+      pixelFootprint(hit.distance)
+      * max(config.lightingExtra.z, 0.0);
+    let width = sqrt(
+      baseWidth * baseWidth +
+      footprintWidth * footprintWidth
+    );
+    let curvature = abs(fieldCurvature(hit.position, width));
+    let lo = min(
+      config.lightingExtra.x,
+      config.lightingExtra.y
+    );
+    let hi = max(
+      config.lightingExtra.x,
+      config.lightingExtra.y
+    );
+    let normalized = clamp(
+      (curvature - lo) / max(hi - lo, 1e-8),
+      0.0, 1.0
+    );
+    let edge = clamp(
+      normalized * max(config.reserved.w, 0.0),
+      0.0, 1.0
+    );
+    color = mix(color, vec3<f32>(1.0), edge);
+  }
+
+  if (effectEnabled(EFFECT_HAZE)) {
+    let haze =
+      1.0 - exp(
+        -hit.distance * max(config.atmosphere.y, 0.0)
+      );
+    color = mix(
+      color,
+      config.hazeColor.rgb,
+      clamp(haze, 0.0, 0.94)
+    );
+  }
+
+  if (effectEnabled(EFFECT_FIELD)) {
+    color +=
+      config.marchDifficulty.rgb
+      * effort
+      * max(config.marchDifficulty.w, 0.0);
+  }
+
+  if (effectEnabled(DIAGNOSTIC_DEPTH)) {
+    return diagnosticGradient(
+      clamp(
+        hit.distance / max(config.farPlane, 1e-6),
+        0.0, 1.0
+      )
+    );
+  }
+  if (effectEnabled(DIAGNOSTIC_POSITION)) {
+    return fract(hit.position);
+  }
+  if (effectEnabled(DIAGNOSTIC_NORMAL)) {
+    return n * 0.5 + vec3<f32>(0.5);
+  }
+  if (effectEnabled(DIAGNOSTIC_COMPUTE)) {
+    return diagnosticGradient(effort);
+  }
+
+  return finishColor(color);
+}
+
+fn cameraRay(uv: vec2<f32>) -> vec3<f32> {
+  let size = vec2<f32>(config.resolution);
+  let aspect = size.x / max(size.y, 1.0);
+  let tanHalfFov = tan(config.fovY * 0.5);
+  return normalize(
+    config.cameraForward.xyz
+    + config.cameraRight.xyz * (uv.x * aspect * tanHalfFov)
+    + config.cameraUp.xyz * (uv.y * tanHalfFov)
+  );
+}
+
+@compute @workgroup_size(1, 1, 1)
+fn navigationMain() {
+  var position = navigationState.positionClearance.xyz;
+  let collisionEnabled = navigationRequest.movementCollision.w > 0.5;
+  let travelAlpha = clamp(navigationRequest.travelTargetAlpha.w, 0.0, 1.0);
+
+  var remaining = navigationState.remaining.xyz + navigationRequest.movementCollision.xyz;
+  if (travelAlpha > 0.0) {
+    remaining =
+      (navigationRequest.travelTargetAlpha.xyz - position) * travelAlpha;
+  }
+
+  let coordinateScale = max(max(abs(position.x), abs(position.y)), max(abs(position.z), 1.0));
+  let numericFloor = coordinateScale * 4.7683716e-7;
+
+  if (length(remaining) <= max(numericFloor, 1e-9)) {
+    navigationState.normalCollision = vec4<f32>(0.0);
+    navigationState.remaining = vec4<f32>(0.0, 0.0, 0.0, travelAlpha);
+    return;
+  }
+
+  if (!collisionEnabled) {
+    position = position + remaining;
+    navigationState.positionClearance = vec4<f32>(position, 1e30);
+    navigationState.normalCollision = vec4<f32>(0.0);
+    navigationState.remaining = vec4<f32>(0.0, 0.0, 0.0, travelAlpha);
+    return;
+  }
+
+  let radius = max(config.reserved.x, 1e-8);
+  let skin = max(max(config.march.x * 4.0, radius * 0.01), numericFloor);
+
+  var collision = 0.0;
+  var collisionNormal = vec3<f32>(0.0);
+  var clearance = navigationState.positionClearance.w;
+
+  for (var i = 0u; i < 32u; i = i + 1u) {
+    let movementLength = length(remaining);
+    if (movementLength <= max(numericFloor, 1e-9)) {
+      remaining = vec3<f32>(0.0);
+      break;
+    }
+
+    let sample = mapScene(position);
+    clearance = sample.distance - radius;
+
+    if (clearance <= skin) {
+      let collisionEpsilon = max(max(config.march.y, radius * 0.25), numericFloor);
+      let normalDistance = max(collisionEpsilon / max(config.field.z, 1e-6), 0.0);
+      var normal = fieldNormal(position, normalDistance);
+
+      let probe = max(collisionEpsilon * 2.0, skin * 2.0);
+      let plusDistance = mapScene(position + normal * probe).distance;
+      let minusDistance = mapScene(position - normal * probe).distance;
+      if (plusDistance < minusDistance) {
+        normal = -normal;
+      }
+
+      collision = 1.0;
+      collisionNormal = normal;
+
+      let correction = max(skin - clearance, 0.0);
+      position = position + normal * correction;
+
+      let inward = min(dot(remaining, normal), 0.0);
+      remaining = remaining - normal * inward;
+
+      let slideLength = length(remaining);
+      if (slideLength <= max(numericFloor, 1e-9)) {
+        remaining = vec3<f32>(0.0);
+        break;
+      }
+
+      let slideStep = min(slideLength, max(max(radius * 0.25, skin), numericFloor));
+      let slideDirection = remaining / slideLength;
+      position = position + slideDirection * slideStep;
+      remaining = remaining - slideDirection * slideStep;
+      continue;
+    }
+
+    let direction = remaining / movementLength;
+    let safeAdvance = max(clearance * max(config.march.z, 0.01), skin);
+    let advance = min(movementLength, safeAdvance);
+    position = position + direction * advance;
+    remaining = remaining - direction * advance;
+  }
+
+  clearance = mapScene(position).distance - radius;
+  navigationState.positionClearance = vec4<f32>(position, clearance);
+  navigationState.normalCollision = vec4<f32>(collisionNormal, collision);
+  navigationState.remaining = vec4<f32>(remaining, travelAlpha);
+}
+
+@compute @workgroup_size(1, 1, 1)
+fn pickMain() {
+  let direction = cameraRay(pickRequest.uv);
+  let hit = traceRay(activeCameraPosition(), direction);
+
+  var normal = vec3<f32>(0.0);
+  if (hit.hit != 0u) {
+    normal = faceNormalToRay(fieldNormal(hit.position, hit.distance), direction);
+  }
+
+  pickResult.info = vec4<u32>(hit.hit, hit.steps, hit.material, 0u);
+  pickResult.positionDistance = vec4<f32>(hit.position, hit.distance);
+  pickResult.normalField = vec4<f32>(normal, hit.fieldDistance);
+}
+
+
+@compute @workgroup_size(64, 1, 1)
+fn voxelHierarchyMain(
+  @builtin(local_invocation_index) localIndex: u32
+) {
+  if (localIndex >= 64u) {
+    return;
+  }
+
+  let mx = localIndex % VOXEL_MACRO_DIM;
+  let my = (localIndex / VOXEL_MACRO_DIM) % VOXEL_MACRO_DIM;
+  let mz = localIndex /
+    (VOXEL_MACRO_DIM * VOXEL_MACRO_DIM);
+
+  let macroCoord = vec3<u32>(mx, my, mz);
+  let pageBase = macroCoord * VOXEL_MACRO_PAGE_SPAN;
+  var occupied = 0u;
+
+  for (var z = 0u; z < VOXEL_MACRO_PAGE_SPAN; z = z + 1u) {
+    for (var y = 0u; y < VOXEL_MACRO_PAGE_SPAN; y = y + 1u) {
+      for (var x = 0u; x < VOXEL_MACRO_PAGE_SPAN; x = x + 1u) {
+        let pageCoord = pageBase + vec3<u32>(x, y, z);
+        let entry = atomicLoad(
+          &voxelPages[voxelPageIndex(pageCoord)]
+        );
+        if (entry != 0u) {
+          occupied = 1u;
+        }
+      }
+    }
+  }
+
+  voxelMacroOccupancy[localIndex] = occupied;
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn voxelDirectionalMain(
+  @builtin(local_invocation_index) localIndex: u32
+) {
+  if (localIndex >= 64u) {
+    return;
+  }
+
+  let mx = localIndex % VOXEL_MACRO_DIM;
+  let my = (localIndex / VOXEL_MACRO_DIM) % VOXEL_MACRO_DIM;
+  let mz = localIndex /
+    (VOXEL_MACRO_DIM * VOXEL_MACRO_DIM);
+  let coord = vec3<i32>(
+    i32(mx),
+    i32(my),
+    i32(mz)
+  );
+
+  if (voxelMacroOccupancy[localIndex] != 0u) {
+    voxelDirectionalSkips[localIndex] = 0u;
+    return;
+  }
+
+  let xp = voxelDirectionalClearance(
+    coord, vec3<i32>(1, 0, 0)
+  );
+  let xm = voxelDirectionalClearance(
+    coord, vec3<i32>(-1, 0, 0)
+  );
+  let yp = voxelDirectionalClearance(
+    coord, vec3<i32>(0, 1, 0)
+  );
+  let ym = voxelDirectionalClearance(
+    coord, vec3<i32>(0, -1, 0)
+  );
+  let zp = voxelDirectionalClearance(
+    coord, vec3<i32>(0, 0, 1)
+  );
+  let zm = voxelDirectionalClearance(
+    coord, vec3<i32>(0, 0, -1)
+  );
+
+  voxelDirectionalSkips[localIndex] =
+    (xp & 15u) |
+    ((xm & 15u) << 4u) |
+    ((yp & 15u) << 8u) |
+    ((ym & 15u) << 12u) |
+    ((zp & 15u) << 16u) |
+    ((zm & 15u) << 20u);
+}
+
+@compute @workgroup_size(256, 1, 1)
+fn voxelizeMain(
+  @builtin(workgroup_id) pageCoord: vec3<u32>,
+  @builtin(local_invocation_index) localIndex: u32
+) {
+  let n = voxelConfig.shape.x;
+  if (pageCoord.x >= n || pageCoord.y >= n || pageCoord.z >= n) {
+    return;
+  }
+
+  let pageSize = voxelConfig.originPageSize.w;
+  let pageIndex = voxelPageIndex(pageCoord);
+
+  if (localIndex == 0u) {
+    let pageMin = voxelConfig.originPageSize.xyz + vec3<f32>(pageCoord) * pageSize;
+    let center = pageMin + vec3<f32>(pageSize * 0.5);
+    let fieldSample = voxelSourceSample(center);
+
+    // Voxelization consumes only the field contract. It does not know which
+    // analytic/procedural provider produced the conservative lower bound.
+    let lowerBound = fieldSample.lowerBound;
+    let halfDiagonal = pageSize * 0.8660254037844386;
+    let generate = lowerBound <= halfDiagonal + pageSize * 1e-5;
+
+    voxelSharedGenerate = select(0u, 1u, generate);
+    voxelSharedBrick = VOXEL_PAGE_OVERFLOW;
+
+    if (generate) {
+      let brick = atomicAdd(&voxelBrickCount[0], 1u);
+      if (brick < voxelConfig.shape.z) {
+        voxelSharedBrick = brick;
+        atomicStore(&voxelPages[pageIndex], brick + 1u);
+      } else {
+        atomicStore(&voxelPages[pageIndex], VOXEL_PAGE_OVERFLOW);
+      }
+    } else {
+      atomicStore(&voxelPages[pageIndex], 0u);
+    }
+  }
+
+  workgroupBarrier();
+
+  if (voxelSharedGenerate == 0u || voxelSharedBrick == VOXEL_PAGE_OVERFLOW) {
+    return;
+  }
+
+  let b = voxelConfig.shape.y;
+  let sampleMax = f32(b - 1u);
+  let pageMin = voxelConfig.originPageSize.xyz + vec3<f32>(pageCoord) * pageSize;
+
+  for (var batch = 0u; batch < 2u; batch = batch + 1u) {
+    let sampleIndex = localIndex + batch * 256u;
+    if (sampleIndex >= b * b * b) {
+      continue;
+    }
+
+    let x = sampleIndex % b;
+    let y = (sampleIndex / b) % b;
+    let z = sampleIndex / (b * b);
+    let local = vec3<f32>(f32(x), f32(y), f32(z)) / sampleMax;
+    let position = pageMin + local * pageSize;
+    voxelDistances[voxelSharedBrick * b * b * b + sampleIndex] = voxelSourceSample(position).distance;
+  }
+}
+
+// Selective child-brick classification and compact allocation.
+// This mirrors sparse-brick systems: only half-page regions that can contain
+// the zero surface and whose coarse interpolation exceeds the error threshold
+// receive a physical 8^3 child brick.
+@compute @workgroup_size(64, 1, 1)
+fn voxelClassifyRefinementMain(
+  @builtin(global_invocation_id) id: vec3<u32>
+) {
+  let childIndex = id.x;
+  let n = voxelConfig.shape.x;
+  let pageCount = n * n * n;
+  let childCount = pageCount * 8u;
+  if (childIndex >= childCount) { return; }
+
+  voxelRefineScores[childIndex] = 0u;
+
+  let pageIndex = childIndex / 8u;
+  let childId = childIndex & 7u;
+  let entry = atomicLoad(&voxelPages[pageIndex]);
+  if (entry == 0u || entry == VOXEL_PAGE_OVERFLOW) { return; }
+
+  let cx = pageIndex % n;
+  let cy = (pageIndex / n) % n;
+  let cz = pageIndex / (n * n);
+  let pageCoord = vec3<i32>(i32(cx), i32(cy), i32(cz));
+  let pageSize = voxelConfig.originPageSize.w;
+  let halfSize = pageSize * 0.5;
+  let pageMin =
+    voxelConfig.originPageSize.xyz + vec3<f32>(pageCoord) * pageSize;
+  let childCoord = vec3<u32>(
+    childId & 1u,
+    (childId >> 1u) & 1u,
+    (childId >> 2u) & 1u
+  );
+  let childMin = pageMin + vec3<f32>(childCoord) * halfSize;
+  let childCenter = childMin + vec3<f32>(halfSize * 0.5);
+
+  // Conservative surface relevance: if the proven lower bound at the child
+  // center exceeds the child cube's circumradius, no zero can be inside it.
+  let centerSample = voxelSourceSample(childCenter);
+  let childRadius = halfSize * 0.8660254037844386;
+  let coarseSpacing =
+    pageSize / f32(max(voxelConfig.shape.y - 1u, 1u));
+  if (centerSample.lowerBound >
+      childRadius + coarseSpacing * 0.25) {
+    return;
+  }
+
+  var discrepancy = 0.0;
+  for (var probe = 0u; probe < 8u; probe = probe + 1u) {
+    let fraction = vec3<f32>(
+      select(0.25, 0.75, (probe & 1u) != 0u),
+      select(0.25, 0.75, (probe & 2u) != 0u),
+      select(0.25, 0.75, (probe & 4u) != 0u)
+    );
+    let point = childMin + fraction * halfSize;
+    let exact = voxelSourceSample(point).distance;
+    let coarse = voxelSampleBrick(
+      entry - 1u, pageCoord, point
+    );
+    discrepancy = max(
+      discrepancy,
+      abs(exact - coarse) / coarseSpacing
+    );
+  }
+
+  if (discrepancy <= voxelConfig.refinement.x) { return; }
+
+  // MAP: encode candidate utility. Surface relevance is strongest when the
+  // proven lower bound is near zero; error measures failure of the coarse
+  // interpolation; projected importance weakly favors nearby/screen-large
+  // regions without starving distant geometry.
+  let relevanceRadius = childRadius + coarseSpacing * 0.25;
+  let surfaceRelevance = clamp(
+    1.0 - centerSample.lowerBound / max(relevanceRadius, 1e-8),
+    0.0,
+    1.0
+  );
+  let errorImportance = clamp(
+    discrepancy / max(voxelConfig.refinement.x * 4.0, 1e-4),
+    0.0,
+    1.0
+  );
+  let cameraDistance = length(
+    childCenter - navigationState.positionClearance.xyz
+  );
+  let projectedImportance = clamp(
+    (halfSize / max(cameraDistance, halfSize)) * 32.0,
+    0.35,
+    1.0
+  );
+  let priority = clamp(
+    surfaceRelevance * errorImportance * projectedImportance,
+    0.0,
+    1.0
+  );
+  let score = max(
+    1u,
+    min(255u, u32(round(priority * 254.0)) + 1u)
+  );
+
+  voxelRefineScores[childIndex] = score;
+  atomicAdd(&voxelRefineHistogram[score], 1u);
+  atomicAdd(&voxelRefinedCount[0], 1u);
+}
+
+@compute @workgroup_size(256, 1, 1)
+fn voxelBuildRefinementMain(
+  @builtin(workgroup_id) groupId: vec3<u32>,
+  @builtin(local_invocation_index) localIndex: u32
+) {
+  let slot = groupId.x;
+  let encodedChild = voxelRefinedWorklist[slot];
+  if (encodedChild == 0u) { return; }
+  let childIndex = encodedChild - 1u;
+  let entry = voxelRefinedChildren[childIndex];
+  if (entry != slot + 1u) { return; }
+
+  let n = voxelConfig.shape.x;
+  let pageIndex = childIndex / 8u;
+  let childId = childIndex & 7u;
+  let b = voxelConfig.shape.y;
+  let cx = pageIndex % n;
+  let cy = (pageIndex / n) % n;
+  let cz = pageIndex / (n * n);
+  let pageMin =
+    voxelConfig.originPageSize.xyz +
+    vec3<f32>(f32(cx), f32(cy), f32(cz)) *
+    voxelConfig.originPageSize.w;
+  let halfSize = voxelConfig.originPageSize.w * 0.5;
+  let childCoord = vec3<u32>(
+    childId & 1u,
+    (childId >> 1u) & 1u,
+    (childId >> 2u) & 1u
+  );
+  let childMin = pageMin + vec3<f32>(childCoord) * halfSize;
+
+  for (var batch = 0u; batch < 2u; batch = batch + 1u) {
+    let sample = localIndex + batch * 256u;
+    if (sample >= b * b * b) { continue; }
+    let pointCoord = vec3<u32>(
+      sample % b,
+      (sample / b) % b,
+      sample / (b * b)
+    );
+    let point =
+      childMin +
+      vec3<f32>(pointCoord) / f32(b - 1u) * halfSize;
+    voxelFineDistances[
+      slot * b * b * b + sample
+    ] = voxelSourceSample(point).distance;
+  }
+}
+
+// LEVEL 2: score quarter-page grandchildren only beneath resident L1 bricks.
+@compute @workgroup_size(64, 1, 1)
+fn voxelClassifyGrandchildMain(
+  @builtin(global_invocation_id) id: vec3<u32>
+) {
+  let candidateIndex = id.x;
+  let parentSlot = candidateIndex / 8u;
+  let grandchildId = candidateIndex & 7u;
+  voxelGrandchildScores[candidateIndex] = 0u;
+
+  let encodedChild = voxelRefinedWorklist[parentSlot];
+  if (encodedChild == 0u) { return; }
+  let childIndex = encodedChild - 1u;
+  let n = voxelConfig.shape.x;
+  let pageIndex = childIndex / 8u;
+  let childId = childIndex & 7u;
+  let cx = pageIndex % n;
+  let cy = (pageIndex / n) % n;
+  let cz = pageIndex / (n * n);
+  let pageCoord = vec3<i32>(i32(cx), i32(cy), i32(cz));
+
+  let pageSize = voxelConfig.originPageSize.w;
+  let halfSize = pageSize * 0.5;
+  let quarterSize = pageSize * 0.25;
+  let pageMin =
+    voxelConfig.originPageSize.xyz + vec3<f32>(pageCoord) * pageSize;
+  let childCoord = vec3<u32>(
+    childId & 1u,
+    (childId >> 1u) & 1u,
+    (childId >> 2u) & 1u
+  );
+  let childMin = pageMin + vec3<f32>(childCoord) * halfSize;
+  let grandchildCoord = vec3<u32>(
+    grandchildId & 1u,
+    (grandchildId >> 1u) & 1u,
+    (grandchildId >> 2u) & 1u
+  );
+  let grandchildMin =
+    childMin + vec3<f32>(grandchildCoord) * quarterSize;
+  let grandchildCenter = grandchildMin + vec3<f32>(quarterSize * 0.5);
+
+  let centerSample = voxelSourceSample(grandchildCenter);
+  let grandchildRadius = quarterSize * 0.8660254037844386;
+  let fineSpacing =
+    halfSize / f32(max(voxelConfig.shape.y - 1u, 1u));
+  if (centerSample.lowerBound >
+      grandchildRadius + fineSpacing * 0.25) {
+    return;
+  }
+
+  // L2 ranking deliberately decouples eligibility from score scale. A zero
+  // threshold is useful for analysis, but must not saturate every nonzero
+  // residual to the same score. Measure residual magnitude and variation in
+  // units of the resident L1 sample spacing instead.
+  let centerFine = voxelSampleFine(parentSlot, pageCoord, grandchildCenter);
+  let centerResidual =
+    (centerSample.distance - centerFine) / fineSpacing;
+  var discrepancy = abs(centerResidual);
+  var residualMin = centerResidual;
+  var residualMax = centerResidual;
+  var minAbsDistance = abs(centerSample.distance);
+  for (var probe = 0u; probe < 8u; probe = probe + 1u) {
+    let fraction = vec3<f32>(
+      select(0.25, 0.75, (probe & 1u) != 0u),
+      select(0.25, 0.75, (probe & 2u) != 0u),
+      select(0.25, 0.75, (probe & 4u) != 0u)
+    );
+    let point = grandchildMin + fraction * quarterSize;
+    let exact = voxelSourceSample(point).distance;
+    let fine = voxelSampleFine(parentSlot, pageCoord, point);
+    let residual = (exact - fine) / fineSpacing;
+    discrepancy = max(discrepancy, abs(residual));
+    residualMin = min(residualMin, residual);
+    residualMax = max(residualMax, residual);
+    minAbsDistance = min(minAbsDistance, abs(exact));
+  }
+
+  if (discrepancy <= voxelConfig.refinement.x) { return; }
+
+  let relevanceRadius = grandchildRadius + fineSpacing * 0.25;
+  let conservativeSurface = clamp(
+    1.0 - centerSample.lowerBound / max(relevanceRadius, 1e-8),
+    0.0, 1.0
+  );
+
+  // Direct distance samples are a much sharper indication that this quarter
+  // brick is actually near the zero surface. Retain a conservative floor so
+  // sparsely sampled crossings are still eligible rather than disappearing.
+  let sampledSurface = clamp(
+    1.0 - minAbsDistance /
+      max(grandchildRadius * 0.75, fineSpacing),
+    0.0, 1.0
+  );
+  let surfaceImportance = max(
+    sampledSurface,
+    conservativeSurface * 0.25
+  );
+
+  // Absolute residual catches systematic L1 error; residual span favors
+  // rapidly changing error, which is the signal for high-frequency detail
+  // that a second level is best at recovering. Neither term depends on the
+  // user threshold, so threshold=0 remains well ranked.
+  let residualSpan = residualMax - residualMin;
+  let errorImportance =
+    discrepancy / (discrepancy + 0.20);
+  let variationImportance =
+    residualSpan / (residualSpan + 0.35);
+  let detailImportance = clamp(
+    errorImportance * 0.65 + variationImportance * 0.35,
+    0.0, 1.0
+  );
+
+  let cameraDistance = length(
+    grandchildCenter - navigationState.positionClearance.xyz
+  );
+  let projectedImportance = clamp(
+    (quarterSize / max(cameraDistance, quarterSize)) * 64.0,
+    0.35, 1.0
+  );
+
+  // Squaring detail importance makes the finite L2 budget concentrate on the
+  // strongest under-resolved regions instead of painting the whole surface.
+  let priority = clamp(
+    surfaceImportance *
+    detailImportance * detailImportance *
+    projectedImportance,
+    0.0, 1.0
+  );
+  let score = max(
+    1u,
+    min(255u, u32(round(priority * 254.0)) + 1u)
+  );
+
+  voxelGrandchildScores[candidateIndex] = score;
+  atomicAdd(&voxelGrandchildHistogram[score], 1u);
+  atomicAdd(&voxelGrandchildCount[0], 1u);
+}
+
+@compute @workgroup_size(256, 1, 1)
+fn voxelBuildGrandchildMain(
+  @builtin(workgroup_id) groupId: vec3<u32>,
+  @builtin(local_invocation_index) localIndex: u32
+) {
+  let slot = groupId.x;
+  let encodedCandidate = voxelGrandchildWorklist[slot];
+  if (encodedCandidate == 0u) { return; }
+  let candidateIndex = encodedCandidate - 1u;
+  let entry = voxelGrandchildLookup[candidateIndex];
+  if (entry != slot + 1u) { return; }
+
+  let parentSlot = candidateIndex / 8u;
+  let grandchildId = candidateIndex & 7u;
+  let encodedChild = voxelRefinedWorklist[parentSlot];
+  if (encodedChild == 0u) { return; }
+  let childIndex = encodedChild - 1u;
+
+  let n = voxelConfig.shape.x;
+  let pageIndex = childIndex / 8u;
+  let childId = childIndex & 7u;
+  let b = voxelConfig.shape.y;
+  let cx = pageIndex % n;
+  let cy = (pageIndex / n) % n;
+  let cz = pageIndex / (n * n);
+  let pageMin =
+    voxelConfig.originPageSize.xyz +
+    vec3<f32>(f32(cx), f32(cy), f32(cz)) *
+    voxelConfig.originPageSize.w;
+  let halfSize = voxelConfig.originPageSize.w * 0.5;
+  let quarterSize = voxelConfig.originPageSize.w * 0.25;
+  let childCoord = vec3<u32>(
+    childId & 1u,
+    (childId >> 1u) & 1u,
+    (childId >> 2u) & 1u
+  );
+  let childMin = pageMin + vec3<f32>(childCoord) * halfSize;
+  let grandchildCoord = vec3<u32>(
+    grandchildId & 1u,
+    (grandchildId >> 1u) & 1u,
+    (grandchildId >> 2u) & 1u
+  );
+  let grandchildMin =
+    childMin + vec3<f32>(grandchildCoord) * quarterSize;
+
+  for (var batch = 0u; batch < 2u; batch = batch + 1u) {
+    let sample = localIndex + batch * 256u;
+    if (sample >= b * b * b) { continue; }
+    let pointCoord = vec3<u32>(
+      sample % b,
+      (sample / b) % b,
+      sample / (b * b)
+    );
+    let point =
+      grandchildMin +
+      vec3<f32>(pointCoord) / f32(b - 1u) * quarterSize;
+    voxelGrandchildDistances[
+      slot * b * b * b + sample
+    ] = voxelSourceSample(point).distance;
+  }
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn voxelBuildGrandchildTreeMain(
+  @builtin(global_invocation_id) id: vec3<u32>
+) {
+  let parentSlot = id.x;
+  if (parentSlot >= arrayLength(&voxelRefinedWorklist)) { return; }
+
+  var mask = 0u;
+  var baseEntry = 0u;
+  let lookupBase = parentSlot * 8u;
+  for (var child = 0u; child < 8u; child = child + 1u) {
+    let entry = voxelGrandchildLookup[lookupBase + child];
+    if (entry != 0u) {
+      if (baseEntry == 0u) { baseEntry = entry; }
+      mask = mask | (1u << child);
+    }
+  }
+
+  let n = voxelConfig.shape.x;
+  let pageCount = n * n * n;
+  voxelRefinedNodes[pageCount + parentSlot] =
+    vec2<u32>(mask, baseEntry);
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn voxelClassifyDeepMain(
+  @builtin(global_invocation_id) id: vec3<u32>
+) {
+  let candidateIndex = id.x;
+  let parentSlot = candidateIndex / 8u;
+  let childId = candidateIndex & 7u;
+  if (candidateIndex >= arrayLength(&voxelGrandchildScores)) { return; }
+  voxelGrandchildScores[candidateIndex] = 0u;
+
+  let depth = voxelDeepBuild.depth;
+  if (depth < 2u || depth > VOXEL_MAX_REFINEMENT_DEPTH) { return; }
+  let parentDepth = depth - 1u;
+  let parent = voxelDeepParentDescriptor(
+    parentSlot, parentDepth, voxelDeepBuild.sourceBase
+  );
+  if (parent.w == 0u || parent.z != parentDepth) { return; }
+
+  let descriptor = voxelChildDescriptor(parent, childId);
+  let brickSize = voxelDeepBrickSize(depth);
+  let brickMin = voxelDeepBrickMin(descriptor);
+  let brickCenter = brickMin + vec3<f32>(brickSize * 0.5);
+  let centerSample = voxelSourceSample(brickCenter);
+
+  let parentSize = voxelDeepBrickSize(parentDepth);
+  let parentSpacing =
+    parentSize / f32(max(voxelConfig.shape.y - 1u, 1u));
+  let brickRadius = brickSize * 0.8660254037844386;
+  if (centerSample.lowerBound >
+      brickRadius + parentSpacing * 0.25) {
+    return;
+  }
+
+  let pageCoord = voxelPageCoordFromIndex(parent.x);
+  var centerParent = 0.0;
+  if (parentDepth == 1u) {
+    centerParent = voxelSampleFine(
+      parentSlot, pageCoord, brickCenter
+    );
+  } else {
+    centerParent = voxelSampleDeepWorld(
+      voxelDeepBuild.sourceBase + parentSlot,
+      parent,
+      brickCenter
+    );
+  }
+
+  let centerResidual =
+    (centerSample.distance - centerParent) / parentSpacing;
+  var discrepancy = abs(centerResidual);
+  var residualMin = centerResidual;
+  var residualMax = centerResidual;
+  var minAbsDistance = abs(centerSample.distance);
+
+  for (var probe = 0u; probe < 8u; probe = probe + 1u) {
+    let fraction = vec3<f32>(
+      select(0.25, 0.75, (probe & 1u) != 0u),
+      select(0.25, 0.75, (probe & 2u) != 0u),
+      select(0.25, 0.75, (probe & 4u) != 0u)
+    );
+    let point = brickMin + fraction * brickSize;
+    let exact = voxelSourceSample(point).distance;
+    var parentValue = 0.0;
+    if (parentDepth == 1u) {
+      parentValue = voxelSampleFine(parentSlot, pageCoord, point);
+    } else {
+      parentValue = voxelSampleDeepWorld(
+        voxelDeepBuild.sourceBase + parentSlot,
+        parent,
+        point
+      );
+    }
+    let residual = (exact - parentValue) / parentSpacing;
+    discrepancy = max(discrepancy, abs(residual));
+    residualMin = min(residualMin, residual);
+    residualMax = max(residualMax, residual);
+    minAbsDistance = min(minAbsDistance, abs(exact));
+  }
+
+  if (discrepancy <= voxelConfig.refinement.x) { return; }
+
+  let relevanceRadius = brickRadius + parentSpacing * 0.25;
+  let conservativeSurface = clamp(
+    1.0 - centerSample.lowerBound / max(relevanceRadius, 1e-8),
+    0.0, 1.0
+  );
+  let sampledSurface = clamp(
+    1.0 - minAbsDistance /
+      max(brickRadius * 0.75, parentSpacing),
+    0.0, 1.0
+  );
+  let surfaceImportance = max(
+    sampledSurface,
+    conservativeSurface * 0.25
+  );
+  let residualSpan = residualMax - residualMin;
+  let errorImportance =
+    discrepancy / (discrepancy + 0.20);
+  let variationImportance =
+    residualSpan / (residualSpan + 0.35);
+  let detailImportance = clamp(
+    errorImportance * 0.65 + variationImportance * 0.35,
+    0.0, 1.0
+  );
+  let cameraDistance = length(
+    brickCenter - navigationState.positionClearance.xyz
+  );
+  let projectedScale = f32(1u << min(depth + 4u, 10u));
+  let projectedImportance = clamp(
+    (brickSize / max(cameraDistance, brickSize)) * projectedScale,
+    0.35, 1.0
+  );
+  let priority = clamp(
+    surfaceImportance *
+    detailImportance * detailImportance *
+    projectedImportance,
+    0.0, 1.0
+  );
+  let score = max(
+    1u,
+    min(255u, u32(round(priority * 254.0)) + 1u)
+  );
+
+  voxelGrandchildScores[candidateIndex] = score;
+  atomicAdd(&voxelGrandchildHistogram[score], 1u);
+  atomicAdd(&voxelGrandchildCount[0], 1u);
+}
+
+@compute @workgroup_size(256, 1, 1)
+fn voxelBuildDeepMain(
+  @builtin(workgroup_id) groupId: vec3<u32>,
+  @builtin(local_invocation_index) localIndex: u32
+) {
+  let slot = groupId.x;
+  let encodedCandidate = voxelGrandchildWorklist[slot];
+  if (encodedCandidate == 0u) { return; }
+  let candidateIndex = encodedCandidate - 1u;
+  let entry = voxelGrandchildLookup[candidateIndex];
+  if (entry != slot + 1u) { return; }
+
+  let depth = voxelDeepBuild.depth;
+  let parentDepth = depth - 1u;
+  let parentSlot = candidateIndex / 8u;
+  let childId = candidateIndex & 7u;
+  let parent = voxelDeepParentDescriptor(
+    parentSlot, parentDepth, voxelDeepBuild.sourceBase
+  );
+  if (parent.w == 0u || parent.z != parentDepth) { return; }
+
+  let descriptor = voxelChildDescriptor(parent, childId);
+  let targetSlot = voxelDeepBuild.targetBase + slot;
+  if (targetSlot >= arrayLength(&voxelDeepDescriptors)) { return; }
+  if (localIndex == 0u) {
+    voxelDeepDescriptors[targetSlot] = descriptor;
+  }
+
+  let b = voxelConfig.shape.y;
+  let brickSize = voxelDeepBrickSize(depth);
+  let brickMin = voxelDeepBrickMin(descriptor);
+  for (var batch = 0u; batch < 2u; batch = batch + 1u) {
+    let sample = localIndex + batch * 256u;
+    if (sample >= b * b * b) { continue; }
+    let pointCoord = vec3<u32>(
+      sample % b,
+      (sample / b) % b,
+      sample / (b * b)
+    );
+    let point =
+      brickMin +
+      vec3<f32>(pointCoord) / f32(b - 1u) * brickSize;
+    voxelGrandchildDistances[
+      targetSlot * b * b * b + sample
+    ] = voxelSourceSample(point).distance;
+  }
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn voxelBuildDeepTreeMain(
+  @builtin(global_invocation_id) id: vec3<u32>
+) {
+  let parentSlot = id.x;
+  if (parentSlot >= VOXEL_DEEP_LEVEL_CAPACITY) { return; }
+
+  let depth = voxelDeepBuild.depth;
+  let parentDepth = depth - 1u;
+  let parent = voxelDeepParentDescriptor(
+    parentSlot, parentDepth, voxelDeepBuild.sourceBase
+  );
+  if (parent.w == 0u || parent.z != parentDepth) { return; }
+
+  var mask = 0u;
+  var baseEntry = 0u;
+  let lookupBase = parentSlot * 8u;
+  for (var child = 0u; child < 8u; child = child + 1u) {
+    let relativeEntry = voxelGrandchildLookup[lookupBase + child];
+    if (relativeEntry != 0u) {
+      let globalEntry = voxelDeepBuild.targetBase + relativeEntry;
+      if (baseEntry == 0u) { baseEntry = globalEntry; }
+      mask = mask | (1u << child);
+    }
+  }
+
+  let n = voxelConfig.shape.x;
+  let pageCount = n * n * n;
+  var nodeIndex = pageCount + parentSlot;
+  if (parentDepth > 1u) {
+    nodeIndex =
+      pageCount +
+      VOXEL_L1_SLOT_CAPACITY +
+      voxelDeepBuild.sourceBase +
+      parentSlot;
+  }
+  voxelRefinedNodes[nodeIndex] = vec2<u32>(mask, baseEntry);
+}
+
+// TREE: collapse the sparse child lookup into recursive parent metadata.
+// The mask says which logical children exist; baseEntry is the first selected
+// physical child slot as slot+1. Prefix allocation makes each parent's selected
+// children contiguous and child-index ordered.
+@compute @workgroup_size(64, 1, 1)
+fn voxelBuildRefinementTreeMain(
+  @builtin(global_invocation_id) id: vec3<u32>
+) {
+  let pageIndex = id.x;
+  let n = voxelConfig.shape.x;
+  let pageCount = n * n * n;
+  if (pageIndex >= pageCount) { return; }
+
+  var mask = 0u;
+  var baseEntry = 0u;
+  let childBase = pageIndex * 8u;
+  for (var child = 0u; child < 8u; child = child + 1u) {
+    let entry = voxelRefinedChildren[childBase + child];
+    if (entry != 0u) {
+      if (baseEntry == 0u) { baseEntry = entry; }
+      mask = mask | (1u << child);
+    }
+  }
+  voxelRefinedNodes[pageIndex] = vec2<u32>(mask, baseEntry);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn voxelFieldMain(
+  @builtin(global_invocation_id) id: vec3<u32>,
+  @builtin(local_invocation_index) localIndex: u32
+) {
+  if (localIndex == 0u) {
+    atomicStore(&voxelWorkRays, 0u);
+    atomicStore(&voxelWorkSteps, 0u);
+    atomicStore(&voxelWorkHits, 0u);
+    atomicStore(&voxelWorkMacroSkips, 0u);
+  }
+  workgroupBarrier();
+
+  let inBounds =
+    id.x < config.resolution.x &&
+    id.y < config.resolution.y;
+
+  var useVoxel = false;
+  var hit = TraceHit(
+    0u, 0u, 0u, 0u, 0.0, 0.0, vec3<f32>(0.0)
+  );
+  var color = vec3<f32>(0.0);
+
+  if (inBounds) {
+    let size = vec2<f32>(config.resolution);
+    let pixel = vec2<f32>(id.xy) + vec2<f32>(0.5);
+    var uv = pixel / size * 2.0 - 1.0;
+    uv.y = -uv.y;
+
+    let direction = cameraRay(uv);
+    let cameraPosition = activeCameraPosition();
+    let debugFlags = voxelConfig.shape.w;
+    let mode = debugFlags & 3u;
+    useVoxel =
+      mode == 1u ||
+      (mode == 2u && id.x >= config.resolution.x / 2u);
+
+    if (config.sourceControl.x != 0u) {
+      hit = traceRay(cameraPosition, direction);
+    } else {
+      hit = TraceHit(
+        0u, 0u, 0u, 0u,
+        config.farPlane,
+        1e6,
+        cameraPosition + direction * config.farPlane
+      );
+    }
+    if (useVoxel) {
+      hit = traceVoxel(cameraPosition, direction);
+      atomicAdd(&voxelWorkRays, 1u);
+      atomicAdd(&voxelWorkSteps, hit.steps);
+      atomicAdd(&voxelWorkHits, hit.hit);
+      atomicAdd(&voxelWorkMacroSkips, hit._pad);
+    }
+
+    color = shade(hit, direction, useVoxel);
+    if ((debugFlags & 1420u) != 0u) {
+      let wire = voxelDebugWire(
+        cameraPosition,
+        direction,
+        debugFlags
+      );
+      if (wire.colorAlpha.a > 0.0) {
+        let depthEpsilon =
+          max(
+            pixelFootprint(max(wire.distance, 0.0)) * 2.0,
+            1e-6
+          );
+        let wireVisible =
+          hit.hit == 0u ||
+          wire.distance <= hit.distance + depthEpsilon;
+        let adaptiveWiresEnabled =
+          (debugFlags & 1408u) != 0u;
+        let showHiddenWires =
+          (debugFlags & 512u) != 0u;
+        if (wireVisible) {
+          color = mix(
+            color,
+            wire.colorAlpha.rgb,
+            wire.colorAlpha.a
+          );
+        } else if (adaptiveWiresEnabled && showHiddenWires) {
+          // Debug-only X-ray mode. Keep hidden edges visible at reduced
+          // contrast, including when analytic rendering obscures the
+          // refined cache. Unchecking X-ray restores strict depth culling.
+          color = mix(
+            color,
+            wire.colorAlpha.rgb * 0.62,
+            wire.colorAlpha.a * 0.72
+          );
+        }
+      }
+    }
+
+    textureStore(
+      outputTexture,
+      vec2<i32>(id.xy),
+      vec4<f32>(color, 1.0)
+    );
+    let rayForward = max(dot(direction, config.cameraForward.xyz), 1e-6);
+    let depth = select(
+      config.farPlane,
+      hit.distance * rayForward,
+      hit.hit != 0u
+    );
+    textureStore(
+      fieldDepthTexture,
+      vec2<i32>(id.xy),
+      vec4<f32>(depth, 0.0, 0.0, 0.0)
+    );
+  }
+
+  workgroupBarrier();
+  if (localIndex == 0u) {
+    atomicAdd(
+      &voxelTraversalStats[0],
+      atomicLoad(&voxelWorkRays)
+    );
+    atomicAdd(
+      &voxelTraversalStats[1],
+      atomicLoad(&voxelWorkSteps)
+    );
+    atomicAdd(
+      &voxelTraversalStats[2],
+      atomicLoad(&voxelWorkHits)
+    );
+    atomicAdd(
+      &voxelTraversalStats[3],
+      atomicLoad(&voxelWorkMacroSkips)
+    );
+  }
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn fieldMain(@builtin(global_invocation_id) id: vec3<u32>) {
+  if (id.x >= config.resolution.x || id.y >= config.resolution.y) {
+    return;
+  }
+
+  let size = vec2<f32>(config.resolution);
+  let pixel = vec2<f32>(id.xy) + vec2<f32>(0.5);
+  var uv = pixel / size * 2.0 - 1.0;
+  uv.y = -uv.y;
+
+  let direction = cameraRay(uv);
+  let cameraPosition = activeCameraPosition();
+  var hit = TraceHit(
+    0u, 0u, 0u, 0u,
+    config.farPlane,
+    1e6,
+    cameraPosition + direction * config.farPlane
+  );
+  if (config.sourceControl.x != 0u) {
+    hit = traceRay(cameraPosition, direction);
+  }
+  let color = shade(hit, direction, false);
+  textureStore(outputTexture, vec2<i32>(id.xy), vec4<f32>(color, 1.0));
+  let rayForward = max(dot(direction, config.cameraForward.xyz), 1e-6);
+  let depth = select(
+    config.farPlane,
+    hit.distance * rayForward,
+    hit.hit != 0u
+  );
+  textureStore(
+    fieldDepthTexture,
+    vec2<i32>(id.xy),
+    vec4<f32>(depth, 0.0, 0.0, 0.0)
+  );
+}
+
+fn particleHash(value: u32) -> u32 {
+  var x = value;
+  x = x ^ (x >> 16u);
+  x = x * 0x7feb352du;
+  x = x ^ (x >> 15u);
+  x = x * 0x846ca68bu;
+  x = x ^ (x >> 16u);
+  return x;
+}
+
+fn particleRandom01(value: u32) -> f32 {
+  return f32(particleHash(value) & 0x00ffffffu) / 16777216.0;
+}
+
+fn particleCellCoord(position: vec3<f32>) -> vec3<u32> {
+  let extent = max(
+    particleConfig.volumeMax.xyz - particleConfig.volumeMin.xyz,
+    vec3<f32>(1e-6)
+  );
+  let unit = clamp(
+    (position - particleConfig.volumeMin.xyz) / extent,
+    vec3<f32>(0.0),
+    vec3<f32>(0.999999)
+  );
+  return vec3<u32>(floor(unit * f32(PARTICLE_CELL_DIM)));
+}
+
+fn particleCellIndex(coord: vec3<u32>) -> u32 {
+  return coord.x +
+    coord.y * PARTICLE_CELL_DIM +
+    coord.z * PARTICLE_CELL_DIM * PARTICLE_CELL_DIM;
+}
+
+fn particleCollisionSample(position: vec3<f32>) -> vec2<f32> {
+  let mask = particleConfig.control.y;
+  var distance = 1e6;
+  var safe = 1e6;
+
+  if ((mask & 1u) != 0u) {
+    let fieldSample = mapScene(position);
+    distance = min(distance, fieldSample.distance);
+    safe = min(safe, fieldSample.lowerBound);
+  }
+
+  if ((mask & 2u) != 0u) {
+    let voxelDistance = voxelSampleWorld(position);
+    distance = min(distance, voxelDistance);
+    safe = min(safe, max(voxelDistance, 0.0) * 0.5);
+  }
+
+  return vec2<f32>(distance, safe);
+}
+
+fn particleCollisionNormal(position: vec3<f32>, epsilon: f32) -> vec3<f32> {
+  let ex = vec3<f32>(epsilon, 0.0, 0.0);
+  let ey = vec3<f32>(0.0, epsilon, 0.0);
+  let ez = vec3<f32>(0.0, 0.0, epsilon);
+  let gradient = vec3<f32>(
+    particleCollisionSample(position + ex).x -
+      particleCollisionSample(position - ex).x,
+    particleCollisionSample(position + ey).x -
+      particleCollisionSample(position - ey).x,
+    particleCollisionSample(position + ez).x -
+      particleCollisionSample(position - ez).x
+  );
+  let magnitude = length(gradient);
+  return select(
+    vec3<f32>(0.0, 1.0, 0.0),
+    gradient / max(magnitude, 1e-8),
+    magnitude > 1e-8
+  );
+}
+
+@compute @workgroup_size(256)
+fn particleResetMain(@builtin(global_invocation_id) id: vec3<u32>) {
+  let index = id.x;
+  if (index >= particleConfig.control.x) { return; }
+
+  let extent = particleConfig.volumeMax.xyz - particleConfig.volumeMin.xyz;
+  let margin = extent * 0.08;
+  let innerMin = particleConfig.volumeMin.xyz + margin;
+  let innerExtent = max(extent - margin * 2.0, vec3<f32>(1e-5));
+  let random = vec3<f32>(
+    particleRandom01(index * 3u + 1u),
+    particleRandom01(index * 3u + 2u),
+    particleRandom01(index * 3u + 3u)
+  );
+  let position = innerMin + random * innerExtent;
+  let center = (particleConfig.volumeMin.xyz + particleConfig.volumeMax.xyz) * 0.5;
+  let relative = position - center;
+  let swirl = vec3<f32>(-relative.z, relative.y * 0.05, relative.x);
+
+  particleStates[index] = ParticleState(
+    vec4<f32>(position, particleConfig.shapeTime.x),
+    vec4<f32>(swirl * particleConfig.flow.x, 1.0)
+  );
+
+  let base = index * PARTICLE_NEIGHBOR_SLOTS;
+  for (var slot = 0u; slot < PARTICLE_NEIGHBOR_SLOTS; slot = slot + 1u) {
+    particleNeighbors[base + slot] = PARTICLE_EMPTY;
+  }
+}
+
+@compute @workgroup_size(256)
+fn particleSimulateMain(@builtin(global_invocation_id) id: vec3<u32>) {
+  let index = id.x;
+  if (index >= particleConfig.control.x) { return; }
+
+  var state = particleStates[index];
+  var position = state.positionRadius.xyz;
+  let startPosition = position;
+  let radius = max(state.positionRadius.w, 1e-6);
+  var velocity = state.velocityLife.xyz;
+  let dt = min(max(particleConfig.dynamics.x, 0.0), 0.05);
+
+  let center = (particleConfig.volumeMin.xyz + particleConfig.volumeMax.xyz) * 0.5;
+  let relative = position - center;
+  velocity = velocity + vec3<f32>(
+    -relative.z * particleConfig.flow.x,
+    particleConfig.dynamics.y,
+    relative.x * particleConfig.flow.x
+  ) * dt;
+  velocity = velocity * exp(-max(particleConfig.dynamics.z, 0.0) * dt);
+
+  let displacement = velocity * dt;
+  let travelLength = length(displacement);
+  let collisionMask = particleConfig.control.y;
+
+  if (collisionMask != 0u && travelLength > 1e-8) {
+    let initial = particleCollisionSample(position);
+    if (initial.y > travelLength + radius) {
+      position = position + displacement;
+    } else {
+      let direction = displacement / travelLength;
+      var remaining = travelLength;
+      var collided = false;
+
+      for (var stepIndex = 0u; stepIndex < 12u; stepIndex = stepIndex + 1u) {
+        if (remaining <= 1e-7 || collided) { break; }
+        let sample = particleCollisionSample(position);
+        let clearance = sample.x - radius;
+        if (clearance <= 0.0) {
+          let epsilon = max(radius * 0.35, 1e-5);
+          let normal = particleCollisionNormal(position, epsilon);
+          position = position + normal * (-clearance + radius * 0.02);
+          let normalVelocity = dot(velocity, normal);
+          if (normalVelocity < 0.0) {
+            velocity = velocity -
+              (1.0 + clamp(particleConfig.dynamics.w, 0.0, 1.0)) *
+              normalVelocity * normal;
+          }
+          collided = true;
+          break;
+        }
+
+        let conservative = max(
+          min(sample.y, clearance) * 0.8,
+          min(radius * 0.15, remaining)
+        );
+        let advance = min(max(conservative, 1e-6), remaining);
+        position = position + direction * advance;
+        remaining = remaining - advance;
+      }
+    }
+  } else {
+    position = position + displacement;
+  }
+
+  let minBound = particleConfig.volumeMin.xyz + vec3<f32>(radius);
+  let maxBound = particleConfig.volumeMax.xyz - vec3<f32>(radius);
+  var generation = state.velocityLife.w;
+  let rainEnabled = (particleConfig.control.w & 1u) != 0u;
+  let sweptBottomCrossing =
+    startPosition.y > minBound.y &&
+    startPosition.y + displacement.y <= minBound.y;
+
+  if (
+    rainEnabled &&
+    (position.y <= minBound.y || sweptBottomCrossing)
+  ) {
+    generation = generation + 1.0;
+    let generationIndex = u32(generation);
+    let seed = particleHash(index * 1664525u + generationIndex * 1013904223u);
+    let randomX = particleRandom01(seed + 17u);
+    let randomZ = particleRandom01(seed + 43u);
+    position = vec3<f32>(
+      mix(minBound.x, maxBound.x, randomX),
+      maxBound.y,
+      mix(minBound.z, maxBound.z, randomZ)
+    );
+    velocity = vec3<f32>(0.0);
+  } else {
+    for (var axis = 0u; axis < 3u; axis = axis + 1u) {
+      if (position[axis] < minBound[axis]) {
+        position[axis] = minBound[axis];
+        velocity[axis] = abs(velocity[axis]) * particleConfig.dynamics.w;
+      } else if (position[axis] > maxBound[axis]) {
+        position[axis] = maxBound[axis];
+        velocity[axis] = -abs(velocity[axis]) * particleConfig.dynamics.w;
+      }
+    }
+  }
+
+  particleStates[index] = ParticleState(
+    vec4<f32>(position, radius),
+    vec4<f32>(velocity, generation)
+  );
+}
+
+@compute @workgroup_size(256)
+fn particleBuildCellsMain(@builtin(global_invocation_id) id: vec3<u32>) {
+  let index = id.x;
+  if (index >= particleConfig.control.x) { return; }
+
+  let cell = particleCellIndex(
+    particleCellCoord(particleStates[index].positionRadius.xyz)
+  );
+  let previous = atomicExchange(&particleCellHeads[cell], index + 1u);
+  particleNext[index] = previous;
+}
+
+@compute @workgroup_size(256)
+fn particleNeighborsMain(@builtin(global_invocation_id) id: vec3<u32>) {
+  let index = id.x;
+  if (index >= particleConfig.control.x) { return; }
+
+  var bestDistance: array<f32, 8>;
+  var bestIndex: array<u32, 8>;
+  for (var slot = 0u; slot < PARTICLE_NEIGHBOR_SLOTS; slot = slot + 1u) {
+    bestDistance[slot] = 1e30;
+    bestIndex[slot] = PARTICLE_EMPTY;
+  }
+
+  let position = particleStates[index].positionRadius.xyz;
+  let centerCell = vec3<i32>(particleCellCoord(position));
+  let extent = max(
+    particleConfig.volumeMax.xyz - particleConfig.volumeMin.xyz,
+    vec3<f32>(1e-6)
+  );
+  let cellSize = min(min(extent.x, extent.y), extent.z) /
+    f32(PARTICLE_CELL_DIM);
+  let searchRadius = min(max(particleConfig.shapeTime.y, 0.0), cellSize);
+  let maxDistance2 = searchRadius * searchRadius;
+
+  for (var dz = -1; dz <= 1; dz = dz + 1) {
+    for (var dy = -1; dy <= 1; dy = dy + 1) {
+      for (var dx = -1; dx <= 1; dx = dx + 1) {
+        let cell = centerCell + vec3<i32>(dx, dy, dz);
+        if (
+          any(cell < vec3<i32>(0)) ||
+          any(cell >= vec3<i32>(i32(PARTICLE_CELL_DIM)))
+        ) {
+          continue;
+        }
+
+        var linked = atomicLoad(
+          &particleCellHeads[particleCellIndex(vec3<u32>(cell))]
+        );
+        var traversed = 0u;
+        loop {
+          if (linked == 0u || traversed >= 32u) { break; }
+          let candidate = linked - 1u;
+          if (candidate != index && candidate < particleConfig.control.x) {
+            let delta =
+              particleStates[candidate].positionRadius.xyz - position;
+            let distance2 = dot(delta, delta);
+            if (distance2 <= maxDistance2) {
+              var worstSlot = 0u;
+              var worstDistance = bestDistance[0];
+              for (
+                var slot = 1u;
+                slot < PARTICLE_NEIGHBOR_SLOTS;
+                slot = slot + 1u
+              ) {
+                if (bestDistance[slot] > worstDistance) {
+                  worstDistance = bestDistance[slot];
+                  worstSlot = slot;
+                }
+              }
+              if (distance2 < worstDistance) {
+                bestDistance[worstSlot] = distance2;
+                bestIndex[worstSlot] = candidate;
+              }
+            }
+          }
+          linked = particleNext[candidate];
+          traversed = traversed + 1u;
+        }
+      }
+    }
+  }
+
+  let requested = min(particleConfig.control.z, PARTICLE_NEIGHBOR_SLOTS);
+  let base = index * PARTICLE_NEIGHBOR_SLOTS;
+  for (var slot = 0u; slot < PARTICLE_NEIGHBOR_SLOTS; slot = slot + 1u) {
+    particleNeighbors[base + slot] = select(
+      PARTICLE_EMPTY,
+      bestIndex[slot],
+      slot < requested
+    );
+  }
+}
+
