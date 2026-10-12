@@ -1,0 +1,78 @@
+name: Repair Fox large assets
+
+on:
+  push:
+    paths:
+      - ".repair/**"
+
+permissions:
+  contents: write
+
+jobs:
+  repair:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check repair sentinel
+        id: ready
+        shell: bash
+        run: |
+          if [ -f .repair/READY ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Reconstruct and verify
+        if: steps.ready.outputs.ready == 'true'
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import base64, hashlib
+
+          files = {
+              "web/src/main.js": (
+                  ".repair/main",
+                  150416,
+                  "580d81f4a8eceeac81eb634ad1283ec47b9fedabb516dc9d07ba20581ec9557b",
+              ),
+              "web/src/shaders/field.wgsl": (
+                  ".repair/field",
+                  130923,
+                  "e80a8822c8a1df5e7b9bfe6a79384041a39d53113848577001ecc46282ef0e72",
+              ),
+              "web/src/voxel.js": (
+                  ".repair/voxel",
+                  80886,
+                  "934563b3542af9ee3e7d109c05bf2febb5dd633e699cd289bdc459c2f7489d11",
+              ),
+          }
+
+          for dest, (source_dir, expected_size, expected_sha) in files.items():
+              parts = []
+              for path in sorted(Path(source_dir).glob("*.b64")):
+                  parts.append(base64.b64decode(path.read_text().strip()))
+              data = b"".join(parts)
+              actual_sha = hashlib.sha256(data).hexdigest()
+              if len(data) != expected_size:
+                  raise SystemExit(f"{dest}: size {len(data)} != {expected_size}")
+              if actual_sha != expected_sha:
+                  raise SystemExit(f"{dest}: sha256 {actual_sha} != {expected_sha}")
+              Path(dest).write_bytes(data)
+              print(dest, len(data), actual_sha)
+
+          PY
+
+          node --check web/src/main.js
+          node --check web/src/voxel.js
+          rm -rf .repair
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A web/src/main.js web/src/shaders/field.wgsl web/src/voxel.js .repair
+          git commit -m "Repair truncated Fox deployment assets"
+          git push
