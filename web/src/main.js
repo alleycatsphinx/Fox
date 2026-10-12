@@ -13,6 +13,11 @@ const errorPanel = document.querySelector("#error");
 const controlFields = document.querySelector("#control-fields");
 const saveConfigButton = document.querySelector("#save-config");
 const loadConfigButton = document.querySelector("#load-config");
+const presetsConfigButton = document.querySelector("#presets-config");
+const presetModal = document.querySelector("#preset-modal");
+const presetCloseButton = document.querySelector("#preset-close");
+const savePresetButton = document.querySelector("#save-preset");
+const presetList = document.querySelector("#preset-list");
 const configStatus = document.querySelector("#config-status");
 const cameraStatus = document.querySelector("#camera-status");
 const analysisTest = document.querySelector("#analysis-test");
@@ -573,6 +578,8 @@ let navigationLastClearance = Infinity;
 let navigationLastCollision = false;
 
 const CONFIG_STORAGE_KEY = "fox.configuration";
+const PRESET_STORAGE_KEY = "fox.configuration.presets";
+const PRESET_STORAGE_VERSION = 1;
 
 const field = (label, key, index = null, options = {}) => ({
   label, key, index,
@@ -3385,6 +3392,172 @@ function loadConfig({ silent = false } = {}) {
   }
 }
 
+function readPresetStore() {
+  try {
+    const raw = localStorage.getItem(PRESET_STORAGE_KEY);
+    if (!raw) return [];
+
+    const parsed = JSON.parse(raw);
+    const presets = Array.isArray(parsed) ? parsed : parsed?.presets;
+    if (!Array.isArray(presets)) return [];
+
+    return presets.filter((preset) =>
+      preset &&
+      typeof preset.id === "string" &&
+      typeof preset.name === "string" &&
+      preset.name.trim().length > 0 &&
+      preset.config &&
+      typeof preset.config === "object"
+    );
+  } catch (error) {
+    console.error("Fox preset store read failed", error);
+    return [];
+  }
+}
+
+function writePresetStore(presets) {
+  localStorage.setItem(PRESET_STORAGE_KEY, JSON.stringify({
+    version: PRESET_STORAGE_VERSION,
+    presets,
+  }));
+}
+
+function presetId() {
+  if (globalThis.crypto?.randomUUID) return globalThis.crypto.randomUUID();
+  return "preset-" + Date.now() + "-" + Math.random().toString(36).slice(2);
+}
+
+function presetMeta(preset) {
+  const version = Number.isFinite(preset.config?.version)
+    ? "v" + preset.config.version
+    : "config";
+  const savedAt = preset.config?.savedAt ?? preset.updatedAt ?? preset.createdAt;
+  if (!savedAt) return version;
+
+  const date = new Date(savedAt);
+  if (Number.isNaN(date.getTime())) return version;
+  return version + " · " + date.toLocaleString();
+}
+
+function renderPresetList() {
+  presetList.replaceChildren();
+  const presets = readPresetStore();
+
+  if (presets.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "preset-empty";
+    empty.textContent = "No presets saved.";
+    presetList.append(empty);
+    return;
+  }
+
+  for (const preset of presets) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "preset-entry";
+
+    const name = document.createElement("span");
+    name.className = "preset-entry-name";
+    name.textContent = preset.name;
+
+    const meta = document.createElement("span");
+    meta.className = "preset-entry-meta";
+    meta.textContent = presetMeta(preset);
+
+    button.append(name, meta);
+    button.addEventListener("click", () => loadPreset(preset.id));
+    presetList.append(button);
+  }
+}
+
+function openPresetModal() {
+  renderPresetList();
+  presetModal.hidden = false;
+  presetCloseButton.focus();
+}
+
+function closePresetModal() {
+  presetModal.hidden = true;
+  presetsConfigButton.focus();
+}
+
+function saveAsPreset() {
+  const requested = window.prompt("Preset name");
+  if (requested === null) return false;
+
+  const name = requested.trim();
+  if (!name) {
+    setConfigStatus("preset needs a name");
+    return false;
+  }
+
+  try {
+    const presets = readPresetStore();
+    const snapshot = configSnapshot();
+    const existing = presets.find(
+      (preset) => preset.name.toLocaleLowerCase() === name.toLocaleLowerCase()
+    );
+
+    if (existing) {
+      if (!window.confirm('Replace preset "' + existing.name + '"?')) {
+        return false;
+      }
+      existing.name = name;
+      existing.config = snapshot;
+      existing.updatedAt = snapshot.savedAt;
+    } else {
+      presets.unshift({
+        id: presetId(),
+        name,
+        createdAt: snapshot.savedAt,
+        config: snapshot,
+      });
+    }
+
+    writePresetStore(presets);
+    renderPresetList();
+    setConfigStatus('preset "' + name + '" saved');
+    return true;
+  } catch (error) {
+    setConfigStatus("preset save failed");
+    console.error("Fox preset save failed", error);
+    return false;
+  }
+}
+
+function loadPreset(id) {
+  try {
+    const presets = readPresetStore();
+    const preset = presets.find((candidate) => candidate.id === id);
+    if (!preset) {
+      setConfigStatus("preset not found");
+      renderPresetList();
+      return false;
+    }
+
+    const migrated = applyConfig(preset.config);
+    const normalized = {
+      ...configSnapshot(),
+      savedAt: migrated.savedAt ?? preset.config.savedAt ?? new Date().toISOString(),
+    };
+
+    // A selected preset becomes the current saved configuration too, so a
+    // reload stays in the chosen state just like an ordinary Load.
+    localStorage.setItem(CONFIG_STORAGE_KEY, JSON.stringify(normalized));
+    preset.config = normalized;
+    preset.updatedAt = new Date().toISOString();
+    writePresetStore(presets);
+
+    setConfigStatus('preset "' + preset.name + '" loaded');
+    closePresetModal();
+    return true;
+  } catch (error) {
+    setConfigStatus("preset load failed");
+    console.error("Fox preset load failed", error);
+    return false;
+  }
+}
+
 applyUiPreferences();
 buildControls();
 
@@ -3478,6 +3651,17 @@ const camera = {
 
 saveConfigButton.addEventListener("click", saveConfig);
 loadConfigButton.addEventListener("click", () => loadConfig());
+presetsConfigButton.addEventListener("click", openPresetModal);
+presetCloseButton.addEventListener("click", closePresetModal);
+savePresetButton.addEventListener("click", saveAsPreset);
+presetModal.addEventListener("click", (event) => {
+  if (event.target === presetModal) closePresetModal();
+});
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && !presetModal.hidden) {
+    closePresetModal();
+  }
+});
 
 const travel = {
   mode: "idle",
