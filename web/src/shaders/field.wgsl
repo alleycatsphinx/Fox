@@ -4185,40 +4185,93 @@ fn particleFlockingMain(@builtin(global_invocation_id) id: vec3<u32>) {
   let particleState = particleStates[index];
   let selfPosition = particleState.positionRadius.xyz;
   let selfVelocity = particleState.velocityLife.xyz;
-  let count = max(min(particleConfig.control.z, PARTICLE_NEIGHBOR_SLOTS), 1u);
+  let requested = max(
+    min(particleConfig.control.z, PARTICLE_NEIGHBOR_SLOTS),
+    1u
+  );
+
+  let centerCell = vec3<i32>(particleCellCoord(selfPosition));
+  let extent = max(
+    particleConfig.volumeMax.xyz - particleConfig.volumeMin.xyz,
+    vec3<f32>(1e-6)
+  );
+  let cellSize = min(min(extent.x, extent.y), extent.z) /
+    f32(PARTICLE_CELL_DIM);
+  let searchRadius = min(
+    max(particleConfig.shapeTime.y, 0.0),
+    cellSize
+  );
+  let maxDistance2 = searchRadius * searchRadius;
 
   var separation = vec3<f32>(0.0);
   var alignment = vec3<f32>(0.0);
   var cohesionCenter = vec3<f32>(0.0);
-  var neighbors = 0.0;
+  var found = 0u;
+  var examined = 0u;
 
-  for (var slot = 0u; slot < PARTICLE_NEIGHBOR_SLOTS; slot = slot + 1u) {
-    if (slot >= count) { break; }
-    let neighborIndex =
-      particleNeighbors[index * PARTICLE_NEIGHBOR_SLOTS + slot];
-    if (
-      neighborIndex == PARTICLE_EMPTY ||
-      neighborIndex >= particleConfig.control.x ||
-      neighborIndex == index
-    ) {
-      continue;
+  for (var dz = -1; dz <= 1; dz = dz + 1) {
+    if (found >= requested || examined >= 32u) { break; }
+    for (var dy = -1; dy <= 1; dy = dy + 1) {
+      if (found >= requested || examined >= 32u) { break; }
+      for (var dx = -1; dx <= 1; dx = dx + 1) {
+        if (found >= requested || examined >= 32u) { break; }
+
+        let cell = centerCell + vec3<i32>(dx, dy, dz);
+        if (
+          any(cell < vec3<i32>(0)) ||
+          any(cell >= vec3<i32>(i32(PARTICLE_CELL_DIM)))
+        ) {
+          continue;
+        }
+
+        var linked = atomicLoad(
+          &particleCellHeads[particleCellIndex(vec3<u32>(cell))]
+        );
+        loop {
+          if (
+            linked == 0u ||
+            found >= requested ||
+            examined >= 32u
+          ) {
+            break;
+          }
+
+          let candidate = linked - 1u;
+          examined = examined + 1u;
+
+          if (
+            candidate != index &&
+            candidate < particleConfig.control.x
+          ) {
+            let other = particleStates[candidate];
+            let delta = selfPosition - other.positionRadius.xyz;
+            let distance2 = dot(delta, delta);
+
+            if (distance2 <= maxDistance2) {
+              separation = separation +
+                delta / max(distance2, 1e-8);
+              alignment = alignment + other.velocityLife.xyz;
+              cohesionCenter =
+                cohesionCenter + other.positionRadius.xyz;
+              found = found + 1u;
+            }
+          }
+
+          linked = particleNext[candidate];
+        }
+      }
     }
-
-    let other = particleStates[neighborIndex];
-    let delta = selfPosition - other.positionRadius.xyz;
-    let distance2 = max(dot(delta, delta), 1e-8);
-    separation = separation + delta / distance2;
-    alignment = alignment + other.velocityLife.xyz;
-    cohesionCenter = cohesionCenter + other.positionRadius.xyz;
-    neighbors = neighbors + 1.0;
   }
 
   var steering = vec3<f32>(0.0);
-  if (neighbors > 0.0) {
-    let invCount = 1.0 / neighbors;
+  if (found > 0u) {
+    let invCount = 1.0 / f32(found);
     let separationForce = separation * invCount;
-    let alignmentForce = alignment * invCount - selfVelocity;
-    let cohesionForce = cohesionCenter * invCount - selfPosition;
+    let alignmentForce =
+      alignment * invCount - selfVelocity;
+    let cohesionForce =
+      cohesionCenter * invCount - selfPosition;
+
     steering =
       separationForce * particleConfig.flow.x +
       alignmentForce * particleConfig.flow.y +
@@ -4387,8 +4440,7 @@ fn particleBuildCellsMain(@builtin(global_invocation_id) id: vec3<u32>) {
 
 @compute @workgroup_size(256)
 fn particleNeighborsMain(@builtin(global_invocation_id) id: vec3<u32>) {
-  let sliceStart = u32(max(particleConfig.shapeTime.w, 0.0));
-  let index = sliceStart + id.x;
+  let index = id.x;
   if (index >= particleConfig.control.x) { return; }
 
   var bestDistance: array<f32, 8>;
