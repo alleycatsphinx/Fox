@@ -2,7 +2,7 @@ import { CONFIG, CONFIG_BYTES, createDefaultState, packConfig } from "./config.j
 import { createVoxelSystem } from "./voxel.js?v=20261011-34";
 import { createNavigationSystem } from "./navigation.js";
 import { createGaussianSplatSystem } from "./splat.js?v=20261012-52";
-import { createParticleSystem } from "./particles.js?v=20261012-58";
+import { createParticleSystem } from "./particles.js?v=20261012-59";
 import { createFluidSystem } from "./fluid.js?v=20261011-43";
 
 const CONFIG_SCHEMA_VERSION = 34;
@@ -108,7 +108,7 @@ const [
   refineSelectWGSL,
   refineSelectSubgroupWGSL,
 ] = await Promise.all([
-  fetch("./src/shaders/field.wgsl?v=20261012-58").then((r) => {
+  fetch("./src/shaders/field.wgsl?v=20261012-59").then((r) => {
     if (!r.ok) throw new Error("field.wgsl: " + r.status);
     return r.text();
   }),
@@ -120,11 +120,11 @@ const [
     if (!r.ok) throw new Error("particles.wgsl: " + r.status);
     return r.text();
   }),
-  fetch("./src/shaders/fluid-sim.wgsl?v=20261011-47").then((r) => {
+  fetch("./src/shaders/fluid-sim.wgsl?v=20261012-59").then((r) => {
     if (!r.ok) throw new Error("fluid-sim.wgsl: " + r.status);
     return r.text();
   }),
-  fetch("./src/shaders/fluid-render.wgsl?v=20261012-56").then((r) => {
+  fetch("./src/shaders/fluid-render.wgsl?v=20261012-59").then((r) => {
     if (!r.ok) throw new Error("fluid-render.wgsl: " + r.status);
     return r.text();
   }),
@@ -490,6 +490,7 @@ const cpuInput = {
   splatScale: [1, 1, 1],
   splatStatus: "drop .ply/.splat, Load File..., or enter a URL",
   particleSimEnabled: false,
+  particleInitializationMode: 0,
   particleRenderEnabled: false,
   particleEdgesEnabled: false,
   particleEdgeOpacity: 0.22,
@@ -1030,6 +1031,14 @@ const CONFIG_GROUPS = [
           cpuOnly: true, boolean: true,
         }),
         actionField("state", "resetParticles", "Reset"),
+        field("initialization", "particleInitializationMode", null, {
+          cpuOnly: true,
+          integer: true,
+          choices: [
+            { value: 0, label: "random" },
+            { value: 1, label: "sphere" },
+          ],
+        }),
         field("count", "particleCount", null, {
           cpuOnly: true, min: 1024, max: 262144, step: 1024, integer: true,
         }),
@@ -2284,6 +2293,7 @@ function configSnapshot() {
       },
       particles: {
         simulate: cpuInput.particleSimEnabled,
+        initializationMode: cpuInput.particleInitializationMode,
         render: cpuInput.particleRenderEnabled,
         edges: cpuInput.particleEdgesEnabled,
         edgeOpacity: cpuInput.particleEdgeOpacity,
@@ -3419,6 +3429,7 @@ function applyConfig(document) {
   }
   const particleNumbers = [
     ["count", "particleCount", 1024, 262144, true],
+    ["initializationMode", "particleInitializationMode", 0, 1, true],
     ["radius", "particleRadius", 0.00001, 0.1, false],
     ["neighborRadius", "particleNeighborRadius", 0.0001, 0.25, false],
     ["neighborCount", "particleNeighborCount", 1, 8, true],
@@ -4656,6 +4667,7 @@ function frame(now) {
 
   particleSystem.updateFrame({
     particleCount: cpuInput.particleCount,
+    initializationMode: cpuInput.particleInitializationMode,
     simulate: cpuInput.particleSimEnabled,
     render: cpuInput.particleRenderEnabled,
     renderEdges: cpuInput.particleEdgesEnabled,
