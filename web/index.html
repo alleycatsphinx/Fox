@@ -120,7 +120,8 @@
         if (window.__foxReady) return;
         const reason = event.reason;
         showStartupError(
-          (reason && (reason.stack || reason.message)) ||
+          (reason && reason.message) ||
+          (reason && reason.stack) ||
           String(reason)
         );
       });
