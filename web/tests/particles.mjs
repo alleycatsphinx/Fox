@@ -198,3 +198,12 @@ const boidsBindBlock = host.slice(boidsBindStart, boidsBindEnd);
 assert.match(boidsBindBlock, /binding: 37/);
 assert.match(boidsBindBlock, /binding: 38/);
 assert.doesNotMatch(boidsBindBlock, /binding: 39/);
+
+assert.match(field, /fn particleSafeDirection/);
+assert.match(field, /fn particleClampMagnitude/);
+assert.match(field, /separation = separation \+ particleSafeDirection\(delta\)/);
+assert.match(field, /particleSafeDirection\(\s*alignment \* invCount - selfVelocity/);
+assert.match(field, /particleSafeDirection\(\s*cohesionCenter \* invCount - selfPosition/);
+assert.match(field, /particleClampMagnitude\(rawSteering, 4\.0\)/);
+assert.doesNotMatch(field, /delta \/ max\(distance2/);
+assert.match(field, /var launch = particleSafeDirection/);
