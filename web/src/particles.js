@@ -3,7 +3,7 @@ const PARTICLE_CELL_DIM = 64;
 const PARTICLE_CELL_COUNT = PARTICLE_CELL_DIM ** 3;
 const PARTICLE_NEIGHBOR_SLOTS = 8;
 const PARTICLE_STATE_BYTES = 32;
-const PARTICLE_CONFIG_BYTES = 96;
+const PARTICLE_CONFIG_BYTES = 144;
 
 const blend = {
   color: {
@@ -17,6 +17,39 @@ const blend = {
     operation: "add",
   },
 };
+
+function normalized3(value, fallback = [0, 0, 1]) {
+  const x = Number(value?.[0] ?? 0);
+  const y = Number(value?.[1] ?? 0);
+  const z = Number(value?.[2] ?? 0);
+  const length = Math.hypot(x, y, z);
+  if (!Number.isFinite(length) || length <= 1e-9) {
+    return [...fallback];
+  }
+  return [x / length, y / length, z / length];
+}
+
+function rayBoxInterval(origin, direction, boxMin, boxMax) {
+  let near = -Infinity;
+  let far = Infinity;
+  for (let axis = 0; axis < 3; axis++) {
+    const o = Number(origin?.[axis] ?? 0);
+    const d = Number(direction?.[axis] ?? 0);
+    const lo = Number(boxMin?.[axis] ?? -0.5);
+    const hi = Number(boxMax?.[axis] ?? 0.5);
+    if (Math.abs(d) <= 1e-9) {
+      if (o < lo || o > hi) return null;
+      continue;
+    }
+    let a = (lo - o) / d;
+    let b = (hi - o) / d;
+    if (a > b) [a, b] = [b, a];
+    near = Math.max(near, a);
+    far = Math.min(far, b);
+    if (far < near) return null;
+  }
+  return [near, far];
+}
 
 export function createParticleSystem(
   device,
@@ -237,6 +270,12 @@ export function createParticleSystem(
   let flockingActive = false;
   let resetRequested = true;
   let spatialDirty = true;
+  let capsuleMouseWasDown = false;
+  let capsuleActive = false;
+  let capsulePrevious = [0, 0, 0];
+  let capsuleCurrent = [0, 0, 0];
+  let capsuleVelocityVector = [0, 0, 0];
+  let capsuleTravelRemaining = 0;
 
   function updateFrame({
     particleCount = PARTICLE_MAX_COUNT,
@@ -249,8 +288,12 @@ export function createParticleSystem(
     rainMinimumHeight = -0.5,
     rainStartingHeight = 0.5,
     mouseInjection = false,
-    mouseRate = 1024,
-    mouseForce = 2,
+    mouseDown = false,
+    capsuleRadius = 0.05,
+    capsuleRestitution = 1,
+    capsuleVelocity = 2,
+    cameraPosition = [0, 0, 0],
+    cameraForward = [0, 0, 1],
     dt = 0,
     gravity = 0,
     damping = 0.05,
@@ -294,6 +337,72 @@ export function createParticleSystem(
       Math.abs(boidsAlignment) +
       Math.abs(boidsCohesion) > 1e-6;
 
+    const safeCapsuleRadius = Math.min(
+      Math.max(Number(capsuleRadius) || 0, 0.001),
+      1
+    );
+    const safeCapsuleRestitution = Math.min(
+      Math.max(Number(capsuleRestitution) || 0, 0),
+      4
+    );
+    const safeCapsuleSpeed = Math.min(
+      Math.max(Number(capsuleVelocity) || 0, 0.01),
+      20
+    );
+    const capsuleTrigger = !!mouseInjection && !!mouseDown;
+
+    if (capsuleTrigger && !capsuleMouseWasDown) {
+      const direction = normalized3(cameraForward);
+      const expandedMin = [
+        volumeMin[0] - safeCapsuleRadius,
+        volumeMin[1] - safeCapsuleRadius,
+        volumeMin[2] - safeCapsuleRadius,
+      ];
+      const expandedMax = [
+        volumeMax[0] + safeCapsuleRadius,
+        volumeMax[1] + safeCapsuleRadius,
+        volumeMax[2] + safeCapsuleRadius,
+      ];
+      const interval = rayBoxInterval(
+        cameraPosition,
+        direction,
+        expandedMin,
+        expandedMax
+      );
+
+      if (interval && interval[1] >= Math.max(interval[0], 0)) {
+        const start = Math.max(interval[0], 0);
+        capsuleCurrent = [
+          cameraPosition[0] + direction[0] * start,
+          cameraPosition[1] + direction[1] * start,
+          cameraPosition[2] + direction[2] * start,
+        ];
+        capsulePrevious = [...capsuleCurrent];
+        capsuleVelocityVector = direction.map(
+          (component) => component * safeCapsuleSpeed
+        );
+        capsuleTravelRemaining =
+          Math.max(interval[1] - start, 0) + safeCapsuleRadius * 2;
+        capsuleActive = true;
+      }
+    }
+    capsuleMouseWasDown = capsuleTrigger;
+
+    let capsuleActiveForFrame = capsuleActive;
+    if (capsuleActive) {
+      capsulePrevious = [...capsuleCurrent];
+      const frameDt = Math.min(Math.max(Number(dt) || 0, 0), 0.05);
+      const travel = safeCapsuleSpeed * frameDt;
+      capsuleCurrent = [
+        capsuleCurrent[0] + capsuleVelocityVector[0] * frameDt,
+        capsuleCurrent[1] + capsuleVelocityVector[1] * frameDt,
+        capsuleCurrent[2] + capsuleVelocityVector[2] * frameDt,
+      ];
+      capsuleTravelRemaining -= travel;
+      capsuleActiveForFrame = true;
+      if (capsuleTravelRemaining <= 0) capsuleActive = false;
+    }
+
     const buffer = new ArrayBuffer(PARTICLE_CONFIG_BYTES);
     const u32 = new Uint32Array(buffer);
     const f32 = new Float32Array(buffer);
@@ -305,7 +414,7 @@ export function createParticleSystem(
       (rain ? 1 : 0) |
       (renderEnabled ? 2 : 0) |
       (edgeEnabled ? 4 : 0) |
-      (mouseInjection ? 8 : 0) |
+      (capsuleActiveForFrame ? 8 : 0) |
       (renderModeValue << 8);
 
     f32[4] = Math.min(Math.max(dt, 0), 0.05);
@@ -316,8 +425,6 @@ export function createParticleSystem(
     f32[8] = Math.max(radius, 1e-6);
     f32[9] = Math.max(neighborRadius, 0);
     f32[10] = rainMinimumHeight;
-    // Reuse the previously unused shapeTime.w lane for the first particle
-    // index in this frame's staggered nearest-neighbor slice.
     f32[11] = time;
 
     f32.set(
@@ -325,15 +432,33 @@ export function createParticleSystem(
       12
     );
     f32.set(
-      [volumeMax[0], volumeMax[1], volumeMax[2], Math.max(mouseRate, 0)],
+      [volumeMax[0], volumeMax[1], volumeMax[2], 0],
       16
     );
     f32.set([
       Math.max(boidsSeparation, 0),
       Math.max(boidsAlignment, 0),
       Math.max(boidsCohesion, 0),
-      Math.max(mouseForce, 0),
+      0,
     ], 20);
+    f32.set([
+      capsulePrevious[0],
+      capsulePrevious[1],
+      capsulePrevious[2],
+      safeCapsuleRadius,
+    ], 24);
+    f32.set([
+      capsuleCurrent[0],
+      capsuleCurrent[1],
+      capsuleCurrent[2],
+      safeCapsuleRestitution,
+    ], 28);
+    f32.set([
+      capsuleVelocityVector[0],
+      capsuleVelocityVector[1],
+      capsuleVelocityVector[2],
+      capsuleActiveForFrame ? 1 : 0,
+    ], 32);
 
     device.queue.writeBuffer(particleConfigBuffer, 0, buffer);
   }
@@ -465,6 +590,9 @@ export function createParticleSystem(
     requestReset() {
       resetRequested = true;
       spatialDirty = true;
+      capsuleActive = false;
+      capsuleMouseWasDown = false;
+      capsuleTravelRemaining = 0;
     },
     setFieldDepthView(view) {
       if (view === fieldDepthView) return;
