@@ -368,22 +368,11 @@ const systems = [
   {
     name: "field",
     kind: "compute",
-    getPipeline: () =>
-      (cpuInput.voxelPreviewEnabled || cpuInput.voxelWireframeEnabled ||
-       cpuInput.voxelCellWireframeEnabled ||
-       cpuInput.voxelRefinedParentWireframeEnabled ||
-       cpuInput.voxelChildBrickWireframeEnabled ||
-       cpuInput.voxelAdaptiveCellWireframeEnabled)
-        ? voxelSystem.renderPipeline
-        : fieldPipeline,
-    getBindGroup: () =>
-      (cpuInput.voxelPreviewEnabled || cpuInput.voxelWireframeEnabled ||
-       cpuInput.voxelCellWireframeEnabled ||
-       cpuInput.voxelRefinedParentWireframeEnabled ||
-       cpuInput.voxelChildBrickWireframeEnabled ||
-       cpuInput.voxelAdaptiveCellWireframeEnabled)
-        ? voxelSystem.renderBindGroup
-        : fieldBindGroup,
+    // The voxel-capable field kernel also handles the analytic path when its
+    // mode is zero. Keeping one full-screen renderer means field/splat/fluid/
+    // particle composition never depends on the voxel preview toggle.
+    pipeline: voxelSystem.renderPipeline,
+    getBindGroup: () => voxelSystem.renderBindGroup,
     getPassDescriptor: () =>
       cpuInput.voxelPreviewEnabled
         ? voxelSystem.getTraversalPassDescriptor(
@@ -465,6 +454,9 @@ const cpuInput = {
   diagnosticReverseEnabled: false,
   telemetryUiEnabled: true,
   kernelsUiEnabled: false,
+  adaptiveFpsEnabled: false,
+  adaptiveFpsTarget: 60,
+  adaptiveFpsMinScale: 0.35,
   voxelPreviewEnabled: false,
   voxelSplitCompare: true,
   voxelWireframeEnabled: false,
@@ -1348,6 +1340,22 @@ function restructureConfigGroups() {
       rendering.fields.unshift(scale);
     }
 
+    rendering.fields.splice(
+      Math.min(1, rendering.fields.length),
+      0,
+      subgroup("adaptive fps", [
+        field("enable", "adaptiveFpsEnabled", null, {
+          cpuOnly: true, boolean: true,
+        }),
+        field("target fps", "adaptiveFpsTarget", null, {
+          cpuOnly: true, min: 10, max: 240, step: 1, integer: true,
+        }),
+        field("minimum", "adaptiveFpsMinScale", null, {
+          cpuOnly: true, min: 0.1, max: 1, step: 0.01,
+        }),
+      ])
+    );
+
     const particles = directSubgroup(rendering.fields, "particles");
     if (particles) {
       const edge = particles.fields.find(
@@ -1410,7 +1418,7 @@ function restructureConfigGroups() {
       );
       const rendering = configGroupNamed("rendering");
       if (rendering) {
-        const insertAt = Math.min(1, rendering.fields.length);
+        const insertAt = Math.min(2, rendering.fields.length);
         rendering.fields.splice(insertAt, 0, sourceRender);
       }
     }
@@ -1617,6 +1625,9 @@ function setSpecValue(spec, next) {
     }
     if (spec.key === "kernelsUiEnabled") {
       kernelHud.hidden = !next;
+    }
+    if (spec.key === "adaptiveFpsEnabled") {
+      adaptiveRenderScale = null;
     }
     if (spec.key === "uiFontSize" || spec.key === "uiSliderWidth") {
       applyUiPreferences();
@@ -2315,6 +2326,11 @@ function configSnapshot() {
       },
       telemetryUi: cpuInput.telemetryUiEnabled,
       kernelsUi: cpuInput.kernelsUiEnabled,
+      adaptiveFps: {
+        enabled: cpuInput.adaptiveFpsEnabled,
+        target: cpuInput.adaptiveFpsTarget,
+        minimum: cpuInput.adaptiveFpsMinScale,
+      },
     },
     ui: {
       panel: panelGeometrySnapshot(),
@@ -3283,6 +3299,7 @@ function applyConfig(document) {
   if (Number.isFinite(diagnostic.maximum)) state.diagnostic[2] = diagnostic.maximum;
 
   const cpu = saved.cpu ?? {};
+  const adaptiveFps = cpu.adaptiveFps ?? {};
   const motion = cpu.motion ?? {};
   const effects = cpu.effects ?? {};
   const sources = cpu.sources ?? {};
@@ -3321,6 +3338,21 @@ function applyConfig(document) {
   }
   if (typeof cpu.kernelsUi === "boolean") {
     cpuInput.kernelsUiEnabled = cpu.kernelsUi;
+  }
+  if (typeof adaptiveFps.enabled === "boolean") {
+    cpuInput.adaptiveFpsEnabled = adaptiveFps.enabled;
+  }
+  if (Number.isFinite(adaptiveFps.target)) {
+    cpuInput.adaptiveFpsTarget = Math.min(
+      Math.max(Math.round(adaptiveFps.target), 10),
+      240
+    );
+  }
+  if (Number.isFinite(adaptiveFps.minimum)) {
+    cpuInput.adaptiveFpsMinScale = Math.min(
+      Math.max(adaptiveFps.minimum, 0.1),
+      1
+    );
   }
   const particles = cpu.particles ?? {};
   const particleBooleans = [
@@ -3529,6 +3561,7 @@ function applyConfig(document) {
   if (Number.isFinite(saved.ui?.sliderWidth)) {
     cpuInput.uiSliderWidth = Math.min(Math.max(saved.ui.sliderWidth, 48), 140);
   }
+  adaptiveRenderScale = null;
   applyUiPreferences();
   applyPanelGeometry(saved.ui?.panel);
   hud.style.display = cpuInput.telemetryUiEnabled ? "" : "none";
@@ -3754,6 +3787,68 @@ let fieldBindGroup = null;
 let presentBindGroup = null;
 let renderWidth = 0;
 let renderHeight = 0;
+let adaptiveRenderScale = null;
+
+function configuredRenderScale() {
+  return Math.min(Math.max(state.render[0], 0.1), 1.0);
+}
+
+function adaptiveMinimumScale() {
+  return Math.min(
+    configuredRenderScale(),
+    Math.min(Math.max(cpuInput.adaptiveFpsMinScale, 0.1), 1.0)
+  );
+}
+
+function effectiveRenderScale() {
+  const configured = configuredRenderScale();
+  if (!cpuInput.adaptiveFpsEnabled) return configured;
+
+  const minimum = adaptiveMinimumScale();
+  if (!Number.isFinite(adaptiveRenderScale)) {
+    adaptiveRenderScale = configured;
+  }
+  adaptiveRenderScale = Math.min(
+    Math.max(adaptiveRenderScale, minimum),
+    configured
+  );
+  return adaptiveRenderScale;
+}
+
+function updateAdaptiveRenderScale(measuredFps) {
+  const configured = configuredRenderScale();
+  if (!cpuInput.adaptiveFpsEnabled) {
+    adaptiveRenderScale = configured;
+    return false;
+  }
+
+  const minimum = adaptiveMinimumScale();
+  const target = Math.min(
+    Math.max(cpuInput.adaptiveFpsTarget, 10),
+    240
+  );
+  const current = effectiveRenderScale();
+  if (!Number.isFinite(measuredFps) || measuredFps <= 0) return false;
+
+  let desired = current;
+  if (measuredFps < target * 0.97) {
+    desired = current * Math.sqrt(
+      Math.max(measuredFps, 1) / target
+    );
+    desired = Math.max(desired, current - 0.12);
+  } else if (measuredFps > target * 1.08) {
+    desired = current * Math.sqrt(measuredFps / target);
+    desired = Math.min(desired, current + 0.04);
+  } else {
+    return false;
+  }
+
+  desired = Math.min(Math.max(desired, minimum), configured);
+  const next = Math.round(desired * 100) / 100;
+  if (Math.abs(next - current) < 0.005) return false;
+  adaptiveRenderScale = next;
+  return true;
+}
 
 function rebuildTargets() {
   const dpr = Math.min(devicePixelRatio || 1, 2);
@@ -3765,7 +3860,7 @@ function rebuildTargets() {
     canvas.height = displayHeight;
   }
 
-  const scale = Math.min(Math.max(state.render[0], 0.1), 1.0);
+  const scale = effectiveRenderScale();
   const nextWidth = Math.max(1, Math.floor(displayWidth * scale));
   const nextHeight = Math.max(1, Math.floor(displayHeight * scale));
 
@@ -4608,6 +4703,7 @@ function frame(now) {
     fps = fpsFrames * 1000 / (now - fpsClock);
     fpsFrames = 0;
     fpsClock = now;
+    updateAdaptiveRenderScale(fps);
     refreshControls();
     refreshCameraStatus();
     hud.textContent =
@@ -4616,6 +4712,9 @@ function frame(now) {
       canvas.width + "x" + canvas.height + "  " +
       fps.toFixed(1) + " fps  " + currentCameraActivity() +
       "  speed " + formatInputSpeed() +
+      (cpuInput.adaptiveFpsEnabled
+        ? "  sub " + effectiveRenderScale().toFixed(2)
+        : "") +
       (splatSystem.count > 0
         ? "  splat " +
           (splatSystem.count >= 1e6
