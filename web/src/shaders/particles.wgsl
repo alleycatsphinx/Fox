@@ -75,6 +75,19 @@ fn particleRenderMode() -> u32 {
   return (particleConfig.control.w >> 8u) & 3u;
 }
 
+fn particleRenderSafeDirection(value: vec3<f32>) -> vec3<f32> {
+  let magnitude2 = dot(value, value);
+  if (
+    !all(value == value) ||
+    !all(abs(value) < vec3<f32>(1e10)) ||
+    !(magnitude2 > 1e-12) ||
+    !(magnitude2 < 1e20)
+  ) {
+    return vec3<f32>(0.0, 1.0, 0.0);
+  }
+  return value / sqrt(magnitude2);
+}
+
 fn particleDiagnosticReverse() -> bool {
   let effects = u32(config.cameraPosition.w + 0.5);
   return (effects & DIAGNOSTIC_REVERSE) != 0u;
@@ -285,7 +298,7 @@ fn particlePointFragment(in: PointOut) -> @location(0) vec4<f32> {
   let frontDepth = in.viewDepth - sphereZ * in.worldRadius;
   if (particleOccluded(in.position.xy, frontDepth)) { discard; }
 
-  let worldNormal = normalize(
+  let worldNormal = particleRenderSafeDirection(
     config.cameraRight.xyz * in.local.x +
     config.cameraUp.xyz * in.local.y -
     config.cameraForward.xyz * sphereZ
@@ -296,7 +309,7 @@ fn particlePointFragment(in: PointOut) -> @location(0) vec4<f32> {
     config.cameraUp.xyz * (in.local.y * in.worldRadius) -
     config.cameraForward.xyz * (sphereZ * in.worldRadius);
   let toLight = config.light.xyz - surfacePosition;
-  let lightDirection = toLight / max(length(toLight), 1e-6);
+  let lightDirection = particleRenderSafeDirection(toLight);
   let diffuse = max(dot(worldNormal, lightDirection), 0.0);
   let rim = pow(max(1.0 - sphereZ, 0.0), 2.0);
   let mode = particleRenderMode();
@@ -379,7 +392,7 @@ fn particleEdgeVertex(
   let endpointIndex = select(neighbor, particleIndex, useParticle);
   let point = select(neighborPoint, particlePoint, useParticle);
   out.position = projectParticle(point);
-  out.alpha = 0.22;
+  out.alpha = clamp(particleConfig.capsuleVelocityActive.w, 0.0, 1.0);
   out.viewDepth = select(neighborDepth, particleDepth, useParticle);
   out.color = particleBaseColorForIndex(endpointIndex);
   return out;
