@@ -85,3 +85,19 @@ assert.match(field, /shade\(hit, direction, useVoxel\)/);
 assert.match(field, /shade\(hit, direction, false\)/);
 
 console.log("Fox fluid/acoustic integration and voxel crossing tests passed");
+
+assert.match(sim, /fn fluidSanitizeState/);
+assert.match(sim, /fn fluidSanitizeAcoustic/);
+assert.match(sim, /fn fluidSanitizeScalar/);
+assert.match(sim, /let velocity2 = dot\(value\.xyz, value\.xyz\)/);
+assert.match(sim, /if \(!\(velocity2 > 1e-12\) \|\| !\(velocity2 < 1e8\)\)/);
+const collisionStart = sim.indexOf("fn fluidCollisionMain");
+assert.ok(collisionStart >= 0);
+const collisionBlock = sim.slice(collisionStart);
+assert.ok(
+  collisionBlock.indexOf("let velocity2 = dot(value.xyz, value.xyz)") <
+    collisionBlock.indexOf("let distance = fluidCollisionDistance(world)")
+);
+assert.match(render, /fn fluidRenderSafeState/);
+assert.match(render, /fn fluidRenderSafeAcoustic/);
+assert.match(render, /fluidRenderSafeState\(fluidA\[index\]\)/);
