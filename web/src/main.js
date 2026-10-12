@@ -2,7 +2,7 @@ import { CONFIG, CONFIG_BYTES, createDefaultState, packConfig } from "./config.j
 import { createVoxelSystem } from "./voxel.js?v=20261011-34";
 import { createNavigationSystem } from "./navigation.js";
 import { createGaussianSplatSystem } from "./splat.js?v=20261012-52";
-import { createParticleSystem } from "./particles.js?v=20261012-56";
+import { createParticleSystem } from "./particles.js?v=20261012-57";
 import { createFluidSystem } from "./fluid.js?v=20261011-43";
 
 const CONFIG_SCHEMA_VERSION = 34;
@@ -108,7 +108,7 @@ const [
   refineSelectWGSL,
   refineSelectSubgroupWGSL,
 ] = await Promise.all([
-  fetch("./src/shaders/field.wgsl?v=20261012-56").then((r) => {
+  fetch("./src/shaders/field.wgsl?v=20261012-57").then((r) => {
     if (!r.ok) throw new Error("field.wgsl: " + r.status);
     return r.text();
   }),
@@ -116,7 +116,7 @@ const [
     if (!r.ok) throw new Error("present.wgsl: " + r.status);
     return r.text();
   }),
-  fetch("./src/shaders/particles.wgsl?v=20261012-56").then((r) => {
+  fetch("./src/shaders/particles.wgsl?v=20261012-57").then((r) => {
     if (!r.ok) throw new Error("particles.wgsl: " + r.status);
     return r.text();
   }),
@@ -502,6 +502,7 @@ const cpuInput = {
   particleGravity: 0,
   particleDamping: 0.05,
   particleRestitution: 0.5,
+  particleSurfaceAttraction: 0,
   particleBoidsSeparation: 1.0,
   particleBoidsAlignment: 0.5,
   particleBoidsCohesion: 0.35,
@@ -1046,6 +1047,9 @@ const CONFIG_GROUPS = [
             cpuOnly: true, min: -10, max: 10, step: 0.01,
           }),
           field("damping", "particleDamping", null, {
+            cpuOnly: true, min: 0, max: 10, step: 0.01,
+          }),
+          field("surface attraction", "particleSurfaceAttraction", null, {
             cpuOnly: true, min: 0, max: 10, step: 0.01,
           }),
           subgroup("flocking", [
@@ -2284,6 +2288,7 @@ function configSnapshot() {
         gravity: cpuInput.particleGravity,
         damping: cpuInput.particleDamping,
         restitution: cpuInput.particleRestitution,
+        surfaceAttraction: cpuInput.particleSurfaceAttraction,
         boidsSeparation: cpuInput.particleBoidsSeparation,
         boidsAlignment: cpuInput.particleBoidsAlignment,
         boidsCohesion: cpuInput.particleBoidsCohesion,
@@ -3410,6 +3415,7 @@ function applyConfig(document) {
     ["gravity", "particleGravity", -10, 10, false],
     ["damping", "particleDamping", 0, 10, false],
     ["restitution", "particleRestitution", 0, 1, false],
+    ["surfaceAttraction", "particleSurfaceAttraction", 0, 10, false],
     ["boidsSeparation", "particleBoidsSeparation", 0, 10, false],
     ["boidsAlignment", "particleBoidsAlignment", 0, 10, false],
     ["boidsCohesion", "particleBoidsCohesion", 0, 10, false],
@@ -4646,6 +4652,7 @@ function frame(now) {
     gravity: cpuInput.particleGravity,
     damping: cpuInput.particleDamping,
     restitution: cpuInput.particleRestitution,
+    surfaceAttraction: cpuInput.particleSurfaceAttraction,
     radius: cpuInput.particleRadius,
     neighborRadius: cpuInput.particleNeighborRadius,
     renderMode: cpuInput.particleRenderMode,
