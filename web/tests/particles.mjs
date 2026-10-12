@@ -229,3 +229,21 @@ assert.match(field, /particleClampMagnitude\(wallSteering, 1\.0\) \* 4\.0 \* dt/
 assert.doesNotMatch(field, /delta \/ max\(distance2/);
 assert.doesNotMatch(field, /var launch = particleSafeDirection/);
 assert.match(render, /return 1\.0 - coverage \* 0\.7/);
+
+assert.match(main, /particleSurfaceAttraction: 0/);
+assert.match(main, /field\("surface attraction", "particleSurfaceAttraction"/);
+assert.match(main, /surfaceAttraction: cpuInput\.particleSurfaceAttraction/);
+assert.match(host, /surfaceAttraction = 0/);
+assert.match(host, /Math\.max\(surfaceAttraction, 0\)/);
+assert.match(field, /fn particleSurfaceNormal/);
+assert.match(field, /fn particleSurfaceAttraction/);
+assert.match(field, /k1 \* mapScene\(position \+ k1 \* e\)\.distance/);
+assert.match(field, /let towardSurface = select\(normal, -normal, distance > 0\.0\)/);
+assert.match(field, /particleSurfaceAttraction\(position, radius\) \* dt/);
+
+assert.match(render, /fn particleHiddenClip\(\)/);
+assert.match(render, /return vec4<f32>\(0\.0, 0\.0, -1\.0, 1\.0\)/);
+assert.doesNotMatch(render, /vec4<f32>\(2\.0, 2\.0, 1\.0, 1\.0\)/);
+assert.match(render, /if \(depth <= max\(config\.nearPlane, 1e-5\)\) \{\s*return particleHiddenClip\(\)/);
+
+assert.doesNotMatch(field, /fn particleSurfaceNormal[\s\S]*return normalize\(/);
