@@ -9,6 +9,7 @@ const CONFIG_SCHEMA_VERSION = 34;
 
 const canvas = document.querySelector("#view");
 const hud = document.querySelector("#hud");
+const kernelHud = document.querySelector("#kernel-hud");
 const errorPanel = document.querySelector("#error");
 const controlFields = document.querySelector("#control-fields");
 const saveConfigButton = document.querySelector("#save-config");
@@ -43,6 +44,7 @@ const controlsBody = document.createElement("div");
 controlsBody.id = "controls-body";
 controlsBody.append(cameraStatus, configActions, controlFields);
 analysisPanel.querySelector("summary").textContent = "tests";
+analysisPanel.classList.add("subgroup");
 controlsPanel.append(controlsBody);
 saveConfigButton.textContent = "Save";
 loadConfigButton.textContent = "Load";
@@ -462,6 +464,7 @@ const cpuInput = {
   diagnosticComputeEnabled: false,
   diagnosticReverseEnabled: false,
   telemetryUiEnabled: true,
+  kernelsUiEnabled: false,
   voxelPreviewEnabled: false,
   voxelSplitCompare: true,
   voxelWireframeEnabled: false,
@@ -1345,9 +1348,6 @@ function restructureConfigGroups() {
       rendering.fields.unshift(scale);
     }
 
-    const voxels = directSubgroup(rendering.fields, "voxel");
-    if (voxels) voxels.name = "voxels";
-
     const particles = directSubgroup(rendering.fields, "particles");
     if (particles) {
       const edge = particles.fields.find(
@@ -1386,8 +1386,11 @@ function restructureConfigGroups() {
       rendering.fields,
       "diagnostic"
     );
+    const voxels = removeDirectSubgroup(rendering.fields, "voxel");
+    if (voxels) voxels.name = "voxels";
     if (renderDiagnostics) {
       renderDiagnostics.name = "rendering";
+      if (voxels) renderDiagnostics.fields.push(voxels);
       const renderingIndex = CONFIG_GROUPS.indexOf(rendering);
       CONFIG_GROUPS.splice(renderingIndex + 1, 0, {
         name: "diagnostics",
@@ -1399,11 +1402,17 @@ function restructureConfigGroups() {
   const sourceData = configGroupNamed("source data");
   const simulation = configGroupNamed("simulation");
   if (sourceData && simulation) {
-    const sourceRender = directSubgroup(sourceData.fields, "render");
+    const sourceRender = removeDirectSubgroup(sourceData.fields, "render");
     if (sourceRender) {
+      sourceRender.name = "systems";
       sourceRender.fields = sourceRender.fields.filter(
         (spec) => spec.key !== "particleRenderEnabled"
       );
+      const rendering = configGroupNamed("rendering");
+      if (rendering) {
+        const insertAt = Math.min(1, rendering.fields.length);
+        rendering.fields.splice(insertAt, 0, sourceRender);
+      }
     }
 
     const particles = removeDirectSubgroup(sourceData.fields, "particles");
@@ -1423,6 +1432,17 @@ function restructureConfigGroups() {
   }
 
   const encoder = configGroupNamed("encoder");
+  const sourceDataAfterMoves = configGroupNamed("source data");
+  if (encoder && sourceDataAfterMoves) {
+    const sourceEncode = removeDirectSubgroup(
+      sourceDataAfterMoves.fields,
+      "encode"
+    );
+    if (sourceEncode) {
+      sourceEncode.name = "sources";
+      encoder.fields.unshift(sourceEncode);
+    }
+  }
   if (encoder) encoder.name = "encoding";
 
   const telemetry = configGroupNamed("telemetry");
@@ -1432,6 +1452,11 @@ function restructureConfigGroups() {
       (spec) => spec.key === "telemetryUiEnabled"
     );
     if (toggle) toggle.label = "telemetry";
+    telemetry.fields.push(
+      field("kernels", "kernelsUiEnabled", null, {
+        cpuOnly: true, boolean: true,
+      })
+    );
   }
 }
 
@@ -1589,6 +1614,9 @@ function setSpecValue(spec, next) {
 
     if (spec.key === "telemetryUiEnabled") {
       hud.style.display = next ? "" : "none";
+    }
+    if (spec.key === "kernelsUiEnabled") {
+      kernelHud.hidden = !next;
     }
     if (spec.key === "uiFontSize" || spec.key === "uiSliderWidth") {
       applyUiPreferences();
@@ -2286,6 +2314,7 @@ function configSnapshot() {
         scale: [...cpuInput.splatScale],
       },
       telemetryUi: cpuInput.telemetryUiEnabled,
+      kernelsUi: cpuInput.kernelsUiEnabled,
     },
     ui: {
       panel: panelGeometrySnapshot(),
@@ -3290,6 +3319,9 @@ function applyConfig(document) {
   if (typeof cpu.telemetryUi === "boolean") {
     cpuInput.telemetryUiEnabled = cpu.telemetryUi;
   }
+  if (typeof cpu.kernelsUi === "boolean") {
+    cpuInput.kernelsUiEnabled = cpu.kernelsUi;
+  }
   const particles = cpu.particles ?? {};
   const particleBooleans = [
     ["simulate", "particleSimEnabled"],
@@ -3500,6 +3532,7 @@ function applyConfig(document) {
   applyUiPreferences();
   applyPanelGeometry(saved.ui?.panel);
   hud.style.display = cpuInput.telemetryUiEnabled ? "" : "none";
+  kernelHud.hidden = !cpuInput.kernelsUiEnabled;
   refreshControls();
   return saved;
 }
@@ -4272,8 +4305,54 @@ function updateCamera(dt, suppressMovement = false) {
   ];
 }
 
+let lastKernelHudText = "";
+
+function trackedFrameEncoder(encoder, kernels) {
+  return new Proxy(encoder, {
+    get(target, property) {
+      if (property === "beginComputePass") {
+        return (descriptor = {}) => {
+          kernels.push({
+            kind: "compute",
+            label: descriptor?.label || "compute",
+          });
+          return target.beginComputePass(descriptor);
+        };
+      }
+      if (property === "beginRenderPass") {
+        return (descriptor) => {
+          kernels.push({
+            kind: "render",
+            label: descriptor?.label || "render",
+          });
+          return target.beginRenderPass(descriptor);
+        };
+      }
+      const value = target[property];
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+}
+
+function updateKernelHud(kernels) {
+  if (!cpuInput.kernelsUiEnabled) return;
+  const lines = kernels.map((kernel, index) =>
+    String(index + 1).padStart(2, "0") + " " +
+    (kernel.kind === "compute" ? "C" : "R") + "  " +
+    kernel.label
+  );
+  const text = "GPU KERNELS\n" + (lines.length ? lines.join("\n") : "idle");
+  if (text === lastKernelHudText) return;
+  lastKernelHudText = text;
+  kernelHud.textContent = text;
+}
+
 function encodeFrame() {
-  const encoder = device.createCommandEncoder({ label: "Fox Frame" });
+  const rawEncoder = device.createCommandEncoder({ label: "Fox Frame" });
+  const kernels = cpuInput.kernelsUiEnabled ? [] : null;
+  const encoder = kernels
+    ? trackedFrameEncoder(rawEncoder, kernels)
+    : rawEncoder;
 
   for (const system of systems) {
     if (system.enabled && !system.enabled()) continue;
@@ -4312,6 +4391,7 @@ function encodeFrame() {
 
   navigationSystem.encodeTelemetry(encoder, performance.now());
   device.queue.submit([encoder.finish()]);
+  if (kernels) updateKernelHud(kernels);
 }
 
 let lastTime = performance.now();
