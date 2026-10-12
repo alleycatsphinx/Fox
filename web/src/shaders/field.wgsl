@@ -4153,6 +4153,48 @@ fn particleCollisionNormal(position: vec3<f32>, epsilon: f32) -> vec3<f32> {
   );
 }
 
+fn particleSurfaceNormal(position: vec3<f32>, epsilon: f32) -> vec3<f32> {
+  let e = max(epsilon, 1e-6);
+  let k1 = vec3<f32>(1.0, -1.0, -1.0);
+  let k2 = vec3<f32>(-1.0, -1.0, 1.0);
+  let k3 = vec3<f32>(-1.0, 1.0, -1.0);
+  let k4 = vec3<f32>(1.0, 1.0, 1.0);
+  let gradient =
+    k1 * mapScene(position + k1 * e).distance +
+    k2 * mapScene(position + k2 * e).distance +
+    k3 * mapScene(position + k3 * e).distance +
+    k4 * mapScene(position + k4 * e).distance;
+  return particleSafeDirection(gradient);
+}
+
+fn particleSurfaceAttraction(
+  position: vec3<f32>,
+  particleRadius: f32
+) -> vec3<f32> {
+  let strength = max(particleConfig.flow.w, 0.0);
+  if (strength <= 0.0) { return vec3<f32>(0.0); }
+
+  let sample = mapScene(position);
+  let distance = sample.distance;
+  let epsilon = max(particleRadius * 0.5, 1e-5);
+  let normal = particleSurfaceNormal(position, epsilon);
+  if (dot(normal, normal) <= 1e-12) {
+    return vec3<f32>(0.0);
+  }
+
+  let towardSurface = select(normal, -normal, distance > 0.0);
+  let falloffDistance = max(
+    particleConfig.shapeTime.y,
+    particleRadius * 8.0
+  );
+  let magnitude = strength * clamp(
+    abs(distance) / max(falloffDistance, 1e-6),
+    0.0,
+    1.0
+  );
+  return towardSurface * magnitude;
+}
+
 @compute @workgroup_size(256)
 fn particleResetMain(@builtin(global_invocation_id) id: vec3<u32>) {
   let index = id.x;
@@ -4431,6 +4473,9 @@ fn particleSimulateMain(@builtin(global_invocation_id) id: vec3<u32>) {
 
     velocity = velocity + particleClampMagnitude(wallSteering, 1.0) * 4.0 * dt;
   }
+
+  velocity = velocity +
+    particleSurfaceAttraction(position, radius) * dt;
   velocity = velocity + vec3<f32>(0.0, particleConfig.dynamics.y, 0.0) * dt;
   velocity = velocity * exp(-max(particleConfig.dynamics.z, 0.0) * dt);
 
