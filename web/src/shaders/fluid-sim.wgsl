@@ -347,7 +347,7 @@ fn fluidInjectMain(@builtin(global_invocation_id) id: vec3<u32>) {
           let coord = vec3<u32>(q);
           let index = fluidIndex(coord);
           var value = fluidLatest(index);
-          value.xyz += rd * fluidConfig.injection.x * weight;
+          value = vec4<f32>(value.xyz + rd * fluidConfig.injection.x * weight, value.w);
           value.w += fluidConfig.injection.y * weight;
           fluidStoreLatest(index, value);
 
@@ -429,7 +429,7 @@ fn fluidProject(id: vec3<u32>, pressureA: bool) {
   );
   let index = fluidIndex(id);
   var value = fluidLatest(index);
-  value.xyz -= grad;
+  value = vec4<f32>(value.xyz - grad, value.w);
   fluidStoreLatest(index, value);
 }
 
@@ -463,7 +463,7 @@ fn fluidVorticityMain(@builtin(global_invocation_id) id: vec3<u32>) {
   let force = gain * cross(grad / gm, omega);
   let index = fluidIndex(id);
   var value = fluidLatest(index);
-  value.xyz += force * fluidConfig.volumeMinDt.w;
+  value = vec4<f32>(value.xyz + force * fluidConfig.volumeMinDt.w, value.w);
   fluidStoreLatest(index, value);
 }
 
@@ -549,7 +549,7 @@ fn fluidCoupleAcoustic(id: vec3<u32>, fromA: bool) {
   );
   let energy = dot(u,u) + dot(v,v);
   var value = fluidLatest(index);
-  value.xyz -= fluidConfig.coupling.z * grad;
+  value = vec4<f32>(value.xyz - fluidConfig.coupling.z * grad, value.w);
   value.w += max(fluidConfig.coupling.w, 0.0) * energy;
   fluidStoreLatest(index, value);
 }
