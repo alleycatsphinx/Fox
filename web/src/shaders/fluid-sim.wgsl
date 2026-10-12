@@ -61,24 +61,62 @@ fn fluidBoundaryCoord(p: vec3<i32>) -> vec3<u32> {
   return vec3<u32>(clamp(p, vec3<i32>(0), vec3<i32>(hi)));
 }
 
+fn fluidScalarValid(value: f32) -> bool {
+  return value == value && abs(value) < 1e10;
+}
+
+fn fluidSanitizeScalar(value: f32, limit: f32) -> f32 {
+  if (!fluidScalarValid(value)) { return 0.0; }
+  return clamp(value, -limit, limit);
+}
+
+fn fluidSanitizeState(value: vec4<f32>) -> vec4<f32> {
+  if (
+    !all(value == value) ||
+    any(abs(value) >= vec4<f32>(1e10))
+  ) {
+    return vec4<f32>(0.0);
+  }
+  return vec4<f32>(
+    clamp(value.xyz, vec3<f32>(-128.0), vec3<f32>(128.0)),
+    clamp(value.w, 0.0, 64.0)
+  );
+}
+
+fn fluidSanitizeAcoustic(value: vec2<f32>) -> vec2<f32> {
+  if (
+    !all(value == value) ||
+    any(abs(value) >= vec2<f32>(1e10))
+  ) {
+    return vec2<f32>(0.0);
+  }
+  return clamp(value, vec2<f32>(-32.0), vec2<f32>(32.0));
+}
+
 fn fluidCurrent(index: u32) -> vec4<f32> {
-  if (fluidConfig.state.x != 0u) { return fluidA[index]; }
-  return fluidB[index];
+  if (fluidConfig.state.x != 0u) {
+    return fluidSanitizeState(fluidA[index]);
+  }
+  return fluidSanitizeState(fluidB[index]);
 }
 
 fn fluidLatest(index: u32) -> vec4<f32> {
-  if (fluidConfig.state.z != 0u) { return fluidA[index]; }
-  return fluidB[index];
+  if (fluidConfig.state.z != 0u) {
+    return fluidSanitizeState(fluidA[index]);
+  }
+  return fluidSanitizeState(fluidB[index]);
 }
 
 fn fluidStoreNext(index: u32, value: vec4<f32>) {
-  if (fluidConfig.state.z != 0u) { fluidA[index] = value; }
-  else { fluidB[index] = value; }
+  let safeValue = fluidSanitizeState(value);
+  if (fluidConfig.state.z != 0u) { fluidA[index] = safeValue; }
+  else { fluidB[index] = safeValue; }
 }
 
 fn fluidStoreLatest(index: u32, value: vec4<f32>) {
-  if (fluidConfig.state.z != 0u) { fluidA[index] = value; }
-  else { fluidB[index] = value; }
+  let safeValue = fluidSanitizeState(value);
+  if (fluidConfig.state.z != 0u) { fluidA[index] = safeValue; }
+  else { fluidB[index] = safeValue; }
 }
 
 fn fluidCurrentBoundary(p: vec3<i32>) -> vec4<f32> {
@@ -126,18 +164,24 @@ fn fluidGridPosition(world: vec3<f32>) -> vec3<f32> {
 
 fn fluidPressureBoundary(p: vec3<i32>, fromA: bool) -> f32 {
   let index = fluidIndex(fluidBoundaryCoord(p));
-  if (fromA) { return fluidPressureA[index]; }
-  return fluidPressureB[index];
+  if (fromA) {
+    return fluidSanitizeScalar(fluidPressureA[index], 128.0);
+  }
+  return fluidSanitizeScalar(fluidPressureB[index], 128.0);
 }
 
 fn fluidAcousticU(index: u32, fromA: bool) -> vec2<f32> {
-  if (fromA) { return fluidAcousticUA[index]; }
-  return fluidAcousticUB[index];
+  if (fromA) {
+    return fluidSanitizeAcoustic(fluidAcousticUA[index]);
+  }
+  return fluidSanitizeAcoustic(fluidAcousticUB[index]);
 }
 
 fn fluidAcousticV(index: u32, fromA: bool) -> vec2<f32> {
-  if (fromA) { return fluidAcousticVA[index]; }
-  return fluidAcousticVB[index];
+  if (fromA) {
+    return fluidSanitizeAcoustic(fluidAcousticVA[index]);
+  }
+  return fluidSanitizeAcoustic(fluidAcousticVB[index]);
 }
 
 fn fluidAcousticUBoundary(p: vec3<i32>, fromA: bool) -> vec2<f32> {
@@ -189,22 +233,34 @@ fn fluidAcousticVSampleGrid(gridPosition: vec3<f32>, fromA: bool) -> vec2<f32> {
 }
 
 fn fluidStoreAcoustic(index: u32, u: vec2<f32>, v: vec2<f32>, toA: bool) {
+  let safeU = fluidSanitizeAcoustic(u);
+  let safeV = fluidSanitizeAcoustic(v);
   if (toA) {
-    fluidAcousticUA[index] = u;
-    fluidAcousticVA[index] = v;
+    fluidAcousticUA[index] = safeU;
+    fluidAcousticVA[index] = safeV;
   } else {
-    fluidAcousticUB[index] = u;
-    fluidAcousticVB[index] = v;
+    fluidAcousticUB[index] = safeU;
+    fluidAcousticVB[index] = safeV;
   }
 }
 
 fn fluidAddAcousticCurrent(index: u32, du: vec2<f32>, dv: vec2<f32>) {
+  let safeDu = fluidSanitizeAcoustic(du);
+  let safeDv = fluidSanitizeAcoustic(dv);
   if (fluidConfig.state.y != 0u) {
-    fluidAcousticUA[index] = fluidAcousticUA[index] + du;
-    fluidAcousticVA[index] = fluidAcousticVA[index] + dv;
+    fluidAcousticUA[index] = fluidSanitizeAcoustic(
+      fluidSanitizeAcoustic(fluidAcousticUA[index]) + safeDu
+    );
+    fluidAcousticVA[index] = fluidSanitizeAcoustic(
+      fluidSanitizeAcoustic(fluidAcousticVA[index]) + safeDv
+    );
   } else {
-    fluidAcousticUB[index] = fluidAcousticUB[index] + du;
-    fluidAcousticVB[index] = fluidAcousticVB[index] + dv;
+    fluidAcousticUB[index] = fluidSanitizeAcoustic(
+      fluidSanitizeAcoustic(fluidAcousticUB[index]) + safeDu
+    );
+    fluidAcousticVB[index] = fluidSanitizeAcoustic(
+      fluidSanitizeAcoustic(fluidAcousticVB[index]) + safeDv
+    );
   }
 }
 
@@ -374,8 +430,9 @@ fn fluidDivergenceMain(@builtin(global_invocation_id) id: vec3<u32>) {
   let vym = fluidLatestBoundary(q + vec3<i32>(0,-1,0)).xyz;
   let vzp = fluidLatestBoundary(q + vec3<i32>(0,0, 1)).xyz;
   let vzm = fluidLatestBoundary(q + vec3<i32>(0,0,-1)).xyz;
-  fluidDivergence[fluidIndex(id)] = 0.5 * (
-    vxp.x - vxm.x + vyp.y - vym.y + vzp.z - vzm.z
+  fluidDivergence[fluidIndex(id)] = fluidSanitizeScalar(
+    0.5 * (vxp.x - vxm.x + vyp.y - vym.y + vzp.z - vzm.z),
+    128.0
   );
 }
 
@@ -401,8 +458,9 @@ fn fluidPressureStep(id: vec3<u32>, fromA: bool) {
     fluidPressureBoundary(q + vec3<i32>(0,0, 1), fromA) -
     fluidDivergence[fluidIndex(id)]
   ) / 6.0;
-  if (fromA) { fluidPressureB[fluidIndex(id)] = p; }
-  else { fluidPressureA[fluidIndex(id)] = p; }
+  let safePressure = fluidSanitizeScalar(p, 128.0);
+  if (fromA) { fluidPressureB[fluidIndex(id)] = safePressure; }
+  else { fluidPressureA[fluidIndex(id)] = safePressure; }
 }
 
 @compute @workgroup_size(4,4,4)
@@ -567,17 +625,28 @@ fn fluidCoupleAcousticBMain(@builtin(global_invocation_id) id: vec3<u32>) {
 @compute @workgroup_size(4,4,4)
 fn fluidCollisionMain(@builtin(global_invocation_id) id: vec3<u32>) {
   let n = fluidDim();
-  if (any(id >= vec3<u32>(n)) || fluidConfig.control.x == 0u || fluidConfig.control.z == 0u) {
+  if (
+    any(id >= vec3<u32>(n)) ||
+    fluidConfig.control.x == 0u ||
+    fluidConfig.control.z == 0u
+  ) {
     return;
   }
+
+  let index = fluidIndex(id);
+  var value = fluidLatest(index);
+  let velocity2 = dot(value.xyz, value.xyz);
+  if (!(velocity2 > 1e-12) || !(velocity2 < 1e8)) {
+    return;
+  }
+
   let world = fluidWorldPosition(id);
   let distance = fluidCollisionDistance(world);
-  let thickness = max(fluidConfig.collision.z, 0.0) * fluidConfig.volumeMaxCell.w;
+  let thickness =
+    max(fluidConfig.collision.z, 0.0) * fluidConfig.volumeMaxCell.w;
   if (distance > thickness) { return; }
 
   let normal = fluidCollisionNormal(world);
-  let index = fluidIndex(id);
-  var value = fluidLatest(index);
   let inward = dot(value.xyz, normal);
   if (inward < 0.0) {
     value = vec4<f32>(value.xyz - normal * inward * (1.0 + clamp(fluidConfig.collision.x, 0.0, 1.5)), value.w);
