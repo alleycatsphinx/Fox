@@ -240,13 +240,34 @@ fn fluidVisual(coord: vec3<u32>, segment: f32) -> FluidVisual {
     color = pressureColor(divergence);
   } else {
     let dyeMix = clamp(dye, 0.0, 1.0);
+    let acousticAmplitude = sqrt(max(acousticEnergy, 0.0));
+    let acousticMix = clamp(acousticAmplitude * acousticGain, 0.0, 1.0);
     let pressureMix = clamp(abs(pressure) * 0.65, 0.0, 1.0);
-    color = mix(
-      mix(fluidConfig.colorLow.rgb, fluidConfig.colorDye.rgb, dyeMix),
-      pressureColor(pressure),
-      pressureMix
+
+    let uWeight = abs(u.x);
+    let vWeight = abs(u.y) + 0.5 * length(v);
+    let waveWeight = max(uWeight + vWeight, 1e-6);
+    let waveColor = (
+      fluidConfig.colorAcousticU.rgb * uWeight +
+      fluidConfig.colorAcousticV.rgb * vWeight
+    ) / waveWeight;
+
+    var combinedColor = mix(
+      fluidConfig.colorLow.rgb,
+      fluidConfig.colorDye.rgb,
+      dyeMix
     );
-    scalar = max(dye, max(abs(pressure) * acousticGain, acousticEnergy * 0.25 * acousticGain));
+    combinedColor = mix(combinedColor, waveColor, acousticMix * 0.65);
+    // Pressure is a global projection field, not fluid density. Let it tint
+    // visible fluid, but never allow low-amplitude pressure across the whole
+    // box to create opacity and black out the frame.
+    color = mix(combinedColor, pressureColor(pressure), pressureMix * 0.25);
+
+    let acousticOpacity = max(
+      acousticEnergy * 0.25 * acousticGain - 1e-5,
+      0.0
+    );
+    scalar = max(dye, acousticOpacity);
   }
 
   // Integrate opacity in world distance. Multiplying by grid resolution made
