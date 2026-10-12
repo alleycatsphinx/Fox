@@ -4182,9 +4182,9 @@ fn particleFlockingMain(@builtin(global_invocation_id) id: vec3<u32>) {
   let index = id.x;
   if (index >= particleConfig.control.x) { return; }
 
-  let self = particleStates[index];
-  let selfPosition = self.positionRadius.xyz;
-  let selfVelocity = self.velocityLife.xyz;
+  let particleState = particleStates[index];
+  let selfPosition = particleState.positionRadius.xyz;
+  let selfVelocity = particleState.velocityLife.xyz;
   let count = max(min(particleConfig.control.z, PARTICLE_NEIGHBOR_SLOTS), 1u);
 
   var separation = vec3<f32>(0.0);
