@@ -106,6 +106,13 @@ assert.match(main, /localStorage\.setItem\(CONFIG_STORAGE_KEY, JSON\.stringify\(
 assert.match(main, /preset\.config = normalized/);
 assert.match(main, /window\.prompt\("Preset name"\)/);
 assert.match(html, /id="presets-config">Presets<\/button>/);
+assert.match(html, /id="export-config">Export<\/button>/);
+assert.match(main, /function exportEverything\(\)/);
+assert.match(main, /kind: "fox-state-export"/);
+assert.match(main, /currentConfig: liveConfig/);
+assert.match(main, /savedConfig/);
+assert.match(main, /presetStore/);
+assert.match(main, /exportConfigButton\.addEventListener\("click", exportEverything\)/);
 assert.match(html, /id="config-preset-spacer"/);
 assert.match(html, /id="preset-modal" hidden/);
 assert.match(html, /id="save-preset"[^>]*>Save as preset<\/button>/);
