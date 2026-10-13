@@ -34,6 +34,29 @@ struct Config {
   diagnosticSettings: vec4<f32>,
   fractalControl: vec4<u32>,
   sourceControl: vec4<u32>,
+  fractalBRotationA: vec4<f32>,
+  fractalBRotationB: vec4<f32>,
+  fractalBRotationC: vec4<f32>,
+  fractalBTranslationScale: vec4<f32>,
+  fractalBControl: vec4<u32>,
+  asteroidRotationScale: vec4<f32>,
+  asteroidPositionScale: vec4<f32>,
+  asteroidFoldWeight: vec4<f32>,
+  asteroidField: vec4<f32>,
+  asteroidControl: vec4<u32>,
+  sceneRotationVelocity: vec4<f32>,
+  materialFunctionControl: vec4<f32>,
+  materialFunctionSphere: vec4<f32>,
+  materialFunctionCube: vec4<f32>,
+  materialFunctionBunny: vec4<f32>,
+  materialFunctionFractal: vec4<f32>,
+  materialFunctionFractalB: vec4<f32>,
+  materialFunctionAsteroid: vec4<f32>,
+  starControl: vec4<f32>,
+  starRotationVelocity: vec4<f32>,
+  voxelMaterial: vec4<f32>,
+  voxelShading: vec4<f32>,
+  voxelFieldColor: vec4<f32>,
 };
 
 struct FieldSample {
@@ -397,29 +420,96 @@ fn fractalDistance(p0: vec3<f32>) -> f32 {
   );
   let scale = config.fractalRotationScale.w;
   let translation = config.fractalTranslationScale.xyz * config.fractalTranslationScale.w;
-  let threshold = config.field.x;
   let rotationMatrix = rmat(rotation);
   let iterations = clamp(config.fractalControl.x, 1u, 64u);
 
   var p = p0;
   for (var i = 0u; i < iterations; i = i + 1u) {
-    // Original Fox HLSL uses mul(position, rotation_matrix).
     p = abs(p * rotationMatrix) * scale - translation;
   }
 
   let norm = pow(abs(scale), -(f32(iterations) + 1.0));
-  return max(max(p.x, p.y), p.z) * norm - norm * threshold;
+  return max(max(p.x, p.y), p.z) * norm;
 }
 
 fn fieldFractal(p: vec3<f32>) -> FieldSample {
   let d = fractalDistance(p);
   let scale = abs(config.fractalRotationScale.w);
-
-  // For N folds with |scale|^-(N+1) normalization:
-  // Lipschitz(field) <= 1/|scale|, therefore |field|*|scale| is a
-  // conservative lower bound to the zero set. Rendering step remains tunable.
   let lowerBound = abs(d) * scale;
   return sampleMake(d, abs(d) * config.march.z, lowerBound, 1u);
+}
+
+fn fractalBBranchWeights(p: vec3<f32>) -> vec3<f32> {
+  let region = abs(p);
+  let direction = region / max(length(region), 1e-6);
+  // Softmax keeps the old dominant-axis character while making the
+  // transition between branch rotations continuous in space.
+  let sharpness = 8.0;
+  let weights = exp(direction * sharpness);
+  let total = weights.x + weights.y + weights.z;
+  return weights / max(total, 1e-6);
+}
+
+fn fractalBRotationQuaternion(r: vec3<f32>) -> vec4<f32> {
+  // rmat() encodes an axis with r.x/r.y and a rotation angle with r.z.
+  let axis = vec3<f32>(
+    cos(r.x) * cos(r.y),
+    sin(r.y),
+    sin(r.x) * cos(r.y)
+  );
+  let halfAngle = r.z * 0.5;
+  return vec4<f32>(axis * sin(halfAngle), cos(halfAngle));
+}
+
+fn fractalBAlignQuaternion(reference: vec4<f32>, q: vec4<f32>) -> vec4<f32> {
+  return select(-q, q, dot(reference, q) >= 0.0);
+}
+
+fn fractalBRotateByQuaternion(p: vec3<f32>, q0: vec4<f32>) -> vec3<f32> {
+  let q = q0 / max(length(q0), 1e-6);
+  let u = q.xyz;
+  let s = q.w;
+  return
+    2.0 * dot(u, p) * u +
+    (s * s - dot(u, u)) * p +
+    2.0 * s * cross(u, p);
+}
+
+fn fractalBDistance(p0: vec3<f32>) -> f32 {
+  let scale = config.fractalBRotationA.w;
+  let translation =
+    config.fractalBTranslationScale.xyz * config.fractalBTranslationScale.w;
+  let qa = fractalBRotationQuaternion(config.fractalBRotationA.xyz);
+  let qb = fractalBAlignQuaternion(
+    qa,
+    fractalBRotationQuaternion(config.fractalBRotationB.xyz)
+  );
+  let qc = fractalBAlignQuaternion(
+    qa,
+    fractalBRotationQuaternion(config.fractalBRotationC.xyz)
+  );
+  let iterations = clamp(config.fractalBControl.x, 1u, 64u);
+
+  var p = p0;
+  for (var i = 0u; i < iterations; i = i + 1u) {
+    let branch = fractalBBranchWeights(p);
+    let blendedRotation = normalize(
+      qa * branch.x +
+      qb * branch.y +
+      qc * branch.z
+    );
+    let rotated = fractalBRotateByQuaternion(p, blendedRotation);
+    p = abs(rotated) * scale - translation;
+  }
+
+  let norm = pow(abs(scale), -(f32(iterations) + 1.0));
+  return max(max(p.x, p.y), p.z) * norm;
+}
+
+fn fieldFractalB(p: vec3<f32>) -> FieldSample {
+  let d = fractalBDistance(p);
+  // The branch blend is continuous, but no rigorous global lower bound yet.
+  return sampleMake(d, abs(d) * config.march.z, 0.0, 2u);
 }
 
 fn fieldSphere(p: vec3<f32>, radius: f32, material: u32) -> FieldSample {
@@ -427,22 +517,235 @@ fn fieldSphere(p: vec3<f32>, radius: f32, material: u32) -> FieldSample {
   return sampleMake(d, abs(d), abs(d), material);
 }
 
-fn mapScene(p: vec3<f32>) -> FieldSample {
-  // The scene/world transform is separate from all fractal coefficients.
-  // World p = translation + uniformScale * rotateXYZ(local p).
-  let worldScale = max(config.sceneTranslationScale.w, 0.001);
-  let localPosition = sceneInverseRotate(
-    (p - config.sceneTranslationScale.xyz) / worldScale,
-    config.sceneRotation.xyz
-  );
-  let localSample = fieldFractal(localPosition);
+fn fieldCube(p: vec3<f32>, halfExtent: f32, material: u32) -> FieldSample {
+  let q = abs(p) - vec3<f32>(halfExtent);
+  let d =
+    length(max(q, vec3<f32>(0.0))) +
+    min(max(q.x, max(q.y, q.z)), 0.0);
+  return sampleMake(d, abs(d), abs(d), material);
+}
 
-  // Uniform scaling preserves zero sets and transforms all world-space
-  // distance estimates, render steps, and conservative bounds equally.
+fn bunnyDistance(p0: vec3<f32>) -> f32 {
+  var p = p0;
+p = p.zxy * 1.3 + vec3<f32>(0.02, 0.04, 0.08);
+
+        // Unity neural bunny field; undefined outside the unit sphere.
+
+        //neural networks can be really compact... when they want to be
+        var f00 =sin(p.y*vec4<f32>(-3.02,1.95,-3.42,-0.60)+p.z*vec4<f32>(3.08,0.85,-2.25,-0.24)-p.x*vec4<f32>(-0.29,1.16,-3.74,2.89)+vec4<f32>(-0.71,4.50,-3.24,-3.50));
+        var f01 =sin(p.y*vec4<f32>(-0.40,-3.61,3.23,-0.14)+p.z*vec4<f32>(-0.36,3.64,-3.91,2.66)-p.x*vec4<f32>(2.90,-0.54,-2.75,2.71)+vec4<f32>(7.02,-5.41,-1.12,-7.41));
+        var f02 =sin(p.y*vec4<f32>(-1.77,-1.28,-4.29,-3.20)+p.z*vec4<f32>(-3.49,-2.81,-0.64,2.79)-p.x*vec4<f32>(3.15,2.14,-3.85,1.83)+vec4<f32>(-2.07,4.49,5.33,-2.17));
+        var f03 =sin(p.y*vec4<f32>(-0.49,0.68,3.05,0.42)+p.z*vec4<f32>(-2.87,0.78,3.78,-3.41)-p.x*vec4<f32>(-2.65,0.33,0.07,-0.64)+vec4<f32>(-3.24,-5.90,1.14,-4.71));
+
+        var f10 =sin(
+            (mat4x4<f32>(vec4<f32>(-0.34,0.06,-0.59,-0.76),vec4<f32>(0.10,-0.19,-0.12,0.44),vec4<f32>(0.64,-0.02,-0.26,0.15),vec4<f32>(-0.16,0.21,0.91,0.15)) * f00)
+            + (mat4x4<f32>(vec4<f32>(0.01,0.54,-0.77,0.11),vec4<f32>(0.06,-0.14,0.43,0.51),vec4<f32>(-0.18,0.08,0.39,0.20),vec4<f32>(0.33,-0.49,-0.10,0.19)) * f01)
+            + (mat4x4<f32>(vec4<f32>(0.27,0.22,0.43,0.53),vec4<f32>(0.18,-0.17,0.23,-0.64),vec4<f32>(-0.14,0.02,-0.10,0.16),vec4<f32>(-0.13,-0.06,-0.04,-0.36)) * f02)
+            + (mat4x4<f32>(vec4<f32>(-0.13,0.29,-0.29,0.08),vec4<f32>(1.13,0.02,-0.83,0.32),vec4<f32>(-0.32,0.04,-0.31,-0.16),vec4<f32>(0.14,-0.03,-0.20,0.39)) * f03)
+            + vec4<f32>(0.73,-4.28,-1.56,-1.80))/1.0 + f00;
+
+        var f11 =sin(
+            (mat4x4<f32>(vec4<f32>(-1.11,0.55,-0.12,-1.00),vec4<f32>(0.16,0.15,-0.30,0.31),vec4<f32>(-0.01,0.01,0.31,-0.42),vec4<f32>(-0.29,0.38,-0.04,0.71)) * f00)
+            + (mat4x4<f32>(vec4<f32>(0.96,-0.02,0.86,0.52),vec4<f32>(-0.14,0.60,0.44,0.43),vec4<f32>(0.02,-0.15,-0.49,-0.05),vec4<f32>(-0.06,-0.25,-0.03,-0.22)) * f01)
+            + (mat4x4<f32>(vec4<f32>(0.52,0.44,-0.05,-0.11),vec4<f32>(-0.56,-0.10,-0.61,-0.40),vec4<f32>(-0.04,0.55,0.32,-0.07),vec4<f32>(-0.02,0.28,0.26,-0.49)) * f02)
+            + (mat4x4<f32>(vec4<f32>(0.02,-0.32,0.06,-0.17),vec4<f32>(-0.59,0.00,-0.24,0.60),vec4<f32>(-0.06,0.13,-0.21,-0.27),vec4<f32>(-0.12,-0.14,0.58,-0.55)) * f03)
+            + vec4<f32>(-2.24,-3.48,-0.80,1.41))/1.0 + f01;
+
+        var f12 =sin(
+            (mat4x4<f32>(vec4<f32>(0.44,-0.06,-0.79,-0.46),vec4<f32>(0.05,-0.60,0.30,0.36),vec4<f32>(0.35,0.12,0.02,0.12),vec4<f32>(0.40,-0.26,0.63,-0.21)) * f00)
+            + (mat4x4<f32>(vec4<f32>(-0.48,0.43,-0.73,-0.40),vec4<f32>(0.11,-0.01,0.71,0.05),vec4<f32>(-0.25,0.25,-0.28,-0.20),vec4<f32>(0.32,-0.02,-0.84,0.16)) * f01)
+            + (mat4x4<f32>(vec4<f32>(0.39,-0.07,0.90,0.36),vec4<f32>(-0.38,-0.27,-1.86,-0.39),vec4<f32>(0.48,-0.20,-0.05,0.10),vec4<f32>(-0.00,-0.21,0.29,0.63)) * f02)
+            + (mat4x4<f32>(vec4<f32>(0.46,-0.32,0.06,0.09),vec4<f32>(0.72,-0.47,0.81,0.78),vec4<f32>(0.90,0.02,-0.21,0.08),vec4<f32>(-0.16,0.22,0.32,-0.13)) * f03)
+            + vec4<f32>(3.38,1.20,0.84,1.41))/1.0+f02;
+
+        var f13 =sin(
+            (mat4x4<f32>(vec4<f32>(-0.41,-0.24,-0.71,-0.25),vec4<f32>(-0.24,-0.75,-0.09,0.02),vec4<f32>(-0.27,-0.42,0.02,0.03),vec4<f32>(-0.01,0.51,-0.12,-1.24)) * f00)
+            + (mat4x4<f32>(vec4<f32>(0.64,0.31,-1.36,0.61),vec4<f32>(-0.34,0.11,0.14,0.79),vec4<f32>(0.22,-0.16,-0.29,-0.70),vec4<f32>(0.02,-0.37,0.49,0.39)) * f01)
+            + (mat4x4<f32>(vec4<f32>(0.79,0.47,0.54,-0.47),vec4<f32>(-1.13,-0.35,-1.03,-0.22),vec4<f32>(-0.67,-0.26,0.10,0.21),vec4<f32>(-0.07,-0.73,-0.11,0.72)) * f02)
+            + (mat4x4<f32>(vec4<f32>(0.43,-0.23,0.13,0.09),vec4<f32>(1.38,-0.63,1.57,-0.20),vec4<f32>(0.39,-0.14,0.42,0.13),vec4<f32>(-0.57,-0.08,-0.21,0.21)) * f03)
+            + vec4<f32>(-0.34,-3.28,0.43,-0.52))/1.0+f03;
+
+        f00=sin(
+            (mat4x4<f32>(vec4<f32>(-0.72,0.23,-0.89,0.52),vec4<f32>(0.38,0.19,-0.16,-0.88),vec4<f32>(0.26,-0.37,0.09,0.63),vec4<f32>(0.29,-0.72,0.30,-0.95)) * f10)
+            + (mat4x4<f32>(vec4<f32>(-0.22,-0.51,-0.42,-0.73),vec4<f32>(-0.32,0.00,-1.03,1.17),vec4<f32>(-0.20,-0.03,-0.13,-0.16),vec4<f32>(-0.41,0.09,0.36,-0.84)) * f11)
+            + (mat4x4<f32>(vec4<f32>(-0.21,0.01,0.33,0.47),vec4<f32>(0.05,0.20,-0.44,-1.04),vec4<f32>(0.13,0.12,-0.13,0.31),vec4<f32>(0.01,-0.34,0.41,-0.34)) * f12)
+            + (mat4x4<f32>(vec4<f32>(-0.13,-0.06,-0.39,-0.22),vec4<f32>(0.48,0.25,0.24,-0.97),vec4<f32>(-0.34,0.14,0.42,-0.00),vec4<f32>(-0.44,0.05,0.09,-0.95)) * f13)
+            + vec4<f32>(0.48,0.87,-0.87,-2.06))/1.4+f10;
+
+        f01=sin(
+            (mat4x4<f32>(vec4<f32>(-0.27,0.29,-0.21,0.15),vec4<f32>(0.34,-0.23,0.85,-0.09),vec4<f32>(-1.15,-0.24,-0.05,-0.25),vec4<f32>(-0.12,-0.73,-0.17,-0.37)) * f10)
+            + (mat4x4<f32>(vec4<f32>(-1.11,0.35,-0.93,-0.06),vec4<f32>(-0.79,-0.03,-0.46,-0.37),vec4<f32>(0.60,-0.37,-0.14,0.45),vec4<f32>(-0.03,-0.21,0.02,0.59)) * f11)
+            + (mat4x4<f32>(vec4<f32>(-0.92,-0.17,-0.58,-0.18),vec4<f32>(0.58,0.60,0.83,-1.04),vec4<f32>(-0.80,-0.16,0.23,-0.11),vec4<f32>(0.08,0.16,0.76,0.61)) * f12)
+            + (mat4x4<f32>(vec4<f32>(0.29,0.45,0.30,0.39),vec4<f32>(-0.91,0.66,-0.35,-0.35),vec4<f32>(0.21,0.16,-0.54,-0.63),vec4<f32>(1.10,-0.38,0.20,0.15)) * f13)
+            + vec4<f32>(-1.72,-0.14,1.92,2.08))/1.4+f11;
+
+        f02=sin(
+            (mat4x4<f32>(vec4<f32>(1.00,0.66,1.30,-0.51),vec4<f32>(0.88,0.25,-0.67,0.03),vec4<f32>(-0.68,-0.08,-0.12,-0.14),vec4<f32>(0.46,1.15,0.38,-0.10)) * f10)
+            + (mat4x4<f32>(vec4<f32>(0.51,-0.57,0.41,-0.09),vec4<f32>(0.68,-0.50,-0.04,-1.01),vec4<f32>(0.20,0.44,-0.60,0.46),vec4<f32>(-0.09,-0.37,-1.30,0.04)) * f11)
+            + (mat4x4<f32>(vec4<f32>(0.14,0.29,-0.45,-0.06),vec4<f32>(-0.65,0.33,-0.37,-0.95),vec4<f32>(0.71,-0.07,1.00,-0.60),vec4<f32>(-1.68,-0.20,-0.00,-0.70)) * f12)
+            + (mat4x4<f32>(vec4<f32>(-0.31,0.69,0.56,0.13),vec4<f32>(0.95,0.36,0.56,0.59),vec4<f32>(-0.63,0.52,-0.30,0.17),vec4<f32>(1.23,0.72,0.95,0.75)) * f13)
+            + vec4<f32>(-0.90,-3.26,-0.44,-3.11))/1.4+f12;
+
+        f03=sin(
+            (mat4x4<f32>(vec4<f32>(0.51,-0.98,-0.28,0.16),vec4<f32>(-0.22,-0.17,-1.03,0.22),vec4<f32>(0.70,-0.15,0.12,0.43),vec4<f32>(0.78,0.67,-0.85,-0.25)) * f10)
+            + (mat4x4<f32>(vec4<f32>(0.81,0.60,-0.89,0.61),vec4<f32>(-1.03,-0.33,0.60,-0.11),vec4<f32>(-0.06,0.01,-0.02,-0.44),vec4<f32>(0.73,0.69,1.02,0.62)) * f11)
+            + (mat4x4<f32>(vec4<f32>(-0.10,0.52,0.80,-0.65),vec4<f32>(0.40,-0.75,0.47,1.56),vec4<f32>(0.03,0.05,0.08,0.31),vec4<f32>(-0.03,0.22,-1.63,0.07)) * f12)
+            + (mat4x4<f32>(vec4<f32>(-0.18,-0.07,-1.22,0.48),vec4<f32>(-0.01,0.56,0.07,0.15),vec4<f32>(0.24,0.25,-0.09,-0.54),vec4<f32>(0.23,-0.08,0.20,0.36)) * f13)
+            + vec4<f32>(-1.11,-4.28,1.02,-0.23))/1.4+f13;
+  if (length(p) > 1.0) {
+    return max(length(p), 0.0);
+  }
+  return dot(f00, vec4<f32>(0.09,0.12,-0.07,-0.03))
+       + dot(f01, vec4<f32>(-0.04,0.07,-0.08,0.05))
+       + dot(f02, vec4<f32>(-0.01,0.06,-0.02,0.07))
+       + dot(f03, vec4<f32>(-0.05,0.07,0.03,0.04))
+       - 0.15;
+}
+
+fn fieldBunny(p: vec3<f32>) -> FieldSample {
+  let d = bunnyDistance(p);
+  return sampleMake(d, abs(d) * config.march.z, 0.0, 3u);
+}
+
+fn tri0(x: f32) -> f32 {
+  return abs(fract(x) - 0.5);
+}
+
+fn asteroidDistance(p0: vec3<f32>) -> f32 {
+  let rotationEuler = config.asteroidRotationScale.xyz;
+  let rotationScale = config.asteroidRotationScale.w;
+  let positionOffset = config.asteroidPositionScale.xyz;
+  let positionScale = config.asteroidPositionScale.w;
+  let foldScale = config.asteroidFoldWeight.x;
+  let weightScale = config.asteroidFoldWeight.y;
+  let radiusScale = config.asteroidFoldWeight.z;
+  let radiusFieldScale = config.asteroidFoldWeight.w;
+  let fieldScale = config.asteroidField.x;
+  let amplitude = config.asteroidField.y;
+  let massOffset = config.asteroidField.z;
+  let rangeBlend = config.asteroidField.w;
+  let iterations = clamp(config.asteroidControl.x, 1u, 64u);
+
+  var position = p0;
+  var mass = length(position) * positionScale;
+  let rotation = rmat(rotationEuler) * rotationScale;
+  var field = 0.0;
+  var radius = 0.0;
+  var fold = vec3<f32>(0.0);
+  var fmax = 0.0;
+  var fmin = 999999999.0;
+
+  for (var i = 0u; i < iterations; i = i + 1u) {
+    let weight = f32(i + 1u) / f32(iterations);
+    position = (position + positionOffset) * rotation;
+    position = position * pow(1.0 + weight, weightScale);
+
+    fold = fold + vec3<f32>(
+      tri0(position.z),
+      tri0(position.y),
+      tri0(position.x)
+    );
+    fold = fold * rotation;
+
+    radius =
+      tri0(tri0(tri0(fold.x) + fold.y) + fold.z) * foldScale;
+    radius = radius * radiusScale;
+    radius = radius + field * (1.0 - weight) * radiusFieldScale;
+
+    field = field + tri0(radius) * weight;
+    field = field * fieldScale;
+    fmin = min(field, fmin);
+    fmax = max(field, fmax);
+  }
+
+  field = mix(fmin, fmax, rangeBlend) * 0.0000001;
+  return (mass + field * amplitude) - massOffset;
+}
+
+fn fieldAsteroid(p: vec3<f32>) -> FieldSample {
+  let d = asteroidDistance(p);
+  return sampleMake(d, abs(d) * config.march.z, 0.0, 4u);
+}
+
+fn animatedSceneRotation() -> vec3<f32> {
+  let tau = 6.283185307179586;
+  let rawPhase = config.sceneRotationVelocity.xyz * config.time;
+  let phase = rawPhase - tau * round(rawPhase / tau);
+  return config.sceneRotation.xyz + phase;
+}
+
+fn sceneLocalPosition(p: vec3<f32>) -> vec3<f32> {
+  let worldScale = max(config.sceneTranslationScale.w, 0.001);
+  return sceneInverseRotate(
+    (p - config.sceneTranslationScale.xyz) / worldScale,
+    animatedSceneRotation()
+  );
+}
+
+fn mapScene(p: vec3<f32>) -> FieldSample {
+  let worldScale = max(config.sceneTranslationScale.w, 0.001);
+  let localPosition = sceneLocalPosition(p);
+
+  var localSample = fieldFractal(localPosition);
+  var thresholdScale = 1.0;
+  switch config.sourceControl.z {
+    case 0u: {
+      localSample = fieldSphere(localPosition, 0.5, 5u);
+    }
+    case 1u: {
+      localSample = fieldCube(localPosition, 0.5, 6u);
+    }
+    case 2u: {
+      localSample = fieldBunny(localPosition);
+    }
+    case 3u: {
+      localSample = fieldFractal(localPosition);
+      let iterations = clamp(config.fractalControl.x, 1u, 64u);
+      thresholdScale = pow(
+        max(abs(config.fractalRotationScale.w), 1e-6),
+        -(f32(iterations) + 1.0)
+      );
+    }
+    case 4u: {
+      localSample = fieldFractalB(localPosition);
+      let iterations = clamp(config.fractalBControl.x, 1u, 64u);
+      thresholdScale = pow(
+        max(abs(config.fractalBRotationA.w), 1e-6),
+        -(f32(iterations) + 1.0)
+      );
+    }
+    case 5u: {
+      localSample = fieldAsteroid(localPosition);
+    }
+    default: {
+      localSample = fieldFractal(localPosition);
+      let iterations = clamp(config.fractalControl.x, 1u, 64u);
+      thresholdScale = pow(
+        max(abs(config.fractalRotationScale.w), 1e-6),
+        -(f32(iterations) + 1.0)
+      );
+    }
+  }
+
+  // One shared threshold control drives every map. Fractals retain the
+  // coefficient-space meaning of their former per-map threshold, while exact
+  // and neural/terrain fields use direct local distance units. mapScene is
+  // shared by rendering, encoding, collision, normals, and picking.
+  let thresholdOffset = config.field.x * thresholdScale;
+  let shiftedDistance = localSample.distance - thresholdOffset;
+  let shiftedStep = min(
+    localSample.step,
+    abs(shiftedDistance) * max(config.march.z, 0.001)
+  );
+  let shiftedLowerBound = max(
+    localSample.lowerBound - abs(thresholdOffset),
+    0.0
+  );
+
   return FieldSample(
-    localSample.distance * worldScale,
-    localSample.step * worldScale,
-    localSample.lowerBound * worldScale,
+    shiftedDistance * worldScale,
+    shiftedStep * worldScale,
+    shiftedLowerBound * worldScale,
     localSample.material,
     localSample.flags
   );
@@ -2803,6 +3106,192 @@ fn voxelDebugWire(
 }
 
 
+fn proceduralWave(
+  p: vec3<f32>,
+  frequency: f32,
+  contrast: f32,
+  phase: f32
+) -> vec3<f32> {
+  let phases = vec3<f32>(phase, phase + 2.0943951, phase + 4.1887902);
+  let wave = 0.5 + 0.5 * sin(p * frequency + phases);
+  let shaped = pow(
+    clamp(wave, vec3<f32>(0.0), vec3<f32>(1.0)),
+    vec3<f32>(max(contrast, 0.05))
+  );
+  // Return a multiplicative color factor centered broadly around 1.
+  return vec3<f32>(0.30) + shaped * 1.25;
+}
+
+fn materialSphereFunction(p: vec3<f32>) -> vec3<f32> {
+  let c = config.materialFunctionSphere;
+  let n = p / max(length(p), 1e-6);
+  let bands = proceduralWave(
+    n * max(c.x, 0.01),
+    3.14159265,
+    max(c.y, 0.05),
+    c.w
+  );
+  let axis = vec3<f32>(0.35) + abs(n) * 1.2;
+  return mix(bands, axis, clamp(c.z, 0.0, 1.0));
+}
+
+fn materialCubeFunction(p: vec3<f32>) -> vec3<f32> {
+  let c = config.materialFunctionCube;
+  let q = abs(p);
+  let face = q / max(max(q.x, max(q.y, q.z)), 1e-6);
+  let bands = proceduralWave(
+    p,
+    max(c.x, 0.01),
+    max(c.y, 0.05),
+    c.w
+  );
+  let edge = vec3<f32>(0.35) + pow(face, vec3<f32>(2.0)) * 1.25;
+  return mix(bands, edge, clamp(c.z, 0.0, 1.0));
+}
+
+fn materialBunnyFunction(p: vec3<f32>) -> vec3<f32> {
+  let c = config.materialFunctionBunny;
+  let detail = vec3<f32>(
+    sin((p.y + p.z) * max(c.x, 0.01) + c.w),
+    sin((p.z + p.x) * max(c.x, 0.01) + c.w + 2.1),
+    sin((p.x + p.y) * max(c.x, 0.01) + c.w + 4.2)
+  );
+  let shaped = pow(
+    clamp(0.5 + 0.5 * detail, vec3<f32>(0.0), vec3<f32>(1.0)),
+    vec3<f32>(max(c.z, 0.05))
+  );
+  let spatial = vec3<f32>(0.45) + abs(normalize(p + vec3<f32>(1e-5))) * c.y;
+  return mix(vec3<f32>(0.30) + shaped * 1.25, spatial, 0.35);
+}
+
+fn materialFractalFunction(p0: vec3<f32>) -> vec3<f32> {
+  let c = config.materialFunctionFractal;
+  let rawRotationPhase =
+    config.fractalRotationVelocity.xyz * config.time;
+  let tau = 6.283185307179586;
+  let rotationPhase =
+    rawRotationPhase - tau * round(rawRotationPhase / tau);
+  let rotation = rotateEulerXYZ(
+    config.fractalRotationScale.xyz,
+    rotationPhase
+  );
+  let rotationMatrix = rmat(rotation);
+  let scale = config.fractalRotationScale.w;
+  let translation =
+    config.fractalTranslationScale.xyz * config.fractalTranslationScale.w;
+  let iterations = clamp(config.fractalControl.x, 1u, 64u);
+  var p = p0;
+  var orbit = vec3<f32>(0.0);
+  for (var i = 0u; i < iterations; i = i + 1u) {
+    p = abs(p * rotationMatrix) * scale - translation;
+    orbit += abs(p) / f32(i + 1u);
+  }
+  // Mirrors the GLSL Sandbox 36680 idea: transformed fractal position/orbit
+  // directly drives material color instead of using a separate texture.
+  let source = mix(abs(p), orbit / f32(iterations), 0.55);
+  return proceduralWave(
+    source * max(c.x, 0.001),
+    max(c.y, 0.001),
+    max(c.z, 0.05),
+    c.w
+  );
+}
+
+fn materialFractalBFunction(p0: vec3<f32>) -> vec3<f32> {
+  let c = config.materialFunctionFractalB;
+  let scale = config.fractalBRotationA.w;
+  let translation =
+    config.fractalBTranslationScale.xyz * config.fractalBTranslationScale.w;
+  let qa = fractalBRotationQuaternion(config.fractalBRotationA.xyz);
+  let qb = fractalBAlignQuaternion(
+    qa,
+    fractalBRotationQuaternion(config.fractalBRotationB.xyz)
+  );
+  let qc = fractalBAlignQuaternion(
+    qa,
+    fractalBRotationQuaternion(config.fractalBRotationC.xyz)
+  );
+  let iterations = clamp(config.fractalBControl.x, 1u, 64u);
+  var p = p0;
+  var orbit = vec3<f32>(0.0);
+  var branches = vec3<f32>(0.0);
+  for (var i = 0u; i < iterations; i = i + 1u) {
+    let branch = fractalBBranchWeights(p);
+    branches += branch;
+    let blendedRotation = normalize(
+      qa * branch.x + qb * branch.y + qc * branch.z
+    );
+    p = abs(fractalBRotateByQuaternion(p, blendedRotation)) * scale - translation;
+    orbit += abs(p) / f32(i + 1u);
+  }
+  let orbitColor = proceduralWave(
+    mix(abs(p), orbit / f32(iterations), 0.55) * max(c.x, 0.001),
+    max(c.y, 0.001),
+    max(c.z, 0.05),
+    0.0
+  );
+  let branchColor =
+    vec3<f32>(0.30) +
+    (branches / f32(iterations)).zxy * 1.25;
+  return mix(orbitColor, branchColor, clamp(c.w, 0.0, 1.0));
+}
+
+fn materialAsteroidFunction(p0: vec3<f32>) -> vec3<f32> {
+  let c = config.materialFunctionAsteroid;
+  let rotation = rmat(config.asteroidRotationScale.xyz)
+    * config.asteroidRotationScale.w;
+  let positionOffset = config.asteroidPositionScale.xyz;
+  let positionScale = config.asteroidPositionScale.w;
+  let iterations = clamp(config.asteroidControl.x, 1u, 64u);
+  var p = p0;
+  var field = 0.0;
+  var fold = vec3<f32>(0.0);
+  var radius = 0.0;
+  for (var i = 0u; i < iterations; i = i + 1u) {
+    let weight = f32(i + 1u) / f32(iterations);
+    p = (p + positionOffset) * rotation;
+    p = p * pow(1.0 + weight, config.asteroidFoldWeight.y);
+    fold += vec3<f32>(tri0(p.z), tri0(p.y), tri0(p.x));
+    fold = fold * rotation;
+    radius =
+      tri0(tri0(tri0(fold.x) + fold.y) + fold.z)
+      * config.asteroidFoldWeight.x
+      * config.asteroidFoldWeight.z;
+    field += tri0(radius) * weight;
+    field *= config.asteroidField.x;
+  }
+  let radial = length(p0) * max(positionScale, 1e-5);
+  let strata = 0.5 + 0.5 * sin(
+    radial * max(c.x, 0.01) + field * max(c.y, 0.01)
+  );
+  let mineral = 0.5 + 0.5 * sin(
+    vec3<f32>(fold.x, fold.y, fold.z) * (4.0 + c.z * 24.0)
+  );
+  let strataColor = vec3<f32>(
+    0.45 + strata * 0.85,
+    0.38 + strata * 0.60,
+    0.30 + strata * 0.42
+  );
+  let mineralColor = vec3<f32>(0.25) + mineral * 1.15;
+  return mix(mineralColor, strataColor, clamp(c.w, 0.0, 1.0));
+}
+
+fn materialFunctionColor(worldPosition: vec3<f32>) -> vec3<f32> {
+  if (config.materialFunctionControl.x < 0.5) {
+    return vec3<f32>(1.0);
+  }
+  let p = sceneLocalPosition(worldPosition);
+  switch config.sourceControl.z {
+    case 0u: { return materialSphereFunction(p); }
+    case 1u: { return materialCubeFunction(p); }
+    case 2u: { return materialBunnyFunction(p); }
+    case 3u: { return materialFractalFunction(p); }
+    case 4u: { return materialFractalBFunction(p); }
+    case 5u: { return materialAsteroidFunction(p); }
+    default: { return vec3<f32>(1.0); }
+  }
+}
+
 fn hash31(p0: vec3<f32>) -> f32 {
   var p = fract(p0 * 0.1031);
   p = p + dot(p, p.yzx + vec3<f32>(33.33));
@@ -2812,24 +3301,50 @@ fn hash31(p0: vec3<f32>) -> f32 {
 fn starfield(ray: vec3<f32>) -> vec3<f32> {
   let strength = max(config.lightingExtra.w, 0.0);
   if (strength <= 0.0) { return vec3<f32>(0.0); }
-  let scale = 220.0;
-  let cell = floor(ray * scale);
-  let local = fract(ray * scale) - vec3<f32>(0.5);
+
+  let count = max(config.starControl.x, 0.0);
+  if (count <= 0.0) { return vec3<f32>(0.0); }
+  let size = max(config.starControl.y, 0.05);
+  let tau = 6.283185307179586;
+  let rawRotationPhase = config.starRotationVelocity.xyz * config.time;
+  let rotationPhase =
+    rawRotationPhase - tau * round(rawRotationPhase / tau);
+  let rotatedRay = sceneInverseRotate(ray, rotationPhase);
+  let cellScale = 190.0;
+  let cell = floor(rotatedRay * cellScale);
+  let local = fract(rotatedRay * cellScale) - vec3<f32>(0.5);
   let seed = hash31(cell);
   let seed2 = hash31(cell + vec3<f32>(17.0, 41.0, 73.0));
   let seed3 = hash31(cell + vec3<f32>(91.0, 13.0, 29.0));
-  let radius = mix(0.10, 0.28, seed2);
+  let seed4 = hash31(cell + vec3<f32>(47.0, 83.0, 11.0));
+
+  let rarity = pow(seed2, 4.0);
+  let radius = clamp(
+    mix(0.075, 0.34, rarity) * size,
+    0.035,
+    0.49
+  );
+  let exponent = mix(3.0, 11.0, seed3);
   let core = pow(
     clamp(1.0 - length(local) / max(radius, 1e-4), 0.0, 1.0),
-    mix(4.0, 9.0, seed3)
+    exponent
   );
-  let present = smoothstep(0.992, 0.9995, seed);
-  let tint = mix(
-    vec3<f32>(0.72, 0.82, 1.0),
-    vec3<f32>(1.0, 0.82, 0.62),
-    seed3
+  let densityWidth = clamp(0.010 * count, 0.0, 0.12);
+  let present = smoothstep(
+    1.0 - densityWidth,
+    0.9998,
+    seed
   );
-  return tint * present * core * strength * mix(0.55, 1.5, seed2);
+  let cool = vec3<f32>(0.58, 0.74, 1.0);
+  let neutral = vec3<f32>(1.0, 0.96, 0.88);
+  let warm = vec3<f32>(1.0, 0.62, 0.38);
+  let tint = select(
+    mix(cool, neutral, seed4 * 2.0),
+    mix(neutral, warm, (seed4 - 0.5) * 2.0),
+    seed4 >= 0.5
+  );
+  let brightness = mix(0.35, 2.6, pow(seed3, 5.0));
+  return tint * present * core * strength * brightness;
 }
 
 fn background(ray: vec3<f32>) -> vec3<f32> {
@@ -3048,35 +3563,58 @@ fn shade(
     voxelNormal(hit.position),
     voxelSurface
   );
-  let n = faceNormalToRay(surfaceNormal, ray);
+  // Keep the geometric field normal for lighting. Camera-facing normal
+  // flipping made the same surface change lighting/color as the camera crossed
+  // the tangent plane.
+  let n = normalize(surfaceNormal);
   let toLight = config.light.xyz - hit.position;
   let lightDistance = max(length(toLight), 1e-6);
   let l = toLight / lightDistance;
   let v = normalize(-ray);
   let h = normalize(v + l);
 
-  let NoV = abs(dot(n, v)) + 1e-5;
+  let NoV = clamp(dot(n, v), 0.0, 1.0) + 1e-5;
   let NoL = clamp(dot(n, l), 0.0, 1.0);
   let NoH = clamp(dot(n, h), 0.0, 1.0);
   let LoH = clamp(dot(l, h), 0.0, 1.0);
 
+  let materialColor = select(
+    config.paletteB.rgb,
+    config.voxelMaterial.rgb,
+    voxelSurface
+  );
   var baseColor = vec3<f32>(1.0);
   if (effectEnabled(EFFECT_ALBEDO)) {
-    baseColor =
-      config.paletteB.rgb * max(config.paletteB.a, 0.0);
+    baseColor = materialColor;
+  }
+  if (!voxelSurface && config.materialFunctionControl.x >= 0.5) {
+    let functionColor = materialFunctionColor(hit.position);
+    let weight = clamp(config.materialFunctionControl.y, 0.0, 1.0);
+    baseColor *= mix(vec3<f32>(1.0), functionColor, weight);
   }
 
-  let metallic = clamp(config.render.z, 0.0, 1.0);
-  let perceptualRoughness =
-    clamp(config.render.w, 0.045, 1.0);
+  let perceptualRoughness = clamp(
+    select(config.render.w, config.voxelShading.x, voxelSurface),
+    0.045,
+    1.0
+  );
   let roughness = perceptualRoughness * perceptualRoughness;
-  let f0 = mix(vec3<f32>(0.04), baseColor, metallic);
-  let diffuseColor = baseColor * (1.0 - metallic);
+  let refractiveIndex = max(
+    select(config.paletteB.a, config.voxelMaterial.a, voxelSurface),
+    1.0
+  );
+  let fresnel0 =
+    pow((refractiveIndex - 1.0) / (refractiveIndex + 1.0), 2.0);
+  let f0 = vec3<f32>(fresnel0);
+  let diffuseColor = baseColor;
 
   let D = D_GGX(NoH, roughness);
   let F = F_Schlick(LoH, f0);
   let V = V_SmithGGXCorrelated(NoV, NoL, roughness);
-  let Fr = (D * V) * F;
+  // Keep view-dependent material response as intensity, not hue. The old
+  // neutral-white dielectric lobe desaturated the chosen material color as the
+  // camera moved. Tinting the lobe with baseColor keeps albedo visually stable.
+  let Fr = baseColor * ((D * V) * F.x);
   let Fd = diffuseColor * (1.0 / PI);
 
   var shadow = 1.0;
@@ -3114,7 +3652,8 @@ fn shade(
   var ambientSpecular = vec3<f32>(0.0);
   if (effectEnabled(EFFECT_MATERIAL)) {
     ambientSpecular =
-      F_Schlick(NoV, f0)
+      baseColor
+      * F_Schlick(NoV, f0).x
       * config.atmosphere.x
       * config.ambientColor.rgb
       * 0.15;
@@ -3144,11 +3683,17 @@ fn shade(
       (curvature - lo) / max(hi - lo, 1e-8),
       0.0, 1.0
     );
+    let curvatureWeight = config.reserved.w;
     let edge = clamp(
-      normalized * max(config.reserved.w, 0.0),
+      normalized * abs(curvatureWeight),
       0.0, 1.0
     );
-    color = mix(color, vec3<f32>(1.0), edge);
+    let curvatureTarget = select(
+      vec3<f32>(0.0),
+      vec3<f32>(1.0),
+      curvatureWeight >= 0.0
+    );
+    color = mix(color, curvatureTarget, edge);
   }
 
   if (effectEnabled(EFFECT_HAZE)) {
@@ -3164,10 +3709,20 @@ fn shade(
   }
 
   if (effectEnabled(EFFECT_FIELD)) {
+    let fieldColor = select(
+      config.marchDifficulty.rgb,
+      config.voxelFieldColor.rgb,
+      voxelSurface
+    );
+    let fieldDensity = select(
+      config.marchDifficulty.w,
+      config.voxelShading.y,
+      voxelSurface
+    );
     color +=
-      config.marchDifficulty.rgb
+      fieldColor
       * effort
-      * max(config.marchDifficulty.w, 0.0);
+      * max(fieldDensity, 0.0);
   }
 
   if (effectEnabled(DIAGNOSTIC_DEPTH)) {
@@ -4484,6 +5039,35 @@ fn particleSurfaceAttraction(
   );
 }
 
+fn sphericalFibonacciHighp(i: u32, count: u32) -> vec3<f32> {
+  // Port of Fox-Unity Assets/Resources/Compute/Includes/
+  // spherical_fibonacci.cginc::spherical_fibonacci_highp.
+  //
+  // The original deliberately performs the multiplicative hash in uint
+  // arithmetic before conversion to float. Preserve that 32-bit wrap here.
+  let n = max(count - 1u, 1u);
+  let hashed = i * 2654435769u;
+  let wrappedDenominator = max(n * 0xffffffffu, 1u);
+  let phiGolden = 1.6180339887498948482;
+  let tau = 6.283185307179586;
+  let phaseInput =
+    f32(hashed) / f32(wrappedDenominator);
+  let phaseRemainder =
+    phaseInput - phiGolden * trunc(phaseInput / phiGolden);
+  let phi = tau * fract(phaseRemainder);
+  let zi =
+    1.0 -
+    (2.0 * f32(i) + phiGolden) / f32(n);
+  let safeZi = clamp(zi, -1.0, 1.0);
+  let sinTheta =
+    sqrt(max(1.0 - safeZi * safeZi, 0.0));
+  return vec3<f32>(
+    cos(phi) * sinTheta,
+    sin(phi) * sinTheta,
+    safeZi
+  );
+}
+
 @compute @workgroup_size(256)
 fn particleResetMain(@builtin(global_invocation_id) id: vec3<u32>) {
   let index = id.x;
@@ -4501,17 +5085,12 @@ fn particleResetMain(@builtin(global_invocation_id) id: vec3<u32>) {
   var velocity = vec3<f32>(0.0);
 
   if (initializationMode == 1u) {
-    let count = max(f32(particleConfig.control.x), 1.0);
-    let sample = f32(index) + 0.5;
-    let y = 1.0 - 2.0 * sample / count;
-    let radial = sqrt(max(1.0 - y * y, 0.0));
-    let goldenAngle = 2.39996322972865332;
-    let angle = goldenAngle * f32(index);
-    let direction = vec3<f32>(
-      cos(angle) * radial,
-      y,
-      sin(angle) * radial
-    );
+    // Unity used yzx swizzling for the spherical Fibonacci seed.
+    let direction =
+      sphericalFibonacciHighp(
+        index,
+        particleConfig.control.x + 1u
+      ).yzx;
     let shellRadius =
       min(min(extent.x, extent.y), extent.z) * 0.42;
     position = center + direction * shellRadius;

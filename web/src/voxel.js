@@ -808,6 +808,7 @@ export async function createVoxelSystem(
 
   let renderBindGroup = null;
   let rebuildRequested = true;
+  let hasEncoding = false;
   let sourceRevision = "";
   let statsPending = false;
   let statsBusy = false;
@@ -875,7 +876,8 @@ export async function createVoxelSystem(
     adaptiveWireframeXray = true,
     refineDepth = 2,
     encodeField = true,
-    encodeSplat = false
+    encodeSplat = false,
+    allowRebuild = true
   ) {
     if (traversalMode !== lastTraversalMode) {
       lastTraversalMode = traversalMode;
@@ -899,7 +901,7 @@ export async function createVoxelSystem(
       [!!refineEnabled, threshold, budget, deepBudget, depth].join("|");
     if (nextKey !== refinementKey) {
       refinementKey = nextKey;
-      rebuildRequested = true;
+      if (allowRebuild) rebuildRequested = true;
     }
     refinementEnabled = !!refineEnabled;
     refinementBudget = budget;
@@ -1206,6 +1208,7 @@ export async function createVoxelSystem(
     statsGeneration++;
     statsSnapshotNeeded = true;
     statsCurrent = false;
+    hasEncoding = true;
     rebuildRequested = false;
     return true;
   }
@@ -2164,6 +2167,61 @@ export async function createVoxelSystem(
     }
   }
 
+  function clearEncoding() {
+    const encoder = device.createCommandEncoder({
+      label: "Voxel Clear Encoding",
+    });
+    for (const buffer of [
+      pageTableBuffer,
+      brickCounterBuffer,
+      macroOccupancyBuffer,
+      directionalSkipBuffer,
+      refinedChildBuffer,
+      refinedNodeBuffer,
+      refinedWorklistBuffer,
+      refinedCounterBuffer,
+      refineScoreBuffer,
+      refineHistogramBuffer,
+      refineSelectionMetaBuffer,
+      refineDispatchArgsBuffer,
+      grandchildDispatchArgsBuffer,
+      grandchildLookupBuffer,
+      grandchildWorklistBuffer,
+      grandchildCounterBuffer,
+      grandchildScoreBuffer,
+      grandchildHistogramBuffer,
+      grandchildSelectionMetaBuffer,
+      deepDescriptorBuffer,
+      traversalStatsBuffer,
+    ]) {
+      encoder.clearBuffer(buffer);
+    }
+    device.queue.submit([encoder.finish()]);
+
+    rebuildRequested = false;
+    hasEncoding = false;
+    sourceRevision = "";
+    statsGeneration++;
+    statsSnapshotNeeded = false;
+    statsCurrent = true;
+    brickCount = 0;
+    refinedChildren = 0;
+    refinedParents = 0;
+    refinedCandidates = 0;
+    classifiedChildren = 0;
+    refinedGrandchildren = 0;
+    grandchildParents = 0;
+    grandchildCandidates = 0;
+    refinementAuditIssue = "";
+    grandchildAuditIssue = "";
+    refinementCutoffScore = 0;
+    refinementHigherCount = 0;
+    refinementCutoffQuota = 0;
+    grandchildCutoffScore = 0;
+    grandchildHigherCount = 0;
+    grandchildCutoffQuota = 0;
+  }
+
   function writeSculptState(
     cursor = null,
     cursorActive = false,
@@ -2249,6 +2307,7 @@ export async function createVoxelSystem(
     renderPipeline,
     get renderBindGroup() { return renderBindGroup; },
     get rebuildRequested() { return rebuildRequested; },
+    get hasEncoding() { return hasEncoding; },
     get statsSnapshotNeeded() { return statsSnapshotNeeded; },
     get statsCurrent() { return statsCurrent; },
     get brickCount() { return brickCount; },
@@ -2301,6 +2360,7 @@ export async function createVoxelSystem(
     writeConfig,
     setSourceRevision,
     requestRebuild,
+    clearEncoding,
     encodeRebuild,
     encodeStatsSnapshot,
     getTraversalPassDescriptor,

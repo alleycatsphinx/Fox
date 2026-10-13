@@ -455,7 +455,7 @@ export function createParticleSystem(
     );
     const capsuleTrigger = !!mouseInjection && !!mouseDown;
 
-    if (capsuleTrigger && !capsuleMouseWasDown) {
+    if (capsuleTrigger && (!capsuleMouseWasDown || !capsuleActive)) {
       const direction = normalized3(cameraForward);
       const expandedMin = [
         volumeMin[0] - safeCapsuleRadius,

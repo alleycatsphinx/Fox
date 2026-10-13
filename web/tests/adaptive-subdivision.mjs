@@ -133,7 +133,7 @@ assert.doesNotMatch(renderGroup, /binding: 13/);
 assert.match(renderGroup, /binding: 20/);
 assert.match(renderGroup, /binding: 25/);
 
-assert.ok(ui.includes("CONFIG_SCHEMA_VERSION = 34"));
+assert.ok(ui.includes("CONFIG_SCHEMA_VERSION = 39"));
 assert.ok(ui.includes("function migrateV20ToV21"));
 assert.ok(ui.includes("function migrateV21ToV22"));
 assert.ok(ui.includes("function migrateV22ToV23"));

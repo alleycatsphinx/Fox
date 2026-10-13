@@ -5,8 +5,18 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>🦊</title>
   <style>
+    :root {
+      --fox-ui-font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+    }
     html, body { width:100%; height:100%; margin:0; overflow:hidden; background:#000; color:#ddd; }
-    body { font:var(--fox-ui-font-size, 12px)/1.3 ui-monospace,SFMono-Regular,Menlo,monospace; }
+    body {
+      font-family:var(--fox-ui-font-family);
+      font-size:var(--fox-ui-font-size, 12px);
+      line-height:1.3;
+    }
+    button, input, select, textarea {
+      font-family:var(--fox-ui-font-family);
+    }
     canvas { width:100%; height:100%; display:block; }
     #hud-stack {
       position:fixed; right:12px; top:10px; display:flex;
@@ -29,16 +39,19 @@
     #controls .title { margin-bottom:6px; opacity:.8; letter-spacing:.08em; }
     #config-actions { display:flex; align-items:center; gap:6px; margin-bottom:7px; }
     #config-actions button { padding:3px 8px; border:1px solid rgb(255 255 255 / .18); border-radius:2px; background:rgb(20 20 20 / .8); color:#ddd; font:inherit; cursor:pointer; }
+    #config-actions button:disabled { opacity:.32; cursor:default; }
     #config-status { margin-left:auto; opacity:.6; font-size:11px; }
     #config-preset-spacer { width:5px; flex:0 0 5px; }
-    #camera-status {
-      position:fixed; left:50%; bottom:12px; transform:translateX(-50%);
+    #camera-status, #demo-preset-status {
+      position:fixed; left:50%; transform:translateX(-50%);
       z-index:18; margin:0; padding:5px 9px;
       border:1px solid rgb(255 255 255 / .12);
       background:rgb(0 0 0 / .48); backdrop-filter:blur(5px);
       font-weight:700; letter-spacing:.05em; pointer-events:none;
     }
-    #camera-status[hidden] { display:none; }
+    #camera-status { bottom:12px; }
+    #demo-preset-status { top:12px; }
+    #camera-status[hidden], #demo-preset-status[hidden] { display:none; }
     #stop-demo {
       position:fixed; right:12px; top:12px; z-index:40;
       padding:7px 11px; border:1px solid rgb(255 255 255 / .25);
@@ -50,6 +63,32 @@
     #controls summary { cursor:pointer; opacity:.9; padding:3px 0; font-weight:700; }
     #controls details.subgroup { margin-top:4px; margin-bottom:4px; padding-left:7px; border-left:1px solid rgb(255 255 255 / .08); border-top:0; }
     #controls details.subgroup > summary { opacity:.82; }
+    #controls details.config-category {
+      --fox-category-tint-rgb:220 220 220;
+      border-top-color:rgb(var(--fox-category-tint-rgb) / .38);
+      background:linear-gradient(
+        90deg,
+        rgb(var(--fox-category-tint-rgb) / .055),
+        transparent 72%
+      );
+    }
+    #controls details.config-category > summary {
+      color:rgb(var(--fox-category-tint-rgb) / .96);
+    }
+    #controls details.config-category details.subgroup {
+      border-left-color:rgb(var(--fox-category-tint-rgb) / .24);
+    }
+    #controls details.config-category details.subgroup > summary {
+      color:rgb(var(--fox-category-tint-rgb) / .84);
+    }
+    #controls details.config-category input,
+    #controls details.config-category select,
+    #controls details.config-category .action-control {
+      border-color:rgb(var(--fox-category-tint-rgb) / .22);
+    }
+    #controls details.config-category input[type="range"] {
+      accent-color:rgb(var(--fox-category-tint-rgb) / .9);
+    }
     #controls details > :not(summary) { margin-left:14px; }
     #controls .readonly { opacity:.55; }
     #controls label {
@@ -78,7 +117,11 @@
     #controls.collapsed #controls-body { display:none; }
     #controls-title { flex:0 0 auto; padding:7px 9px; opacity:.9; letter-spacing:.08em; cursor:move; display:flex; align-items:center; gap:5px; border-bottom:1px solid rgb(255 255 255 / .09); }
     #controls-toggle { width:18px; padding:0; border:0; background:transparent; color:#ddd; cursor:pointer; text-align:left; }
-    #controls-body { overflow:auto; min-height:0; padding:6px 18px 10px 9px; }
+    #controls-body {
+      flex:1 1 0; min-height:0; box-sizing:border-box;
+      overflow-x:hidden; overflow-y:auto; overscroll-behavior:contain;
+      scrollbar-gutter:stable; padding:6px 18px 28px 9px;
+    }
     #controls .control-row { display:grid; grid-template-columns:minmax(100px,1fr) minmax(210px,58%); gap:10px; align-items:center; margin:4px 0; }
     #controls details > .control-row,
     #controls details > details.subgroup,
@@ -116,41 +159,95 @@
     }
     #preset-header { display:flex; align-items:center; gap:8px; font-weight:700; letter-spacing:.08em; }
     #preset-header span { flex:1; }
-    #preset-close, #save-preset, .preset-entry {
+    #preset-close, #save-preset, .preset-entry, .preset-delete {
       border:1px solid rgb(255 255 255 / .18); border-radius:2px;
       background:rgb(28 28 28 / .95); color:#ddd; font:inherit; cursor:pointer;
     }
     #preset-close { width:26px; height:26px; padding:0; font-size:18px; line-height:1; }
     #save-preset { padding:7px 10px; text-align:left; }
     #preset-list { min-height:34px; overflow:auto; display:flex; flex-direction:column; gap:5px; }
-    .preset-entry { padding:7px 9px; display:flex; align-items:center; gap:8px; text-align:left; }
+    .preset-row { display:flex; align-items:stretch; gap:5px; }
+    .preset-entry { flex:1 1 auto; min-width:0; padding:7px 9px; display:flex; align-items:center; gap:8px; text-align:left; }
+    .preset-delete { flex:0 0 auto; padding:7px 9px; opacity:.75; }
+    .preset-delete:hover { opacity:1; }
     .preset-entry-name { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
     .preset-entry-meta { flex:0 0 auto; opacity:.55; font-size:10px; }
     .preset-empty { padding:10px 2px; opacity:.55; }
-    .particle-injection-pulse {
+    .particle-injection-pulse, .fluid-injection-hold {
       position:fixed; width:28px; height:28px; box-sizing:border-box;
       border:1px solid rgb(255 255 255 / .95); border-radius:50%;
       pointer-events:none; z-index:15; transform:translate(-50%,-50%) scale(.25);
+    }
+    .particle-injection-pulse {
       animation:particle-injection-pulse 420ms ease-out forwards;
+    }
+    .fluid-injection-hold {
+      animation:fluid-injection-hold 420ms ease-out forwards;
+    }
+    .fluid-injection-hold.release {
+      animation:none; opacity:0;
+      transform:translate(-50%,-50%) scale(2.45);
+      transition:opacity 160ms ease-out, transform 160ms ease-out;
     }
     @keyframes particle-injection-pulse {
       0% { opacity:1; transform:translate(-50%,-50%) scale(.25); }
       100% { opacity:0; transform:translate(-50%,-50%) scale(2.1); }
     }
+    @keyframes fluid-injection-hold {
+      0% { opacity:1; transform:translate(-50%,-50%) scale(.25); }
+      100% { opacity:.72; transform:translate(-50%,-50%) scale(2.1); }
+    }
+    #interaction-crosshair {
+      --crosshair-scale:1;
+      position:fixed; left:50%; top:50%; width:22px; height:22px;
+      transform:translate(-50%,-50%) scale(var(--crosshair-scale));
+      transform-origin:center; z-index:16; pointer-events:none;
+      opacity:.58; transition:transform 110ms ease-out, opacity 110ms ease-out;
+      filter:drop-shadow(0 0 2px rgb(0 0 0 / .8));
+    }
+    #interaction-crosshair[hidden] { display:none; }
+    #interaction-crosshair.hit { opacity:.95; }
+    #interaction-crosshair::before, #interaction-crosshair::after {
+      content:""; position:absolute; left:50%; top:50%;
+      background:rgb(255 255 255 / .95); transform:translate(-50%,-50%);
+    }
+    #interaction-crosshair::before { width:22px; height:1px; }
+    #interaction-crosshair::after { width:1px; height:22px; }
+    .move-to-indicator {
+      position:fixed; z-index:17; pointer-events:none;
+      width:52px; height:68px; color:#fff;
+      filter:drop-shadow(0 1px 2px #000);
+      transform:translate(-50%,-50%);
+      animation:move-to-indicator 700ms ease-out forwards;
+    }
+    .move-to-indicator svg {
+      width:100%; height:100%; display:block; overflow:visible;
+    }
+    .move-to-indicator path {
+      fill:none; stroke:currentColor; stroke-width:1.4;
+      stroke-linecap:round; stroke-linejoin:round;
+      vector-effect:non-scaling-stroke;
+    }
+    @keyframes move-to-indicator {
+      0% { opacity:1; transform:translate(-50%,-35%) scale(.8); }
+      100% { opacity:0; transform:translate(-50%,-180%) scale(1.2); }
+    }
     #error {
       position:fixed; inset:0; display:none; padding:24px; box-sizing:border-box;
       overflow:auto; z-index:1000; align-content:start; justify-content:start;
-      background:#080808; color:#eee; font:14px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;
+      background:#080808; color:#eee; font-family:var(--fox-ui-font-family); font-size:14px; line-height:1.5;
     }
   </style>
 </head>
 <body>
   <canvas id="view"></canvas>
+  <div id="interaction-crosshair" hidden aria-hidden="true"></div>
   <div id="hud-stack"><div id="hud"></div><div id="kernel-hud" hidden></div></div>
   <div id="controls">
     <div class="title">FOX CONFIGURATION</div>
+    <div id="demo-preset-status" hidden></div>
     <div id="camera-status" hidden>camera free</div>
-    <div id="config-actions"><button id="save-config">Save</button><button id="load-config">Load</button><span id="config-preset-spacer" aria-hidden="true"></span><button id="presets-config">Presets</button><button id="export-config">Export</button><span id="config-status">v24</span></div>
+    <div id="config-actions"><button id="save-config">Save</button><button id="load-config">Load</button><button id="undo-config" disabled>Undo</button><button id="redo-config" disabled>Redo</button><span id="config-preset-spacer" aria-hidden="true"></span><button id="presets-config">Presets</button><button id="export-config">Export</button><span id="config-status">v24</span></div>
     <details id="analysis">
       <summary>analysis</summary>
       <label><span>test</span><select id="analysis-test"><option value="traversal-bakeoff">Traversal bake-off</option><option value="subdivision-scaling">Subdivision scaling</option></select></label>
@@ -182,49 +279,54 @@
         error.style.overflowWrap = "anywhere";
         error.textContent = "Fox startup error\n\n" + message;
       };
+      const showRuntimeError = (message) => {
+        const error = document.querySelector("#error");
+        if (!error) return;
+        error.style.display = "block";
+        error.style.inset = "auto 12px 12px 12px";
+        error.style.maxHeight = "38vh";
+        error.style.padding = "12px 14px";
+        error.style.background = "rgb(8 8 8 / .94)";
+        error.style.border = "1px solid rgb(255 255 255 / .18)";
+        error.style.whiteSpace = "pre-wrap";
+        error.style.overflowWrap = "anywhere";
+        error.textContent = "Fox runtime error\n\n" + message;
+      };
       window.addEventListener("error", (event) => {
-        if (window.__foxReady) return;
-        showStartupError(
+        const message =
           (event.message || "Unknown JavaScript error") +
           (event.filename
             ? "\n" + event.filename +
               ":" + event.lineno + ":" + event.colno
-            : "")
-        );
+            : "");
+        if (window.__foxReady) {
+          showRuntimeError(message);
+          return;
+        }
+        showStartupError(message);
       });
       window.addEventListener("unhandledrejection", (event) => {
-        if (window.__foxReady) return;
         const reason = event.reason;
-        showStartupError(
+        const message =
           (reason && reason.message) ||
           (reason && reason.stack) ||
-          String(reason)
-        );
+          String(reason);
+        if (window.__foxReady) {
+          showRuntimeError(message);
+          return;
+        }
+        showStartupError(message);
       });
     })();
   </script>
-  <script src="./deployment-state.js?v=20261013-1"></script>
   <script>
     (() => {
-      const deploymentState = globalThis.__FOX_DEPLOYMENT_STATE__;
-      const seedId = deploymentState?.seedId ?? "";
+      const seedId = "fox-local-v34-20261012T000354454Z";
       const configKey = "fox.configuration";
-      const presetKey = "fox.configuration.presets";
       const seedKey = "fox.configuration.deploymentSeed";
       try {
-        if (
-          deploymentState &&
-          seedId &&
-          localStorage.getItem(seedKey) !== seedId
-        ) {
-          localStorage.setItem(
-            configKey,
-            JSON.stringify(deploymentState.currentConfig)
-          );
-          localStorage.setItem(
-            presetKey,
-            JSON.stringify(deploymentState.presetStore)
-          );
+        if (localStorage.getItem(seedKey) !== seedId) {
+          localStorage.setItem(configKey, JSON.stringify({"version":34,"savedAt":"2026-10-12T00:03:54.454Z","gpu":{"projection":{"maxIterations":256,"fovY":1.0471975511965976,"nearPlane":0.0001,"farPlane":40},"camera":{"position":[-0.3415279856030097,-0.00321808519033627,0.9635626773025995,0],"forward":[0.29815353234162206,0.08520989373090154,-0.9507069712390785,0]},"fractal":{"iterations":32,"rotationScale":[32.48,5.29,14.13,1.44],"rotationOfRotationVelocity":[0,0,0,0],"translationScale":[1.08,0.35,0.5,0.1]},"sceneTransform":{"translationScale":[0,0,0,1],"rotation":[0,0,0,0]},"march":{"hitEpsilon":1e-9,"normalEpsilon":1e-8,"safeStepMultiplier":1,"maxStepLength":32},"light":{"position":[2.98,12.66,-12.1],"intensity":2,"color":[1,0.95,0.82],"flareSize":0.008},"material":{"color":[1,1,1],"intensity":1.59,"metallic":0.1,"roughness":0.05},"ambient":{"intensity":0.184,"color":[1,1,1]},"levels":{"brightness":1,"contrast":1,"exposure":1,"gamma":1,"renderScale":0.75},"field":{"threshold":0.1,"hitSpread":0.5,"normalSpread":0.75,"shadowSpread":2,"density":1,"color":[1,1,1.3]},"haze":{"density":0.1,"color":[0.028,0.045,0.075]},"curvature":{"weight":0.17,"minimum":0,"maximum":1.541,"spread":6.74},"occlusion":{"ambientOcclusionStrength":0.7,"ambientOcclusionSpread":10},"navigation":{"collisionRadius":1e-7},"sky":{"stars":4,"fieldMultiplier":0.76},"diagnostic":{"multiplier":1,"minimum":0,"maximum":1}},"cpu":{"flipX":false,"flipY":false,"collisionEnabled":false,"sources":{"fieldRender":true,"fieldVoxelize":true},"motion":{"acceleration":8,"deceleration":10,"speed":0.1086419753086421},"effects":{"albedo":true,"diffuse":true,"material":true,"curvature":true,"ambientOcclusion":true,"shadows":true,"field":true,"haze":true,"sky":true,"lightFlare":true,"diagnosticDepth":false,"diagnosticPosition":false,"diagnosticNormal":false,"diagnosticCompute":false,"diagnosticReverse":false},"voxel":{"preview":true,"splitCompare":true,"wireframes":false,"cellWireframes":false,"cellSurfaceBand":0,"traversalMode":0,"refinementEnabled":true,"refinementThreshold":0,"refinementBudget":8192,"grandchildBudget":8192,"refinementDepth":1,"refinedParentWireframes":false,"childBrickWireframes":false,"adaptiveCellWireframes":true,"adaptiveWireframeXray":false,"tint":[1,1,1]},"particles":{"simulate":true,"render":true,"edges":true,"rain":true,"implicitCollision":true,"voxelCollision":true,"count":262144,"radius":0.002,"neighborRadius":0.015,"neighborCount":8,"gravity":-0.08,"damping":1.65,"restitution":0.3,"flow":0,"pointSize":0.1},"fluid":{"simulate":false,"render":false,"testRender":false,"mouseInjection":true,"implicitCollision":true,"voxelCollision":true,"wrapBounds":false,"laminarEnabled":false,"pressureIterations":16,"acousticSubsteps":4,"dtScale":1,"velocityDissipation":0.999,"dyeDissipation":1,"vorticity":0.005,"rayForce":1.5,"rayDye":3,"injectionRadius":1.5,"laminarStrength":0.2,"laminarDirection":[0,0,1],"laminarDye":0.025,"acousticDt":0.007,"acousticC2":64,"acousticDamp":0.09,"acousticNormK":1.49,"acousticAdvectBlend":1,"acousticVelocityDissipation":0.999,"acousticRayUGain":0,"acousticRayVGain":0.5,"acousticToFluidForce":0,"acousticToFluidDye":0,"collisionBounce":0.5,"collisionAbsorption":0.05,"collisionThickness":0.75,"visualizationMode":0,"densityGain":1,"acousticGain":1,"colorLow":[0.03,0.05,0.08],"colorDye":[0.75,0.9,1],"colorSpeed":[1,0.7,0.25],"colorAcousticU":[0.2,0.5,1],"colorAcousticV":[1,0.2,0.15],"colorPressureNegative":[0.15,0.35,1],"colorPressurePositive":[1,0.25,0.1],"colorVorticity":[0.9,0.2,1]},"splat":{"sourceUrl":"https://lumalabs.ai/capture/DB46A6D9-16C6-499C-A9DC-26EBA1254220","enabled":true,"voxelize":true,"depthOcclusion":true,"cullToEncoding":true,"opacity":1,"renderScale":1,"sortHz":30,"nearFadeDistance":0.05,"voxelIsoAlpha":0.2,"translation":[-0.010000229802286683,-0.1337,0.1],"rotation":[-0.461592653589793,-0.091592653589793,0],"scale":[0.1,-0.1,0.1]},"telemetryUi":true},"ui":{"panel":{"x":0.0025951245592700112,"y":0.007516616982028752,"width":0.2777777777777778,"height":0.9499937908554364,"collapsed":false},"fontSize":12,"sliderWidth":82}}));
           localStorage.setItem(seedKey, seedId);
         }
       } catch (error) {
@@ -232,6 +334,6 @@
       }
     })();
   </script>
-  <script type="module" src="./src/main.js?v=20261013-86"></script>
+  <script type="module" src="./src/main.js?v=20261013-99"></script>
 </body>
 </html>

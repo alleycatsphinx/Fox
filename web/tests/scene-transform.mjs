@@ -18,14 +18,22 @@ const mainHost = await readFile(
 // Changing the scene transform MUST NOT move/resize the voxel capture box.
 assert.match(voxelHost, /const origin = \[-0\.5, -0\.5, -0\.5\]/);
 assert.match(voxelHost, /const extent = 1\.0/);
-assert.match(shader, /let localPosition = sceneInverseRotate\(/);
-assert.match(shader, /localSample\.distance \* worldScale/);
-assert.match(shader, /localSample\.step \* worldScale/);
-assert.match(shader, /localSample\.lowerBound \* worldScale/);
+assert.match(shader, /fn sceneLocalPosition\(p: vec3<f32>\)/);
+assert.match(shader, /let localPosition = sceneLocalPosition\(p\)/);
+assert.match(shader, /shiftedDistance \* worldScale/);
+assert.match(shader, /shiftedStep \* worldScale/);
+assert.match(shader, /shiftedLowerBound \* worldScale/);
 assert.match(mainHost, /subgroup\("transform"/);
 assert.match(mainHost, /function migrateV15ToV16/);
 assert.match(mainHost, /\.\.\.state\.sceneTranslationScale/);
 assert.match(mainHost, /\.\.\.state\.sceneRotation/);
+assert.match(mainHost, /\.\.\.state\.sceneRotationVelocity/);
+assert.match(mainHost, /field\("x", "sceneRotationVelocity", 0/);
+assert.match(shader, /config\.sceneRotationVelocity\.xyz \* config\.time/);
+assert.match(shader, /animatedSceneRotation/);
+assert.match(shader, /let thresholdOffset = config\.field\.x \* thresholdScale/);
+assert.match(shader, /thresholdScale = pow\(/);
+assert.match(shader, /let shiftedDistance = localSample\.distance - thresholdOffset/);
 
 function rotateXYZ(v, a) {
   const [sx, cx] = [Math.sin(a[0]), Math.cos(a[0])];
@@ -54,15 +62,18 @@ function close(a, b, eps = 1e-11) {
 const state = createDefaultState();
 assert.deepEqual(state.sceneTranslationScale, [0, 0, 0, 1]);
 assert.deepEqual(state.sceneRotation, [0, 0, 0, 0]);
+assert.deepEqual(state.sceneRotationVelocity, [0, 0, 0, 0]);
 const unchanged = [0.13, -0.38, 0.47];
 inverseXYZ(unchanged, state.sceneRotation).forEach((n, i) => close(n, unchanged[i]));
 
 state.sceneTranslationScale = [0.14, -0.28, 0.32, 8];
 state.sceneRotation = [1.2, -0.7, 2.3, 0];
+state.sceneRotationVelocity = [0.1, -0.2, 0.3, 0];
 const packed = new Float32Array(packConfig(state));
-assert.equal(CONFIG_BYTES, 416);
+assert.equal(CONFIG_BYTES, 784);
 close(packed[(CONFIG.sceneTranslationScale >>> 2) + 3], 8);
 close(packed[CONFIG.sceneRotation >>> 2], Math.fround(1.2), 1e-7);
+close(packed[CONFIG.sceneRotationVelocity >>> 2], Math.fround(0.1), 1e-7);
 
 let seed = 0x9e3779b9;
 function rand() {

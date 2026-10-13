@@ -1,7 +1,7 @@
 const SPLAT_RECORD_BYTES = 32;
 const GPU_RECORD_FLOATS = 16;
 const GPU_RECORD_BYTES = GPU_RECORD_FLOATS * 4;
-const PROJECTED_RECORD_BYTES = 3 * 16;
+const PROJECTED_RECORD_BYTES = 4 * 16;
 const UNIFORM_BYTES = 11 * 16;
 const VOXEL_DIM = 128;
 const VOXEL_COUNT = VOXEL_DIM ** 3;
@@ -32,17 +32,51 @@ function orderedFloatBits(value) {
   return value >= 0 ? (u32 ^ 0x80000000) >>> 0 : (~u32) >>> 0;
 }
 
-function depthRangeForBounds(cameraPosition, cameraForward, boundsMin, boundsMax) {
+function rotateEulerPoint(p, r) {
+  const cx = Math.cos(r[0]), sx = Math.sin(r[0]);
+  const cy = Math.cos(r[1]), sy = Math.sin(r[1]);
+  const cz = Math.cos(r[2]), sz = Math.sin(r[2]);
+  const px = [
+    p[0],
+    cx * p[1] - sx * p[2],
+    sx * p[1] + cx * p[2],
+  ];
+  const py = [
+    cy * px[0] + sy * px[2],
+    px[1],
+    -sy * px[0] + cy * px[2],
+  ];
+  return [
+    cz * py[0] - sz * py[1],
+    sz * py[0] + cz * py[1],
+    py[2],
+  ];
+}
+
+function depthRangeForTransformedBounds(
+  cameraPosition,
+  cameraForward,
+  boundsMin,
+  boundsMax,
+  translation,
+  rotation,
+  scale
+) {
   let minDepth = Infinity;
   let maxDepth = -Infinity;
   for (let mask = 0; mask < 8; mask++) {
-    const x = (mask & 1) ? boundsMax[0] : boundsMin[0];
-    const y = (mask & 2) ? boundsMax[1] : boundsMin[1];
-    const z = (mask & 4) ? boundsMax[2] : boundsMin[2];
+    const source = [
+      (mask & 1) ? boundsMax[0] : boundsMin[0],
+      (mask & 2) ? boundsMax[1] : boundsMin[1],
+      (mask & 4) ? boundsMax[2] : boundsMin[2],
+    ];
+    const scaled = source.map((value, axis) => value * scale[axis]);
+    const rotated = rotateEulerPoint(scaled, rotation);
+    const world = rotated.map((value, axis) => value + translation[axis]);
     const depth =
-      (x - cameraPosition[0]) * cameraForward[0] +
-      (y - cameraPosition[1]) * cameraForward[1] +
-      (z - cameraPosition[2]) * cameraForward[2];
+      (world[0] - cameraPosition[0]) * cameraForward[0] +
+      (world[1] - cameraPosition[1]) * cameraForward[1] +
+      (world[2] - cameraPosition[2]) * cameraForward[2];
     minDepth = Math.min(minDepth, depth);
     maxDepth = Math.max(maxDepth, depth);
   }
@@ -591,7 +625,7 @@ function parseSplatBuffer(buffer) {
 
 export async function createGaussianSplatSystem(device, activeCameraBuffer) {
   const [shaderCode, compositeCode] = await Promise.all([
-    fetch("./src/shaders/splat.wgsl?v=20261011-29").then((response) => {
+    fetch("./src/shaders/splat.wgsl?v=20261013-30").then((response) => {
       if (!response.ok) throw new Error("splat.wgsl: " + response.status);
       return response.text();
     }),
@@ -1198,11 +1232,14 @@ export async function createGaussianSplatSystem(device, activeCameraBuffer) {
       ...boundsMax,
     ].map((value) => Math.round(value * 2000)).join("|");
 
-    const [depthMin, depthMax] = depthRangeForBounds(
+    const [depthMin, depthMax] = depthRangeForTransformedBounds(
       cameraPosition,
       cameraForward,
-      boundsMin,
-      boundsMax
+      sourceBoundsMin,
+      sourceBoundsMax,
+      translation,
+      rotation,
+      scale
     );
     sortWorker.postMessage({
       type: "sort",
@@ -1443,12 +1480,12 @@ export async function createGaussianSplatSystem(device, activeCameraBuffer) {
     updateFrame,
     encodeRender,
     encodeVoxelize,
-    setVoxelizeEnabled(enabled) {
+    setVoxelizeEnabled(enabled, invalidate = true) {
       const next = !!enabled;
       if (next === voxelSourceEnabled) return;
       voxelSourceEnabled = next;
       syncVoxelSourceFlag();
-      voxelDirty = true;
+      if (invalidate) voxelDirty = true;
     },
     requestVoxelize() { voxelDirty = true; },
     setFieldDepthView(view) {

@@ -82,3 +82,18 @@ const shaderSource = await readFile(
 );
 assert.match(shaderSource, /let rawRotationPhase/);
 assert.match(shaderSource, /rawRotationPhase - tau \* round\(rawRotationPhase \/ tau\)/);
+
+assert.match(shaderSource, /fn fractalBDistance/);
+assert.match(shaderSource, /fn fractalBBranchWeights/);
+assert.match(shaderSource, /let weights = exp\(direction \* sharpness\)/);
+assert.match(shaderSource, /fn fractalBRotationQuaternion/);
+assert.match(shaderSource, /fn fractalBAlignQuaternion/);
+assert.match(shaderSource, /fn fractalBRotateByQuaternion/);
+assert.match(shaderSource, /let blendedRotation = normalize\(/);
+assert.doesNotMatch(shaderSource, /\(p \* ma\) \* branch\.x/);
+assert.doesNotMatch(shaderSource, /region\.y >= region\.x/);
+assert.doesNotMatch(shaderSource, /region\.z >= region\.x/);
+assert.match(shaderSource, /fn bunnyDistance/);
+assert.match(shaderSource, /fn asteroidDistance/);
+assert.match(shaderSource, /switch config\.sourceControl\.z/);
+assert.match(shaderSource, /fieldCube/);

@@ -131,8 +131,10 @@ assert.match(main, /mouseDown: fluidPointer\.down/);
 assert.match(main, /cameraPosition: state\.cameraPosition/);
 assert.match(main, /cameraForward: particleInjectionDirection/);
 assert.match(main, /mouseInjection: cpuInput\.fluidMouseInjectionEnabled/);
-assert.match(main, /mouseX: cameraLocked \? 0 : fluidPointer\.x/);
-assert.match(main, /mouseY: cameraLocked \? 0 : fluidPointer\.y/);
+assert.match(main, /const pointerLocked = document\.pointerLockElement === canvas/);
+assert.match(main, /mouseX: pointerLocked \? 0 : fluidPointer\.x/);
+assert.match(main, /mouseY: pointerLocked \? 0 : fluidPointer\.y/);
+assert.doesNotMatch(main, /\bcameraLocked\b/);
 
 const fieldConfig = field.slice(
   field.indexOf("struct Config {"),
@@ -269,7 +271,7 @@ assert.doesNotMatch(render, /vec4<f32>\(2\.0, 2\.0, 1\.0, 1\.0\)/);
 assert.match(render, /if \(depth <= max\(config\.nearPlane, 1e-5\)\) \{\s*return particleHiddenClip\(\)/);
 
 assert.doesNotMatch(field, /fn particleSurfaceGradient[\s\S]*return normalize\(/);
-assert.match(main, /const edgeOpacity = particles\.fields\.find/);
+assert.match(main, /const edgeOpacity = particleRender\.fields\.find/);
 assert.match(main, /spec\.key === "particleEdgeOpacity"/);
 
 assert.match(main, /particleEdgeOpacity: 0\.22/);
@@ -340,10 +342,15 @@ assert.match(main, /particleInitializationMode: 0/);
 assert.match(main, /field\("initialization", "particleInitializationMode"/);
 assert.match(main, /\{ value: 0, label: "random" \}/);
 assert.match(main, /\{ value: 1, label: "sphere" \}/);
+assert.match(host, /capsuleTrigger && \(!capsuleMouseWasDown \|\| !capsuleActive\)/);
 assert.match(host, /let initializationModeValue = 0/);
 assert.match(host, /initializationModeValue << 4/);
 assert.match(field, /let initializationMode = \(particleConfig\.control\.w >> 4u\) & 1u/);
-assert.match(field, /let goldenAngle = 2\.39996322972865332/);
-assert.match(field, /let sample = f32\(index\) \+ 0\.5/);
+assert.match(field, /fn sphericalFibonacciHighp\(i: u32, count: u32\)/);
+assert.match(field, /i \* 2654435769u/);
+assert.match(field, /n \* 0xffffffffu/);
+assert.match(field, /particleConfig\.control\.x \+ 1u/);
+assert.match(field, /\)\.yzx/);
+assert.doesNotMatch(field, /let goldenAngle = 2\.39996322972865332/);
 assert.match(field, /let inward = particleSafeDirection\(center - position\)/);
 assert.match(field, /velocity = inward \* initialSpeed/);

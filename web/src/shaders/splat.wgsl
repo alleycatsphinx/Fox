@@ -30,6 +30,7 @@ struct ProjectedSplat {
   centerDepthVisible: vec4<f32>,
   basis: vec4<f32>,
   colorOpacity: vec4<f32>,
+  depthModel: vec4<f32>,
 };
 
 @group(0) @binding(6) var<storage, read_write> projectedWrite: array<ProjectedSplat>;
@@ -128,11 +129,13 @@ struct VertexOut {
   @location(0) local: vec2<f32>,
   @location(1) colorOpacity: vec4<f32>,
   @location(2) viewDepth: f32,
+  @location(3) depthCoefficients: vec2<f32>,
 };
 
 fn hiddenProjected() -> ProjectedSplat {
   return ProjectedSplat(
     vec4<f32>(0.0, 0.0, -1.0, 0.0),
+    vec4<f32>(0.0),
     vec4<f32>(0.0),
     vec4<f32>(0.0)
   );
@@ -233,6 +236,30 @@ fn projectMain(@builtin(global_invocation_id) id: vec3<u32>) {
 
   let basis0 = e0 * sqrt(l0);
   let basis1 = e1 * sqrt(l1);
+
+  // First-order conditional mean of Gaussian view depth given projected
+  // screen position. This uses the same linearized covariance as the ellipse,
+  // so field/splat occlusion varies across the billboard instead of treating
+  // the entire Gaussian as a flat plane at its center depth.
+  let depthAxis = vec3<f32>(
+    axisCamX.z,
+    axisCamY.z,
+    axisCamZ.z
+  );
+  let covDepthScreen = vec2<f32>(
+    dot(depthAxis, px),
+    dot(depthAxis, py)
+  );
+  let determinant = max(a * c - b * b, 1e-8);
+  let screenDepthGradient = vec2<f32>(
+    (covDepthScreen.x * c - covDepthScreen.y * b) / determinant,
+    (-covDepthScreen.x * b + covDepthScreen.y * a) / determinant
+  );
+  let depthCoefficients = vec2<f32>(
+    dot(screenDepthGradient, basis0),
+    dot(screenDepthGradient, basis1)
+  );
+
   let sourcePeakAlpha = clamp(
     s.centerOpacity.w * splatUniforms.resolutionFovOpacity.w,
     0.0,
@@ -280,7 +307,8 @@ fn projectMain(@builtin(global_invocation_id) id: vec3<u32>) {
   projectedWrite[id.x] = ProjectedSplat(
     vec4<f32>(centerPixel, viewCenter.z, supportRadius),
     vec4<f32>(basis0, basis1),
-    vec4<f32>(s.color.rgb, peakAlpha)
+    vec4<f32>(s.color.rgb, peakAlpha),
+    vec4<f32>(depthCoefficients, 0.0, 0.0)
   );
 }
 
@@ -297,6 +325,7 @@ fn vertexMain(
     out.local = vec2<f32>(0.0);
     out.colorOpacity = vec4<f32>(0.0);
     out.viewDepth = -1.0;
+    out.depthCoefficients = vec2<f32>(0.0);
     return out;
   }
 
@@ -327,12 +356,15 @@ fn vertexMain(
   out.local = local;
   out.colorOpacity = projected.colorOpacity;
   out.viewDepth = projected.centerDepthVisible.z;
+  out.depthCoefficients = projected.depthModel.xy;
   return out;
 }
 
 @fragment
 fn fragmentMain(in: VertexOut) -> @location(0) vec4<f32> {
-  if (in.viewDepth <= 0.0) { discard; }
+  let fragmentViewDepth =
+    in.viewDepth + dot(in.depthCoefficients, in.local);
+  if (fragmentViewDepth <= 0.0) { discard; }
 
   if (splatUniforms.translation.w > 0.5) {
     let splatSize = max(
@@ -351,8 +383,8 @@ fn fragmentMain(in: VertexOut) -> @location(0) vec4<f32> {
       vec2<i32>(depthDims) - vec2<i32>(1)
     );
     let fieldViewDepth = textureLoad(fieldDepthTexture, depthCoord, 0).x;
-    let depthTolerance = max(in.viewDepth * 0.0015, 2e-4);
-    if (in.viewDepth > fieldViewDepth + depthTolerance) { discard; }
+    let depthTolerance = max(fragmentViewDepth * 0.0015, 2e-4);
+    if (fragmentViewDepth > fieldViewDepth + depthTolerance) { discard; }
   }
 
   let r2 = dot(in.local, in.local);

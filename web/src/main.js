@@ -1,12 +1,12 @@
-import { CONFIG, CONFIG_BYTES, createDefaultState, packConfig } from "./config.js?v=20261009-17";
-import { createVoxelSystem } from "./voxel.js?v=20261012-37";
+import { CONFIG, CONFIG_BYTES, createDefaultState, packConfig } from "./config.js?v=20261013-22";
+import { createVoxelSystem } from "./voxel.js?v=20261013-40";
 import { createNavigationSystem } from "./navigation.js";
-import { createGaussianSplatSystem } from "./splat.js?v=20261012-53";
-import { createParticleSystem } from "./particles.js?v=20261012-68";
+import { createGaussianSplatSystem } from "./splat.js?v=20261013-55";
+import { createParticleSystem } from "./particles.js?v=20261013-69";
 import { createFluidSystem } from "./fluid.js?v=20261012-51";
 
-const CONFIG_SCHEMA_VERSION = 34;
-const FOX_BUILD_VERSION = 86;
+const CONFIG_SCHEMA_VERSION = 39;
+const FOX_BUILD_VERSION = 99;
 
 const canvas = document.querySelector("#view");
 const hud = document.querySelector("#hud");
@@ -15,6 +15,8 @@ const errorPanel = document.querySelector("#error");
 const controlFields = document.querySelector("#control-fields");
 const saveConfigButton = document.querySelector("#save-config");
 const loadConfigButton = document.querySelector("#load-config");
+const undoConfigButton = document.querySelector("#undo-config");
+const redoConfigButton = document.querySelector("#redo-config");
 const presetsConfigButton = document.querySelector("#presets-config");
 const exportConfigButton = document.querySelector("#export-config");
 const presetModal = document.querySelector("#preset-modal");
@@ -23,6 +25,8 @@ const savePresetButton = document.querySelector("#save-preset");
 const presetList = document.querySelector("#preset-list");
 const configStatus = document.querySelector("#config-status");
 const cameraStatus = document.querySelector("#camera-status");
+const demoPresetStatus = document.querySelector("#demo-preset-status");
+const interactionCrosshair = document.querySelector("#interaction-crosshair");
 const stopDemoButton = document.querySelector("#stop-demo");
 const analysisTest = document.querySelector("#analysis-test");
 const runAnalysisButton = document.querySelector("#run-analysis");
@@ -46,7 +50,7 @@ controlsTitle.append(controlsToggle, controlsTitleText);
 const controlsBody = document.createElement("div");
 controlsBody.id = "controls-body";
 controlsBody.append(configActions, controlFields);
-document.body.append(cameraStatus);
+document.body.append(cameraStatus, demoPresetStatus);
 analysisPanel.querySelector("summary").textContent = "tests";
 analysisPanel.classList.add("subgroup");
 controlsPanel.append(controlsBody);
@@ -124,7 +128,7 @@ const [
   refineSelectWGSL,
   refineSelectSubgroupWGSL,
 ] = await Promise.all([
-  fetch("./src/shaders/field.wgsl?v=20261012-72").then((r) => {
+  fetch("./src/shaders/field.wgsl?v=20261013-80").then((r) => {
     if (!r.ok) throw new Error("field.wgsl: " + r.status);
     return r.text();
   }),
@@ -132,7 +136,7 @@ const [
     if (!r.ok) throw new Error("present.wgsl: " + r.status);
     return r.text();
   }),
-  fetch("./src/shaders/particles.wgsl?v=20261012-67").then((r) => {
+  fetch("./src/shaders/particles.wgsl?v=20261013-71").then((r) => {
     if (!r.ok) throw new Error("particles.wgsl: " + r.status);
     return r.text();
   }),
@@ -140,7 +144,7 @@ const [
     if (!r.ok) throw new Error("fluid-sim.wgsl: " + r.status);
     return r.text();
   }),
-  fetch("./src/shaders/fluid-render.wgsl?v=20261012-65").then((r) => {
+  fetch("./src/shaders/fluid-render.wgsl?v=20261013-69").then((r) => {
     if (!r.ok) throw new Error("fluid-render.wgsl: " + r.status);
     return r.text();
   }),
@@ -421,6 +425,10 @@ const presentPipeline = device.createRenderPipeline({
 
 // GPU execution is data-driven from the beginning. New Fox systems append
 // descriptors here instead of adding bespoke top-level renderer control flow.
+let voxelEncodedThisFrame = false;
+let splatVoxelizedThisFrame = false;
+let splatVoxelStagePending = false;
+
 const systems = [
   {
     name: "navigation",
@@ -430,22 +438,34 @@ const systems = [
   {
     name: "splat-voxelize",
     kind: "custom",
-    enabled: () => splatSystem.voxelDirty,
-    encode: (encoder) => splatSystem.encodeVoxelize(encoder),
+    enabled: () =>
+      splatSystem.voxelDirty &&
+      splatSystem.voxelSourceEnabled &&
+      !splatVoxelStagePending,
+    encode: (encoder) => {
+      if (splatSystem.encodeVoxelize(encoder)) {
+        splatVoxelizedThisFrame = true;
+        splatVoxelStagePending = true;
+      }
+    },
   },
   {
     name: "voxelize",
     kind: "custom",
     enabled: () =>
-      (cpuInput.voxelPreviewEnabled || cpuInput.voxelWireframeEnabled ||
-       cpuInput.voxelCellWireframeEnabled ||
-       cpuInput.voxelRefinedParentWireframeEnabled ||
-       cpuInput.voxelChildBrickWireframeEnabled ||
-       cpuInput.voxelAdaptiveCellWireframeEnabled ||
-       cpuInput.fieldVoxelizeEnabled ||
-       cpuInput.splatVoxelizeEnabled) &&
-      voxelSystem.rebuildRequested,
-    encode: (encoder) => voxelSystem.encodeRebuild(encoder),
+      encodingSourceSelected() &&
+      voxelSystem.rebuildRequested &&
+      !splatVoxelizedThisFrame &&
+      (
+        !cpuInput.splatVoxelizeEnabled ||
+        splatVoxelStagePending
+      ),
+    encode: (encoder) => {
+      if (voxelSystem.encodeRebuild(encoder)) {
+        voxelEncodedThisFrame = true;
+        splatVoxelStagePending = false;
+      }
+    },
   },
   {
     name: "fluid-sim",
@@ -459,8 +479,7 @@ const systems = [
     kind: "custom",
     enabled: () =>
       cpuInput.particleSimEnabled ||
-      cpuInput.particleRenderEnabled ||
-      cpuInput.particleEdgesEnabled,
+      cpuInput.particleRenderEnabled,
     encode: (encoder) => particleSystem.encodeSimulation(encoder),
   },
   {
@@ -506,8 +525,7 @@ const systems = [
   {
     name: "particles-render",
     kind: "custom",
-    enabled: () =>
-      cpuInput.particleRenderEnabled || cpuInput.particleEdgesEnabled,
+    enabled: () => cpuInput.particleRenderEnabled,
     encode: (encoder) => particleSystem.encodeRender(encoder, fieldView),
   },
   {
@@ -592,12 +610,13 @@ const cpuInput = {
   voxelChildBrickWireframeEnabled: false,
   voxelAdaptiveCellWireframeEnabled: false,
   voxelAdaptiveWireframeXray: true,
+  encoderStreaming: false,
   sculptEnabled: false,
   sculptAdd: true,
   sculptRadius: 0.05,
   voxelWireframeTint: [1, 1, 1],
   fieldRenderEnabled: true,
-  fieldVoxelizeEnabled: true,
+  fieldVoxelizeEnabled: false,
   splatEnabled: false,
   splatVoxelizeEnabled: false,
   splatDepthOcclusionEnabled: true,
@@ -610,7 +629,8 @@ const cpuInput = {
   splatVoxelIsoAlpha: 0.2,
   splatTranslation: [0, 0, 0],
   splatRotation: [0, 0, 0],
-  splatScale: [1, 1, 1],
+  splatScale: 0.1,
+  splatFlipY: false,
   splatStatus: "drop .ply/.splat, Load File..., or enter a URL",
   particleSimEnabled: false,
   particleInitializationMode: 0,
@@ -694,6 +714,12 @@ const cpuInput = {
 
   uiFontSize: 12,
   uiSliderWidth: 82,
+  uiTintView: [0.38, 0.68, 1.0],
+  uiTintData: [0.38, 0.92, 0.64],
+  uiTintRendering: [1.0, 0.68, 0.30],
+  uiTintSimulation: [0.82, 0.48, 1.0],
+  uiTintDisplay: [0.30, 0.86, 0.96],
+  uiTintDiagnostics: [1.0, 0.40, 0.42],
 };
 
 const EFFECT_SHADOWS = 1;
@@ -1024,15 +1050,80 @@ const CONFIG_GROUPS = [
         field("color", "ambientColor", null, { color: true }),
       ], { open: true }),
       subgroup("material", [
-        field("intensity", "paletteB", 3, {
-          min: 0, max: 4, step: 0.01,
+        field("roughness", "render", 3, {
+          min: 0.045, max: 1, step: 0.005,
         }),
-        field("color", "paletteB", null, { color: true }),
-        subgroup("Function", []),
+        field("refractive index", "paletteB", 3, {
+          min: 1, max: 3, step: 0.01,
+        }),
+        field("base color", "paletteB", null, { color: true }),
+        subgroup("function", [
+          field("active", "materialFunctionControl", 0, {
+            boolean: true,
+          }),
+          field("weight", "materialFunctionControl", 1, {
+            min: 0, max: 1, step: 0.01,
+          }),
+          subgroup("coefficients", [
+            subgroup("sphere", [
+              field("frequency", "materialFunctionSphere", 0, { min: 0, max: 32, step: 0.01 }),
+              field("band strength", "materialFunctionSphere", 1, { min: 0.05, max: 8, step: 0.01 }),
+              field("axis mix", "materialFunctionSphere", 2, { min: 0, max: 1, step: 0.01 }),
+              field("phase", "materialFunctionSphere", 3, { step: 0.01 }),
+            ]),
+            subgroup("cube", [
+              field("frequency", "materialFunctionCube", 0, { min: 0, max: 32, step: 0.01 }),
+              field("edge strength", "materialFunctionCube", 1, { min: 0.05, max: 8, step: 0.01 }),
+              field("axis mix", "materialFunctionCube", 2, { min: 0, max: 1, step: 0.01 }),
+              field("phase", "materialFunctionCube", 3, { step: 0.01 }),
+            ]),
+            subgroup("bunny", [
+              field("frequency", "materialFunctionBunny", 0, { min: 0, max: 32, step: 0.01 }),
+              field("detail", "materialFunctionBunny", 1, { min: 0, max: 4, step: 0.01 }),
+              field("contrast", "materialFunctionBunny", 2, { min: 0.05, max: 8, step: 0.01 }),
+              field("phase", "materialFunctionBunny", 3, { step: 0.01 }),
+            ]),
+            subgroup("fractal", [
+              field("orbit scale", "materialFunctionFractal", 0, { min: 0.001, max: 32, step: 0.01 }),
+              field("frequency", "materialFunctionFractal", 1, { min: 0.001, max: 32, step: 0.01 }),
+              field("contrast", "materialFunctionFractal", 2, { min: 0.05, max: 8, step: 0.01 }),
+              field("phase", "materialFunctionFractal", 3, { step: 0.01 }),
+            ]),
+            subgroup("fractal b", [
+              field("orbit scale", "materialFunctionFractalB", 0, { min: 0.001, max: 32, step: 0.01 }),
+              field("frequency", "materialFunctionFractalB", 1, { min: 0.001, max: 32, step: 0.01 }),
+              field("contrast", "materialFunctionFractalB", 2, { min: 0.05, max: 8, step: 0.01 }),
+              field("branch mix", "materialFunctionFractalB", 3, { min: 0, max: 1, step: 0.01 }),
+            ]),
+            subgroup("asteroid", [
+              field("strata scale", "materialFunctionAsteroid", 0, { min: 0.01, max: 64, step: 0.01 }),
+              field("strata contrast", "materialFunctionAsteroid", 1, { min: 0.01, max: 16, step: 0.01 }),
+              field("mineral detail", "materialFunctionAsteroid", 2, { min: 0, max: 2, step: 0.01 }),
+              field("radial blend", "materialFunctionAsteroid", 3, { min: 0, max: 1, step: 0.01 }),
+            ]),
+          ]),
+        ]),
       ], { open: true }),
+      subgroup("voxels", [
+        subgroup("material", [
+          field("roughness", "voxelShading", 0, {
+            min: 0.045, max: 1, step: 0.005,
+          }),
+          field("refractive index", "voxelMaterial", 3, {
+            min: 1, max: 3, step: 0.01,
+          }),
+          field("base color", "voxelMaterial", null, { color: true }),
+        ]),
+        subgroup("field", [
+          field("density", "voxelShading", 1, {
+            min: 0, max: 20, step: 0.01,
+          }),
+          field("color", "voxelFieldColor", null, { color: true }),
+        ]),
+      ]),
       subgroup("curvature", [
         field("weight", "reserved", 3, {
-          min: 0, max: 4, step: 0.01,
+          min: -4, max: 4, step: 0.01,
         }),
         field("minimum", "lightingExtra", 0, {
           min: 0, max: 4, step: 0.001,
@@ -1074,8 +1165,19 @@ const CONFIG_GROUPS = [
           min: 0, max: 20, step: 0.01,
         }),
         field("stars", "lightingExtra", 3, {
-          min: 0, max: 4, step: 0.01,
+          min: 0, max: 8, step: 0.01,
         }),
+        field("star number", "starControl", 0, {
+          min: 0, max: 8, step: 0.01,
+        }),
+        field("star scale", "starControl", 1, {
+          min: 0.05, max: 6, step: 0.01,
+        }),
+        subgroup("rotation animation", [
+          field("x", "starRotationVelocity", 0, { step: 0.01 }),
+          field("y", "starRotationVelocity", 1, { step: 0.01 }),
+          field("z", "starRotationVelocity", 2, { step: 0.01 }),
+        ]),
       ], { open: true }),
       subgroup("diagnostic", [
         field("depth", "diagnosticDepthEnabled", null, {
@@ -1137,6 +1239,17 @@ const CONFIG_GROUPS = [
       }),
       ]),
       subgroup("implicit function", [
+        field("map", "implicitMap", null, {
+          integer: true,
+          choices: [
+            { value: 0, label: "sphere" },
+            { value: 1, label: "cube" },
+            { value: 2, label: "bunny" },
+            { value: 3, label: "fractal" },
+            { value: 4, label: "fractal b" },
+            { value: 5, label: "asteroid" },
+          ],
+        }),
         field("threshold", "field", 0, {
           min: -1, max: 1, step: 1e-6,
         }),
@@ -1149,36 +1262,93 @@ const CONFIG_GROUPS = [
             field("y", "sceneRotation", 1, { step: 0.01 }),
             field("z", "sceneRotation", 2, { step: 0.01 }),
           ]),
+          subgroup("rotation animation", [
+            field("x", "sceneRotationVelocity", 0, { step: 0.01 }),
+            field("y", "sceneRotationVelocity", 1, { step: 0.01 }),
+            field("z", "sceneRotationVelocity", 2, { step: 0.01 }),
+          ]),
           subgroup("translation", [
             field("x", "sceneTranslationScale", 0, { step: 0.01 }),
             field("y", "sceneTranslationScale", 1, { step: 0.01 }),
             field("z", "sceneTranslationScale", 2, { step: 0.01 }),
           ]),
         ]),
-        subgroup("fractal", [
-          field("iterations", "fractalIterations", null, {
-            min: 1, max: 64, step: 1, integer: true,
-          }),
-          field("scale", "fractalRotationScale", 3, { step: 0.01 }),
-          subgroup("rotation", [
-            field("x", "fractalRotationScale", 0, { step: 0.01 }),
-            field("y", "fractalRotationScale", 1, { step: 0.01 }),
-            field("z", "fractalRotationScale", 2, { step: 0.01 }),
-            subgroup("rotation of rotation", [
-              field("x", "fractalRotationVelocity", 0, { step: 0.01 }),
-              field("y", "fractalRotationVelocity", 1, { step: 0.01 }),
-              field("z", "fractalRotationVelocity", 2, { step: 0.01 }),
+        subgroup("coefficients", [
+          subgroup("fractal", [
+            field("iterations", "fractalIterations", null, {
+              min: 1, max: 64, step: 1, integer: true,
+            }),
+            field("scale", "fractalRotationScale", 3, { step: 0.01 }),
+            subgroup("rotation", [
+              field("x", "fractalRotationScale", 0, { step: 0.01 }),
+              field("y", "fractalRotationScale", 1, { step: 0.01 }),
+              field("z", "fractalRotationScale", 2, { step: 0.01 }),
+              subgroup("rotation animation", [
+                field("x", "fractalRotationVelocity", 0, { step: 0.01 }),
+                field("y", "fractalRotationVelocity", 1, { step: 0.01 }),
+                field("z", "fractalRotationVelocity", 2, { step: 0.01 }),
+              ]),
+            ]),
+            subgroup("translation", [
+              field("x", "fractalTranslationScale", 0, { step: 0.01 }),
+              field("y", "fractalTranslationScale", 1, { step: 0.01 }),
+              field("z", "fractalTranslationScale", 2, { step: 0.01 }),
+              field("multiplier", "fractalTranslationScale", 3, { step: 0.01 }),
+            ]),
+          ], { open: true }),
+          subgroup("fractal b", [
+            field("iterations", "fractalBIterations", null, {
+              min: 1, max: 64, step: 1, integer: true,
+            }),
+            field("scale", "fractalBRotationA", 3, { step: 0.01 }),
+            subgroup("branch a rotation", [
+              field("x", "fractalBRotationA", 0, { step: 0.01 }),
+              field("y", "fractalBRotationA", 1, { step: 0.01 }),
+              field("z", "fractalBRotationA", 2, { step: 0.01 }),
+            ]),
+            subgroup("branch b rotation", [
+              field("x", "fractalBRotationB", 0, { step: 0.01 }),
+              field("y", "fractalBRotationB", 1, { step: 0.01 }),
+              field("z", "fractalBRotationB", 2, { step: 0.01 }),
+            ]),
+            subgroup("branch c rotation", [
+              field("x", "fractalBRotationC", 0, { step: 0.01 }),
+              field("y", "fractalBRotationC", 1, { step: 0.01 }),
+              field("z", "fractalBRotationC", 2, { step: 0.01 }),
+            ]),
+            subgroup("translation", [
+              field("x", "fractalBTranslationScale", 0, { step: 0.01 }),
+              field("y", "fractalBTranslationScale", 1, { step: 0.01 }),
+              field("z", "fractalBTranslationScale", 2, { step: 0.01 }),
+              field("multiplier", "fractalBTranslationScale", 3, { step: 0.01 }),
             ]),
           ]),
-          subgroup("translation", [
-            field("x", "fractalTranslationScale", 0, { step: 0.01 }),
-            field("y", "fractalTranslationScale", 1, { step: 0.01 }),
-            field("z", "fractalTranslationScale", 2, { step: 0.01 }),
-            field("multiplier", "fractalTranslationScale", 3, {
-              step: 0.01,
+          subgroup("asteroid", [
+            field("iterations", "asteroidIterations", null, {
+              min: 1, max: 64, step: 1, integer: true,
             }),
+            subgroup("rotation", [
+              field("x", "asteroidRotationScale", 0, { step: 0.01 }),
+              field("y", "asteroidRotationScale", 1, { step: 0.01 }),
+              field("z", "asteroidRotationScale", 2, { step: 0.01 }),
+              field("scale", "asteroidRotationScale", 3, { step: 0.01 }),
+            ]),
+            subgroup("position", [
+              field("x", "asteroidPositionScale", 0, { step: 0.01 }),
+              field("y", "asteroidPositionScale", 1, { step: 0.01 }),
+              field("z", "asteroidPositionScale", 2, { step: 0.01 }),
+              field("scale", "asteroidPositionScale", 3, { step: 0.01 }),
+            ]),
+            field("fold scale", "asteroidFoldWeight", 0, { step: 0.001 }),
+            field("weight scale", "asteroidFoldWeight", 1, { step: 0.01 }),
+            field("radius scale", "asteroidFoldWeight", 2, { step: 0.01 }),
+            field("radius field scale", "asteroidFoldWeight", 3, { step: 0.001 }),
+            field("field scale", "asteroidField", 0, { step: 0.01 }),
+            field("amplitude", "asteroidField", 1, { step: 0.001 }),
+            field("mass offset", "asteroidField", 2, { step: 0.00001 }),
+            field("range blend", "asteroidField", 3, { step: 0.01 }),
           ]),
-        ], { open: true }),
+        ]),
       ]),
       subgroup("gaussian splat", [
         field("source url", "splatSourceUrl", null, {
@@ -1192,17 +1362,12 @@ const CONFIG_GROUPS = [
         field("voxel iso alpha", "splatVoxelIsoAlpha", null, {
           cpuOnly: true, min: 0.01, max: 0.95, step: 0.01,
         }),
-        subgroup("scale", [
-          field("x", "splatScale", 0, {
-            cpuOnly: true, min: -100, max: 100, step: 0.001,
-          }),
-          field("y", "splatScale", 1, {
-            cpuOnly: true, min: -100, max: 100, step: 0.001,
-          }),
-          field("z", "splatScale", 2, {
-            cpuOnly: true, min: -100, max: 100, step: 0.001,
-          }),
-        ]),
+        field("scale", "splatScale", null, {
+          cpuOnly: true, min: 0.0001, max: 100, step: 0.001,
+        }),
+        field("flip y axis", "splatFlipY", null, {
+          cpuOnly: true, boolean: true,
+        }),
         subgroup("translation", [
           field("x", "splatTranslation", 0, { cpuOnly: true, step: 0.001 }),
           field("y", "splatTranslation", 1, { cpuOnly: true, step: 0.001 }),
@@ -1471,7 +1636,7 @@ const CONFIG_GROUPS = [
         ],
       }),
       subgroup("sculpt", [
-        field("active", "sculptEnabled", null, {
+        field("enabled", "sculptEnabled", null, {
           cpuOnly: true, boolean: true,
         }),
         field("add (off = remove)", "sculptAdd", null, {
@@ -1503,6 +1668,26 @@ const CONFIG_GROUPS = [
       field("slider width", "uiSliderWidth", null, {
         cpuOnly: true, min: 48, max: 140, step: 1,
       }),
+      subgroup("tint", [
+        field("view", "uiTintView", null, {
+          cpuOnly: true, color: true,
+        }),
+        field("data", "uiTintData", null, {
+          cpuOnly: true, color: true,
+        }),
+        field("rendering", "uiTintRendering", null, {
+          cpuOnly: true, color: true,
+        }),
+        field("simulation", "uiTintSimulation", null, {
+          cpuOnly: true, color: true,
+        }),
+        field("display", "uiTintDisplay", null, {
+          cpuOnly: true, color: true,
+        }),
+        field("diagnostics", "uiTintDiagnostics", null, {
+          cpuOnly: true, color: true,
+        }),
+      ]),
       actionField(
         "dropdowns",
         "collapseAllDropdowns",
@@ -1558,16 +1743,59 @@ function restructureConfigGroups() {
         nestedConfigGroup(input),
         nestedConfigGroup(motion),
         nestedConfigGroup(position),
-        subgroup("demo mode", [
-          field("active", "demoModeEnabled", null, {
-            cpuOnly: true, boolean: true,
-          }),
-          field("duration coefficient (seconds)", "demoDurationSeconds", null, {
-            cpuOnly: true, min: 1, max: 120, step: 0.5,
-          }),
-        ]),
       ],
     });
+  }
+
+  const sourceData = configGroupNamed("source data");
+  const simulation = configGroupNamed("simulation");
+  let sourceRender = null;
+  if (sourceData && simulation) {
+    sourceRender = removeDirectSubgroup(sourceData.fields, "render");
+    if (sourceRender) {
+      sourceRender.name = "systems";
+      const fieldToggle = sourceRender.fields.find(
+        (spec) => !spec.subgroup && spec.key === "fieldRenderEnabled"
+      );
+      if (fieldToggle) fieldToggle.label = "distance field";
+    }
+
+    const particles = removeDirectSubgroup(sourceData.fields, "particles");
+    if (particles) simulation.fields.unshift(particles);
+  }
+
+  if (simulation) {
+    const particleSimulation = directSubgroup(
+      simulation.fields,
+      "particles"
+    );
+    const fluidSimulation = directSubgroup(
+      simulation.fields,
+      "fluid / acoustic"
+    );
+    let particleToggle = null;
+    let fluidToggle = null;
+    if (particleSimulation) {
+      const index = particleSimulation.fields.findIndex(
+        (spec) => !spec.subgroup && spec.key === "particleSimEnabled"
+      );
+      if (index >= 0) {
+        particleToggle = particleSimulation.fields.splice(index, 1)[0];
+        particleToggle.label = "particles";
+      }
+    }
+    if (fluidSimulation) {
+      const index = fluidSimulation.fields.findIndex(
+        (spec) => !spec.subgroup && spec.key === "fluidSimEnabled"
+      );
+      if (index >= 0) {
+        fluidToggle = fluidSimulation.fields.splice(index, 1)[0];
+        fluidToggle.label = "fluid";
+      }
+    }
+    simulation.fields.unshift(
+      ...[particleToggle, fluidToggle].filter(Boolean)
+    );
   }
 
   const rendering = configGroupNamed("rendering");
@@ -1575,43 +1803,35 @@ function restructureConfigGroups() {
     const scaleIndex = rendering.fields.findIndex((spec) =>
       !spec.subgroup && spec.key === "render" && spec.index === 0
     );
+    let resolution = null;
     if (scaleIndex >= 0) {
-      const scale = rendering.fields.splice(scaleIndex, 1)[0];
-      scale.label = "sub sample";
-      rendering.fields.unshift(scale);
+      resolution = rendering.fields.splice(scaleIndex, 1)[0];
+      resolution.label = "resolution";
     }
 
-    rendering.fields.splice(
-      Math.min(1, rendering.fields.length),
-      0,
-      subgroup("adaptive fps", [
-        field("enable", "adaptiveFpsEnabled", null, {
-          cpuOnly: true, boolean: true,
-        }),
-        field("target fps", "adaptiveFpsTarget", null, {
-          cpuOnly: true, min: 10, max: 240, step: 1, integer: true,
-        }),
-        field("minimum", "adaptiveFpsMinScale", null, {
-          cpuOnly: true, min: 0.1, max: 1, step: 0.01,
-        }),
-      ])
-    );
-
-    const particles = directSubgroup(rendering.fields, "particles");
-    if (particles) {
-      const edge = particles.fields.find(
+    const particleRender = directSubgroup(rendering.fields, "particles");
+    if (particleRender) {
+      const edge = particleRender.fields.find(
         (spec) => spec.key === "particleEdgesEnabled"
       );
-      const edgeOpacity = particles.fields.find(
+      const edgeOpacity = particleRender.fields.find(
         (spec) => spec.key === "particleEdgeOpacity"
       );
-      particles.fields = [
+      particleRender.fields = [
         ...(edge ? [edge] : []),
-        field("receive shadows", "particleShadowsEnabled", null, { cpuOnly: true, boolean: true }),
+        field("receive shadows", "particleShadowsEnabled", null, {
+          cpuOnly: true, boolean: true,
+        }),
         ...(edgeOpacity ? [edgeOpacity] : []),
-        field("motion smoothing", "particleVisualSmoothing", null, { cpuOnly: true, min: 0, max: 1, step: 0.01 }),
-        field("haze", "particleHaze", null, { cpuOnly: true, min: 0, max: 1, step: 0.01 }),
-        field("fluid tint", "particleFluidVisual", null, { cpuOnly: true, min: 0, max: 4, step: 0.01 }),
+        field("motion smoothing", "particleVisualSmoothing", null, {
+          cpuOnly: true, min: 0, max: 1, step: 0.01,
+        }),
+        field("haze", "particleHaze", null, {
+          cpuOnly: true, min: 0, max: 1, step: 0.01,
+        }),
+        field("fluid tint", "particleFluidVisual", null, {
+          cpuOnly: true, min: 0, max: 4, step: 0.01,
+        }),
         field("mode", "particleRenderMode", null, {
           cpuOnly: true,
           integer: true,
@@ -1654,42 +1874,110 @@ function restructureConfigGroups() {
         fields: [renderDiagnostics],
       });
     }
-  }
 
-  const sourceData = configGroupNamed("source data");
-  const simulation = configGroupNamed("simulation");
-  if (sourceData && simulation) {
-    const sourceRender = removeDirectSubgroup(sourceData.fields, "render");
+    const distanceFieldRender =
+      removeDirectSubgroup(rendering.fields, "sphere trace");
+    if (distanceFieldRender) distanceFieldRender.name = "distance field";
+    const splatRender =
+      removeDirectSubgroup(rendering.fields, "gaussian splat");
+    const particlesRender =
+      removeDirectSubgroup(rendering.fields, "particles");
+    const fluidRender =
+      removeDirectSubgroup(rendering.fields, "fluid");
+    const levels = removeDirectSubgroup(rendering.fields, "levels");
+    const shading = removeDirectSubgroup(rendering.fields, "shading");
+
+    const adaptiveFps = subgroup("adaptive fps", [
+      field("enable", "adaptiveFpsEnabled", null, {
+        cpuOnly: true, boolean: true,
+      }),
+      field("target fps", "adaptiveFpsTarget", null, {
+        cpuOnly: true, min: 10, max: 240, step: 1, integer: true,
+      }),
+      field("minimum", "adaptiveFpsMinScale", null, {
+        cpuOnly: true, min: 0.1, max: 1, step: 0.01,
+      }),
+    ]);
+
+    let systemToggles = [];
     if (sourceRender) {
-      sourceRender.name = "systems";
-      const rendering = configGroupNamed("rendering");
-      if (rendering) {
-        const insertAt = Math.min(2, rendering.fields.length);
-        rendering.fields.splice(insertAt, 0, sourceRender);
-      }
+      sourceRender.fields.push(
+        ...[
+          distanceFieldRender,
+          splatRender,
+          particlesRender,
+          fluidRender,
+        ].filter(Boolean)
+      );
+      systemToggles = sourceRender.fields.filter((spec) => !spec.subgroup);
+      sourceRender.fields = sourceRender.fields.filter((spec) => spec.subgroup);
     }
 
-    const particles = removeDirectSubgroup(sourceData.fields, "particles");
-    if (particles) {
-      simulation.fields.unshift(particles);
-    }
+    const leftovers = [...rendering.fields];
+    rendering.fields = [
+      ...systemToggles,
+      ...(resolution ? [resolution] : []),
+      ...(sourceRender ? [sourceRender] : []),
+      ...(levels ? [levels] : []),
+      ...(shading ? [shading] : []),
+      adaptiveFps,
+      ...leftovers,
+    ];
   }
 
-  const encoder = configGroupNamed("encoder");
+  const encoder = removeConfigGroup("encoder");
   const sourceDataAfterMoves = configGroupNamed("source data");
+  let encodingSourceFields = [];
   if (encoder && sourceDataAfterMoves) {
     const sourceEncode = removeDirectSubgroup(
       sourceDataAfterMoves.fields,
       "encode"
     );
     if (sourceEncode) {
-      sourceEncode.name = "sources";
-      encoder.fields.unshift(sourceEncode);
+      encodingSourceFields = sourceEncode.fields;
+      const fieldToggle = encodingSourceFields.find(
+        (spec) => !spec.subgroup && spec.key === "fieldVoxelizeEnabled"
+      );
+      const splatToggle = encodingSourceFields.find(
+        (spec) => !spec.subgroup && spec.key === "splatVoxelizeEnabled"
+      );
+      if (fieldToggle) fieldToggle.label = "distance field";
+      if (splatToggle) splatToggle.label = "gaussian splat";
     }
-  }
-  if (encoder) encoder.name = "encoding";
 
-  const telemetry = configGroupNamed("display") ?? configGroupNamed("telemetry");
+    const implicitFunction = directSubgroup(
+      sourceDataAfterMoves.fields,
+      "implicit function"
+    );
+    if (implicitFunction) implicitFunction.name = "distance field";
+  }
+
+  if (sourceDataAfterMoves) sourceDataAfterMoves.name = "data";
+  if (encoder && sourceDataAfterMoves) {
+    encoder.name = "encoding";
+    const sculpt = removeDirectSubgroup(encoder.fields, "sculpt");
+    const adaptiveSubdivision = removeDirectSubgroup(
+      encoder.fields,
+      "adaptive subdivision"
+    );
+    encoder.fields = [
+      ...(sculpt ? [sculpt] : []),
+      ...(adaptiveSubdivision ? [adaptiveSubdivision] : []),
+      ...encoder.fields,
+    ];
+    sourceDataAfterMoves.fields.unshift(
+      ...encodingSourceFields,
+      actionField("clear", "clearEncoding", "Clear"),
+      field("streaming", "encoderStreaming", null, {
+        cpuOnly: true, boolean: true,
+      }),
+      nestedConfigGroup(encoder)
+    );
+  }
+
+  const ui = removeConfigGroup("ui");
+  const telemetry =
+    configGroupNamed("display") ?? configGroupNamed("telemetry");
   if (telemetry) {
     telemetry.name = "display";
     const toggle = telemetry.fields.find(
@@ -1699,9 +1987,35 @@ function restructureConfigGroups() {
     telemetry.fields.push(
       field("kernels", "kernelsUiEnabled", null, {
         cpuOnly: true, boolean: true,
-      })
+      }),
+      subgroup("preset demo", [
+        actionField("start", "startPresetDemo", "Start preset demo"),
+        field("active", "demoModeEnabled", null, {
+          cpuOnly: true, boolean: true,
+        }),
+        field(
+          "duration coefficient (seconds)",
+          "demoDurationSeconds",
+          null,
+          { cpuOnly: true, min: 1, max: 120, step: 0.5 }
+        ),
+      ]),
+      ...(ui ? [nestedConfigGroup(ui)] : [])
     );
   }
+
+  const order = [
+    "view",
+    "data",
+    "rendering",
+    "simulation",
+    "display",
+    "diagnostics",
+  ];
+  const rank = new Map(order.map((name, index) => [name, index]));
+  CONFIG_GROUPS.sort((a, b) =>
+    (rank.get(a.name) ?? 999) - (rank.get(b.name) ?? 999)
+  );
 }
 
 restructureConfigGroups();
@@ -1717,36 +2031,35 @@ function getSpecValue(spec) {
   return spec.index == null ? value : value[spec.index];
 }
 
-function fitSplatToVoxelVolume() {
+function splatModelScale() {
+  const scale = Math.min(
+    Math.max(Number(cpuInput.splatScale) || 0.1, 0.0001),
+    100
+  );
+  return [scale, cpuInput.splatFlipY ? -scale : scale, scale];
+}
+
+function initializeSplatTransform() {
   if (!splatSystem.count) return;
   const source = splatSystem.sourceBounds;
   const sourceCenter = source.min.map(
     (value, axis) => (value + source.max[axis]) * 0.5
-  );
-  const sourceExtent = source.max.map(
-    (value, axis) => Math.max(value - source.min[axis], 1e-9)
   );
   const targetMin = voxelSystem.volumeMin;
   const targetMax = voxelSystem.volumeMax;
   const targetCenter = targetMin.map(
     (value, axis) => (value + targetMax[axis]) * 0.5
   );
-  const targetExtent = targetMax.map(
-    (value, axis) => Math.max(value - targetMin[axis], 1e-9)
-  );
 
-  const uniformScale =
-    Math.min(...targetExtent) * 0.90 / Math.max(...sourceExtent);
-  const fittedScale = Math.min(Math.max(uniformScale, 0.0001), 100);
-  cpuInput.splatScale[0] = fittedScale;
-  cpuInput.splatScale[1] = fittedScale;
-  cpuInput.splatScale[2] = fittedScale;
+  cpuInput.splatScale = 0.1;
+  cpuInput.splatFlipY = false;
   cpuInput.splatRotation[0] = 0;
   cpuInput.splatRotation[1] = 0;
   cpuInput.splatRotation[2] = 0;
+  const scale = splatModelScale();
   for (let axis = 0; axis < 3; axis++) {
     cpuInput.splatTranslation[axis] =
-      targetCenter[axis] - sourceCenter[axis] * cpuInput.splatScale[axis];
+      targetCenter[axis] - sourceCenter[axis] * scale[axis];
   }
 }
 
@@ -1755,7 +2068,7 @@ function completeInteractiveSplatLoad(count, sourceLabel, sourceKind) {
     ? count.toLocaleString() + " splats / " + sourceKind
     : "empty / " + sourceKind;
   cpuInput.splatEnabled = count > 0;
-  if (count) fitSplatToVoxelVolume();
+  if (count) initializeSplatTransform();
   if (cpuInput.splatVoxelizeEnabled) {
     splatSystem.requestVoxelize();
     voxelSystem.requestRebuild();
@@ -1822,6 +2135,31 @@ splatFilePicker.addEventListener("change", () => {
   if (file) void loadLocalSplatFile(file);
 });
 
+function encodingSourceSelected() {
+  return (
+    cpuInput.fieldVoxelizeEnabled ||
+    cpuInput.splatVoxelizeEnabled
+  );
+}
+
+function requestEncodingBlit() {
+  splatSystem.setVoxelizeEnabled(cpuInput.splatVoxelizeEnabled);
+  if (cpuInput.splatVoxelizeEnabled) {
+    splatSystem.requestVoxelize();
+  }
+  voxelSystem.requestRebuild();
+}
+
+function clearEncoding() {
+  cpuInput.fieldVoxelizeEnabled = false;
+  cpuInput.splatVoxelizeEnabled = false;
+  splatSystem.setVoxelizeEnabled(false, false);
+  splatVoxelStagePending = false;
+  splatVoxelizedThisFrame = false;
+  voxelSystem.clearEncoding();
+  refreshControls();
+}
+
 function runControlAction(action) {
   if (action === "loadSplatUrl") {
     void loadSplatUrlFromControls();
@@ -1829,6 +2167,10 @@ function runControlAction(action) {
   }
   if (action === "loadSplatFile") {
     splatFilePicker.click();
+    return;
+  }
+  if (action === "clearEncoding") {
+    clearEncoding();
     return;
   }
   if (action === "resetParticles") {
@@ -1839,8 +2181,43 @@ function runControlAction(action) {
     fluidSystem.requestReset();
     return;
   }
+  if (action === "startPresetDemo") {
+    cpuInput.demoModeEnabled = true;
+    if (!demoRunning) startDemoMode(performance.now());
+    refreshControls();
+    return;
+  }
   if (action === "collapseAllDropdowns") {
     collapseAllConfigDropdowns();
+  }
+}
+
+const UI_CATEGORY_TINT_KEYS = Object.freeze({
+  view: "uiTintView",
+  data: "uiTintData",
+  rendering: "uiTintRendering",
+  simulation: "uiTintSimulation",
+  display: "uiTintDisplay",
+  diagnostics: "uiTintDiagnostics",
+});
+
+function uiTintRgbCss(value) {
+  const rgb = Array.isArray(value) ? value : [1, 1, 1];
+  return rgb.slice(0, 3).map((component) =>
+    Math.round(Math.min(Math.max(Number(component) || 0, 0), 1) * 255)
+  ).join(" ");
+}
+
+function applyUiCategoryTints() {
+  for (const details of controlFields.querySelectorAll(
+    "details[data-config-category]"
+  )) {
+    const key = UI_CATEGORY_TINT_KEYS[details.dataset.configCategory];
+    if (!key) continue;
+    details.style.setProperty(
+      "--fox-category-tint-rgb",
+      uiTintRgbCss(cpuInput[key])
+    );
   }
 }
 
@@ -1853,11 +2230,13 @@ function applyUiPreferences() {
     "--fox-slider-width",
     Math.min(Math.max(cpuInput.uiSliderWidth, 48), 140) + "px"
   );
+  applyUiCategoryTints();
 }
 
 let demoRunning = false;
 let demoPresetIds = [];
 let demoPresetIndex = 0;
+let demoActivePresetId = null;
 let demoNextAt = 0;
 
 function collapseControlsForDemo() {
@@ -1871,13 +2250,22 @@ function collapseControlsForDemo() {
 }
 
 function loadDemoPreset(id) {
+  const preset = readPresetStore().find((candidate) => candidate.id === id);
+  if (!preset) return false;
+
   const panelLayout = panelGeometrySnapshot();
   const durationSeconds = cpuInput.demoDurationSeconds;
-  const loaded = loadPreset(id);
+  const loaded = loadPreset(id, { recordHistory: false });
   cpuInput.demoModeEnabled = true;
   cpuInput.demoDurationSeconds = durationSeconds;
   applyPanelGeometry(panelLayout);
   refreshControls();
+
+  if (loaded) {
+    demoActivePresetId = id;
+    demoPresetStatus.textContent = preset.name;
+    demoPresetStatus.hidden = false;
+  }
   return loaded;
 }
 
@@ -1905,8 +2293,11 @@ function stopDemoMode() {
   demoRunning = false;
   demoPresetIds = [];
   demoPresetIndex = 0;
+  demoActivePresetId = null;
   demoNextAt = 0;
   stopDemoButton.hidden = true;
+  demoPresetStatus.hidden = true;
+  demoPresetStatus.textContent = "";
 }
 
 function updateDemoMode(now) {
@@ -1933,7 +2324,92 @@ stopDemoButton.addEventListener("click", () => {
 });
 
 
+const CONFIG_HISTORY_LIMIT = 128;
+const configUndoStack = [];
+const configRedoStack = [];
+let configHistoryApplying = false;
+let configHistoryLastToken = "";
+let configHistoryLastAt = -Infinity;
+
+function configValuesEqual(a, b) {
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) {
+      return false;
+    }
+    return a.every((value, index) => Object.is(value, b[index]));
+  }
+  return Object.is(a, b);
+}
+
+function refreshConfigHistoryButtons() {
+  undoConfigButton.disabled = configUndoStack.length === 0;
+  redoConfigButton.disabled = configRedoStack.length === 0;
+  undoConfigButton.title =
+    "Undo (" + configUndoStack.length + "/" + CONFIG_HISTORY_LIMIT + ")";
+  redoConfigButton.title =
+    "Redo (" + configRedoStack.length + "/" + CONFIG_HISTORY_LIMIT + ")";
+}
+
+function recordConfigHistory(token = "", coalesce = false) {
+  if (configHistoryApplying) return;
+  const now = performance.now();
+  const coalesced =
+    coalesce &&
+    token === configHistoryLastToken &&
+    now - configHistoryLastAt < 350;
+
+  if (!coalesced) {
+    configUndoStack.push(configSnapshot());
+    if (configUndoStack.length > CONFIG_HISTORY_LIMIT) {
+      configUndoStack.shift();
+    }
+    configRedoStack.length = 0;
+  }
+  configHistoryLastToken = token;
+  configHistoryLastAt = now;
+  refreshConfigHistoryButtons();
+}
+
+function applyConfigHistory(snapshot, label) {
+  configHistoryApplying = true;
+  try {
+    applyConfig(snapshot, { reloadSplat: false });
+    setConfigStatus(label);
+  } finally {
+    configHistoryApplying = false;
+    configHistoryLastToken = "";
+    configHistoryLastAt = -Infinity;
+    refreshConfigHistoryButtons();
+  }
+}
+
+function undoConfig() {
+  const snapshot = configUndoStack.pop();
+  if (!snapshot) return false;
+  configRedoStack.push(configSnapshot());
+  if (configRedoStack.length > CONFIG_HISTORY_LIMIT) configRedoStack.shift();
+  applyConfigHistory(snapshot, "undo");
+  return true;
+}
+
+function redoConfig() {
+  const snapshot = configRedoStack.pop();
+  if (!snapshot) return false;
+  configUndoStack.push(configSnapshot());
+  if (configUndoStack.length > CONFIG_HISTORY_LIMIT) configUndoStack.shift();
+  applyConfigHistory(snapshot, "redo");
+  return true;
+}
+
 function setSpecValue(spec, next) {
+  const current = getSpecValue(spec);
+  if (configValuesEqual(current, next)) return;
+  recordConfigHistory(
+    (spec.cpuOnly ? "cpu:" : "gpu:") +
+      spec.key + ":" + (spec.index ?? ""),
+    !spec.boolean && !spec.choices && !spec.text
+  );
+
   if (spec.cpuOnly) {
     if (spec.index == null) cpuInput[spec.key] = next;
     else cpuInput[spec.key][spec.index] = next;
@@ -1950,9 +2426,12 @@ function setSpecValue(spec, next) {
     if (spec.key === "adaptiveFpsEnabled") {
       adaptiveRenderScale = null;
     }
-    if (spec.key === "uiFontSize" || spec.key === "uiSliderWidth") {
-
-applyUiPreferences();
+    if (
+      spec.key === "uiFontSize" ||
+      spec.key === "uiSliderWidth" ||
+      spec.key.startsWith("uiTint")
+    ) {
+      applyUiPreferences();
     }
 
     if (
@@ -1966,15 +2445,28 @@ applyUiPreferences();
       cpuInput.splatStatus = next
         ? "ready to load URL"
         : "drop .splat/.ply, enter a URL, or choose a file";
+    } else if (spec.key === "encoderStreaming") {
+      if (encodingSourceSelected()) requestEncodingBlit();
     } else if (spec.key === "fieldVoxelizeEnabled") {
-      voxelSystem.requestRebuild();
+      if (
+        next ||
+        (cpuInput.encoderStreaming && encodingSourceSelected())
+      ) {
+        requestEncodingBlit();
+      }
     } else if (spec.key === "splatVoxelizeEnabled") {
       splatSystem.setVoxelizeEnabled(next);
-      voxelSystem.requestRebuild();
+      if (
+        next ||
+        (cpuInput.encoderStreaming && encodingSourceSelected())
+      ) {
+        requestEncodingBlit();
+      }
     } else if (
       spec.key === "splatTranslation" ||
       spec.key === "splatRotation" ||
       spec.key === "splatScale" ||
+      spec.key === "splatFlipY" ||
       spec.key === "splatVoxelIsoAlpha"
     ) {
       if (cpuInput.splatVoxelizeEnabled) {
@@ -1984,25 +2476,13 @@ applyUiPreferences();
     }
 
     if (
-      next && (
-        spec.key === "voxelRefinedParentWireframeEnabled" ||
-        spec.key === "voxelChildBrickWireframeEnabled" ||
-        spec.key === "voxelAdaptiveCellWireframeEnabled"
-      )
+      spec.key === "voxelRefinedParentWireframeEnabled" ||
+      spec.key === "voxelChildBrickWireframeEnabled" ||
+      spec.key === "voxelAdaptiveCellWireframeEnabled" ||
+      spec.key === "voxelWireframeEnabled" ||
+      spec.key === "voxelCellWireframeEnabled"
     ) {
-      cpuInput.voxelRefinementEnabled = true;
-      if (cpuInput.voxelRefinementBudget === 0) {
-        cpuInput.voxelRefinementBudget = 8192;
-      }
-      voxelSystem.requestRebuild();
       refreshControls();
-    } else if (
-      next && (
-        spec.key === "voxelWireframeEnabled" ||
-        spec.key === "voxelCellWireframeEnabled"
-      )
-    ) {
-      voxelSystem.requestRebuild();
     }
     return;
   }
@@ -2346,8 +2826,17 @@ function buildControls() {
   for (const group of CONFIG_GROUPS) {
     const details = document.createElement("details");
     details.open = !!group.open;
+    details.classList.add("config-category");
+    details.dataset.configCategory = group.name;
     const groupPath = configDropdownPath("", group.name);
     details.dataset.configDropdownPath = groupPath;
+    const tintKey = UI_CATEGORY_TINT_KEYS[group.name];
+    if (tintKey) {
+      details.style.setProperty(
+        "--fox-category-tint-rgb",
+        uiTintRgbCss(cpuInput[tintKey])
+      );
+    }
     const summary = document.createElement("summary");
     summary.textContent = group.name;
     details.append(summary);
@@ -2554,12 +3043,30 @@ function configSnapshot() {
       fractal: {
         iterations: state.fractalIterations,
         rotationScale: [...state.fractalRotationScale],
-        rotationOfRotationVelocity: [...state.fractalRotationVelocity],
+        rotationAnimation: [...state.fractalRotationVelocity],
         translationScale: [...state.fractalTranslationScale],
+      },
+      implicitFunction: {
+        map: state.implicitMap,
+        fractalB: {
+          iterations: state.fractalBIterations,
+          rotationA: [...state.fractalBRotationA],
+          rotationB: [...state.fractalBRotationB],
+          rotationC: [...state.fractalBRotationC],
+          translationScale: [...state.fractalBTranslationScale],
+        },
+        asteroid: {
+          iterations: state.asteroidIterations,
+          rotationScale: [...state.asteroidRotationScale],
+          positionScale: [...state.asteroidPositionScale],
+          foldWeight: [...state.asteroidFoldWeight],
+          field: [...state.asteroidField],
+        },
       },
       sceneTransform: {
         translationScale: [...state.sceneTranslationScale],
         rotation: [...state.sceneRotation],
+        rotationAnimation: [...state.sceneRotationVelocity],
       },
       march: {
         hitEpsilon: state.march[0],
@@ -2575,9 +3082,32 @@ function configSnapshot() {
       },
       material: {
         color: state.paletteB.slice(0, 3),
-        intensity: state.paletteB[3],
-        metallic: state.render[2],
         roughness: state.render[3],
+        refractiveIndex: state.paletteB[3],
+        metallic: state.render[2],
+        function: {
+          active: state.materialFunctionControl[0] >= 0.5,
+          weight: state.materialFunctionControl[1],
+          coefficients: {
+            sphere: [...state.materialFunctionSphere],
+            cube: [...state.materialFunctionCube],
+            bunny: [...state.materialFunctionBunny],
+            fractal: [...state.materialFunctionFractal],
+            fractalB: [...state.materialFunctionFractalB],
+            asteroid: [...state.materialFunctionAsteroid],
+          },
+        },
+      },
+      voxelShading: {
+        material: {
+          color: state.voxelMaterial.slice(0, 3),
+          refractiveIndex: state.voxelMaterial[3],
+          roughness: state.voxelShading[0],
+        },
+        field: {
+          density: state.voxelShading[1],
+          color: state.voxelFieldColor.slice(0, 3),
+        },
       },
       ambient: {
         intensity: state.atmosphere[0],
@@ -2615,6 +3145,9 @@ function configSnapshot() {
       navigation: { collisionRadius: state.reserved[0] },
       sky: {
         stars: state.lightingExtra[3],
+        starNumber: state.starControl[0],
+        starScale: state.starControl[1],
+        rotationAnimation: [...state.starRotationVelocity],
         fieldMultiplier: state.diagnostic[3],
       },
       diagnostic: {
@@ -2627,9 +3160,14 @@ function configSnapshot() {
       flipX: cpuInput.flipX,
       flipY: cpuInput.flipY,
       collisionEnabled: cpuInput.collisionEnabled,
+      encoding: {
+        streaming: cpuInput.encoderStreaming,
+      },
       sources: {
         fieldRender: cpuInput.fieldRenderEnabled,
-        fieldVoxelize: cpuInput.fieldVoxelizeEnabled,
+        fieldVoxelize:
+          cpuInput.encoderStreaming &&
+          cpuInput.fieldVoxelizeEnabled,
       },
       motion: {
         acceleration: cpuInput.motionAcceleration,
@@ -2762,7 +3300,9 @@ function configSnapshot() {
       splat: {
         sourceUrl: cpuInput.splatSourceUrl,
         enabled: cpuInput.splatEnabled,
-        voxelize: cpuInput.splatVoxelizeEnabled,
+        voxelize:
+          cpuInput.encoderStreaming &&
+          cpuInput.splatVoxelizeEnabled,
         depthOcclusion: cpuInput.splatDepthOcclusionEnabled,
         cullToEncoding: cpuInput.splatCullToEncodingEnabled,
         opacity: cpuInput.splatOpacity,
@@ -2772,7 +3312,8 @@ function configSnapshot() {
         voxelIsoAlpha: cpuInput.splatVoxelIsoAlpha,
         translation: [...cpuInput.splatTranslation],
         rotation: [...cpuInput.splatRotation],
-        scale: [...cpuInput.splatScale],
+        scale: cpuInput.splatScale,
+        flipYAxis: cpuInput.splatFlipY,
       },
       telemetryUi: cpuInput.telemetryUiEnabled,
       cameraStatus: cpuInput.cameraStatusEnabled,
@@ -2790,6 +3331,14 @@ function configSnapshot() {
       panel: panelGeometrySnapshot(),
       fontSize: cpuInput.uiFontSize,
       sliderWidth: cpuInput.uiSliderWidth,
+      tints: {
+        view: [...cpuInput.uiTintView],
+        data: [...cpuInput.uiTintData],
+        rendering: [...cpuInput.uiTintRendering],
+        simulation: [...cpuInput.uiTintSimulation],
+        display: [...cpuInput.uiTintDisplay],
+        diagnostics: [...cpuInput.uiTintDiagnostics],
+      },
       dropdowns: configDropdownStateSnapshot(),
     },
   };
@@ -3494,6 +4043,126 @@ function migrateV33ToV34(document) {
   };
 }
 
+function migrateV34ToV35(document) {
+  return {
+    ...document,
+    version: 35,
+  };
+}
+
+function migrateV35ToV36(document) {
+  const fractal = document.gpu?.fractal ?? {};
+  return {
+    ...document,
+    version: 36,
+    gpu: {
+      ...(document.gpu ?? {}),
+      fractal: {
+        ...fractal,
+        rotationAnimation:
+          fractal.rotationAnimation ??
+          fractal.rotationOfRotationVelocity,
+      },
+    },
+  };
+}
+
+function migrateV36ToV37(document) {
+  return {
+    ...document,
+    version: 37,
+    ui: {
+      ...(document.ui ?? {}),
+      tints: {
+        view: document.ui?.tints?.view ?? [0.38, 0.68, 1.0],
+        data: document.ui?.tints?.data ?? [0.38, 0.92, 0.64],
+        rendering: document.ui?.tints?.rendering ?? [1.0, 0.68, 0.30],
+        simulation: document.ui?.tints?.simulation ?? [0.82, 0.48, 1.0],
+        display: document.ui?.tints?.display ?? [0.30, 0.86, 0.96],
+        diagnostics: document.ui?.tints?.diagnostics ?? [1.0, 0.40, 0.42],
+      },
+    },
+  };
+}
+
+function migrateV37ToV38(document) {
+  const gpu = document.gpu ?? {};
+  const implicitFunction = gpu.implicitFunction ?? {};
+  const fractalB = implicitFunction.fractalB ?? {};
+  const oldFractalBThreshold =
+    Array.isArray(fractalB.rotationB) &&
+    Number.isFinite(fractalB.rotationB[3])
+      ? fractalB.rotationB[3]
+      : null;
+  const oldThreshold = Number.isFinite(gpu.field?.threshold)
+    ? gpu.field.threshold
+    : 0;
+  const threshold =
+    implicitFunction.map === 4 && oldFractalBThreshold !== null
+      ? oldFractalBThreshold
+      : oldThreshold;
+
+  return {
+    ...document,
+    version: 38,
+    gpu: {
+      ...gpu,
+      field: {
+        ...(gpu.field ?? {}),
+        threshold,
+      },
+      material: {
+        ...(gpu.material ?? {}),
+        function: gpu.material?.function ?? {
+          active: false,
+          weight: 0.5,
+          coefficients: {
+            sphere: [3.0, 0.65, 0.5, 0.0],
+            cube: [4.0, 0.75, 0.55, 0.0],
+            bunny: [5.0, 0.35, 1.2, 0.0],
+            fractal: [1.0, 1.0, 1.0, 0.0],
+            fractalB: [1.0, 1.0, 1.0, 0.6],
+            asteroid: [12.0, 2.0, 0.35, 0.65],
+          },
+        },
+      },
+      sky: {
+        ...(gpu.sky ?? {}),
+        starNumber: gpu.sky?.starNumber ?? 1.0,
+        starScale: gpu.sky?.starScale ?? 1.6,
+        rotationAnimation: gpu.sky?.rotationAnimation ?? [0, 0, 0, 0],
+      },
+    },
+  };
+}
+
+function migrateV38ToV39(document) {
+  const gpu = document.gpu ?? {};
+  const material = gpu.material ?? {};
+  const field = gpu.field ?? {};
+  return {
+    ...document,
+    version: 39,
+    gpu: {
+      ...gpu,
+      voxelShading: gpu.voxelShading ?? {
+        material: {
+          color: material.color ?? [0.76, 0.70, 0.42],
+          refractiveIndex:
+            material.refractiveIndex ??
+            material.intensity ??
+            1.5,
+          roughness: material.roughness ?? 0.6,
+        },
+        field: {
+          density: field.density ?? 1.0,
+          color: field.color ?? [0.04, 0.012, 0.0],
+        },
+      },
+    },
+  };
+}
+
 function migrateConfig(document) {
   if (!document || typeof document !== "object") {
     throw new Error("saved configuration is not an object");
@@ -3655,6 +4324,26 @@ function migrateConfig(document) {
     current = migrateV33ToV34(current);
     version = current.version;
   }
+  if (version === 34) {
+    current = migrateV34ToV35(current);
+    version = current.version;
+  }
+  if (version === 35) {
+    current = migrateV35ToV36(current);
+    version = current.version;
+  }
+  if (version === 36) {
+    current = migrateV36ToV37(current);
+    version = current.version;
+  }
+  if (version === 37) {
+    current = migrateV37ToV38(current);
+    version = current.version;
+  }
+  if (version === 38) {
+    current = migrateV38ToV39(current);
+    version = current.version;
+  }
   if (version !== CONFIG_SCHEMA_VERSION) {
     throw new Error("no migration path for configuration schema v" + version);
   }
@@ -3669,16 +4358,25 @@ function assignVector(target, source) {
   }
 }
 
-function applyConfig(document) {
+function applyConfig(document, { reloadSplat = true } = {}) {
+  const previousSplatSourceUrl = cpuInput.splatSourceUrl;
   const saved = migrateConfig(document);
   const gpu = saved.gpu ?? {};
   const projection = gpu.projection ?? {};
   const savedCamera = gpu.camera ?? {};
   const fractal = gpu.fractal ?? {};
+  const implicitFunction = gpu.implicitFunction ?? {};
+  const fractalB = implicitFunction.fractalB ?? {};
+  const asteroid = implicitFunction.asteroid ?? {};
   const sceneTransform = gpu.sceneTransform ?? {};
   const march = gpu.march ?? {};
   const light = gpu.light ?? {};
   const material = gpu.material ?? {};
+  const voxelShading = gpu.voxelShading ?? {};
+  const voxelMaterial = voxelShading.material ?? {};
+  const voxelField = voxelShading.field ?? {};
+  const materialFunction = material.function ?? {};
+  const materialCoefficients = materialFunction.coefficients ?? {};
   const ambient = gpu.ambient ?? {};
   const levels = gpu.levels ?? {};
   const fieldState = gpu.field ?? {};
@@ -3697,13 +4395,37 @@ function applyConfig(document) {
   assignVector(state.cameraPosition, savedCamera.position);
   assignVector(state.cameraForward, savedCamera.forward);
   assignVector(state.fractalRotationScale, fractal.rotationScale);
-  assignVector(state.fractalRotationVelocity, fractal.rotationOfRotationVelocity);
+  assignVector(
+    state.fractalRotationVelocity,
+    fractal.rotationAnimation ?? fractal.rotationOfRotationVelocity
+  );
   assignVector(state.fractalTranslationScale, fractal.translationScale);
   if (Number.isFinite(fractal.iterations)) {
     state.fractalIterations = Math.min(Math.max(Math.round(fractal.iterations), 1), 64);
   }
+  if (Number.isFinite(implicitFunction.map)) {
+    state.implicitMap = Math.min(Math.max(Math.round(implicitFunction.map), 0), 5);
+  }
+  assignVector(state.fractalBRotationA, fractalB.rotationA);
+  assignVector(state.fractalBRotationB, fractalB.rotationB);
+  assignVector(state.fractalBRotationC, fractalB.rotationC);
+  assignVector(state.fractalBTranslationScale, fractalB.translationScale);
+  if (Number.isFinite(fractalB.iterations)) {
+    state.fractalBIterations = Math.min(Math.max(Math.round(fractalB.iterations), 1), 64);
+  }
+  assignVector(state.asteroidRotationScale, asteroid.rotationScale);
+  assignVector(state.asteroidPositionScale, asteroid.positionScale);
+  assignVector(state.asteroidFoldWeight, asteroid.foldWeight);
+  assignVector(state.asteroidField, asteroid.field);
+  if (Number.isFinite(asteroid.iterations)) {
+    state.asteroidIterations = Math.min(Math.max(Math.round(asteroid.iterations), 1), 64);
+  }
   assignVector(state.sceneTranslationScale, sceneTransform.translationScale);
   assignVector(state.sceneRotation, sceneTransform.rotation);
+  assignVector(
+    state.sceneRotationVelocity,
+    sceneTransform.rotationAnimation
+  );
   state.sceneTranslationScale[3] = Math.min(Math.max(state.sceneTranslationScale[3], 0.001), 1000000);
 
   if (Number.isFinite(march.hitEpsilon)) state.march[0] = march.hitEpsilon;
@@ -3719,9 +4441,42 @@ function applyConfig(document) {
   if (Number.isFinite(light.flareSize)) state.hazeColor[3] = light.flareSize;
 
   assignVector(state.paletteB, material.color);
-  if (Number.isFinite(material.intensity)) state.paletteB[3] = material.intensity;
+  const refractiveIndex = Number.isFinite(material.refractiveIndex)
+    ? material.refractiveIndex
+    : material.intensity;
+  if (Number.isFinite(refractiveIndex)) state.paletteB[3] = refractiveIndex;
   if (Number.isFinite(material.metallic)) state.render[2] = material.metallic;
   if (Number.isFinite(material.roughness)) state.render[3] = material.roughness;
+  if (typeof materialFunction.active === "boolean") {
+    state.materialFunctionControl[0] = materialFunction.active ? 1 : 0;
+  }
+  if (Number.isFinite(materialFunction.weight)) {
+    state.materialFunctionControl[1] = Math.min(
+      Math.max(materialFunction.weight, 0),
+      1
+    );
+  }
+  assignVector(state.materialFunctionSphere, materialCoefficients.sphere);
+  assignVector(state.materialFunctionCube, materialCoefficients.cube);
+  assignVector(state.materialFunctionBunny, materialCoefficients.bunny);
+  assignVector(state.materialFunctionFractal, materialCoefficients.fractal);
+  assignVector(state.materialFunctionFractalB, materialCoefficients.fractalB);
+  assignVector(state.materialFunctionAsteroid, materialCoefficients.asteroid);
+
+  assignVector(state.voxelMaterial, voxelMaterial.color);
+  if (Number.isFinite(voxelMaterial.refractiveIndex)) {
+    state.voxelMaterial[3] = voxelMaterial.refractiveIndex;
+  }
+  if (Number.isFinite(voxelMaterial.roughness)) {
+    state.voxelShading[0] = Math.min(
+      Math.max(voxelMaterial.roughness, 0.045),
+      1
+    );
+  }
+  if (Number.isFinite(voxelField.density)) {
+    state.voxelShading[1] = Math.max(voxelField.density, 0);
+  }
+  assignVector(state.voxelFieldColor, voxelField.color);
 
   if (Number.isFinite(ambient.intensity)) state.atmosphere[0] = ambient.intensity;
   assignVector(state.ambientColor, ambient.color);
@@ -3748,6 +4503,9 @@ function applyConfig(document) {
   if (Number.isFinite(occlusion.ambientOcclusionSpread)) state.reserved[2] = occlusion.ambientOcclusionSpread;
   if (Number.isFinite(navigation.collisionRadius)) state.reserved[0] = navigation.collisionRadius;
   if (Number.isFinite(sky.stars)) state.lightingExtra[3] = sky.stars;
+  if (Number.isFinite(sky.starNumber)) state.starControl[0] = Math.max(sky.starNumber, 0);
+  if (Number.isFinite(sky.starScale)) state.starControl[1] = Math.max(sky.starScale, 0.05);
+  assignVector(state.starRotationVelocity, sky.rotationAnimation);
   if (Number.isFinite(sky.fieldMultiplier)) state.diagnostic[3] = sky.fieldMultiplier;
   if (Number.isFinite(diagnostic.multiplier)) state.diagnostic[0] = diagnostic.multiplier;
   if (Number.isFinite(diagnostic.minimum)) state.diagnostic[1] = diagnostic.minimum;
@@ -3755,17 +4513,23 @@ function applyConfig(document) {
 
   const cpu = saved.cpu ?? {};
   const adaptiveFps = cpu.adaptiveFps ?? {};
+  const encoding = cpu.encoding ?? {};
   const motion = cpu.motion ?? {};
   const effects = cpu.effects ?? {};
   const sources = cpu.sources ?? {};
   if (typeof cpu.flipX === "boolean") cpuInput.flipX = cpu.flipX;
   if (typeof cpu.flipY === "boolean") cpuInput.flipY = cpu.flipY;
   if (typeof cpu.collisionEnabled === "boolean") cpuInput.collisionEnabled = cpu.collisionEnabled;
+  if (typeof encoding.streaming === "boolean") {
+    cpuInput.encoderStreaming = encoding.streaming;
+  }
   if (typeof sources.fieldRender === "boolean") {
     cpuInput.fieldRenderEnabled = sources.fieldRender;
   }
   if (typeof sources.fieldVoxelize === "boolean") {
-    cpuInput.fieldVoxelizeEnabled = sources.fieldVoxelize;
+    cpuInput.fieldVoxelizeEnabled =
+      cpuInput.encoderStreaming &&
+      sources.fieldVoxelize;
   }
   if (Number.isFinite(motion.acceleration)) cpuInput.motionAcceleration = Math.max(motion.acceleration, 0.01);
   if (Number.isFinite(motion.deceleration)) cpuInput.motionDeceleration = Math.max(motion.deceleration, 0.01);
@@ -3944,7 +4708,11 @@ function applyConfig(document) {
   const splat = cpu.splat ?? {};
   if (typeof splat.sourceUrl === "string") cpuInput.splatSourceUrl = splat.sourceUrl;
   if (typeof splat.enabled === "boolean") cpuInput.splatEnabled = splat.enabled;
-  if (typeof splat.voxelize === "boolean") cpuInput.splatVoxelizeEnabled = splat.voxelize;
+  if (typeof splat.voxelize === "boolean") {
+    cpuInput.splatVoxelizeEnabled =
+      cpuInput.encoderStreaming &&
+      splat.voxelize;
+  }
   if (typeof splat.depthOcclusion === "boolean") {
     cpuInput.splatDepthOcclusionEnabled = splat.depthOcclusion;
   }
@@ -3967,22 +4735,40 @@ function applyConfig(document) {
   if (Number.isFinite(splat.voxelIsoAlpha)) {
     cpuInput.splatVoxelIsoAlpha = Math.min(Math.max(splat.voxelIsoAlpha, 0.01), 0.95);
   }
-  if (Array.isArray(splat.scale)) {
-    assignVector(cpuInput.splatScale, splat.scale);
-  } else if (Number.isFinite(splat.scale)) {
-    cpuInput.splatScale.fill(splat.scale);
-  }
-  for (let axis = 0; axis < 3; axis++) {
-    if (!Number.isFinite(cpuInput.splatScale[axis])) cpuInput.splatScale[axis] = 1;
-    if (Math.abs(cpuInput.splatScale[axis]) < 0.0001) {
-      cpuInput.splatScale[axis] = cpuInput.splatScale[axis] < 0 ? -0.0001 : 0.0001;
+  if (Number.isFinite(splat.scale)) {
+    cpuInput.splatScale = Math.min(
+      Math.max(Math.abs(splat.scale), 0.0001),
+      100
+    );
+  } else if (Array.isArray(splat.scale)) {
+    const legacyScale = Number(splat.scale[0]);
+    if (Number.isFinite(legacyScale)) {
+      cpuInput.splatScale = Math.min(
+        Math.max(Math.abs(legacyScale), 0.0001),
+        100
+      );
     }
+    if (typeof splat.flipYAxis !== "boolean") {
+      cpuInput.splatFlipY = Number(splat.scale[1]) < 0;
+    }
+  }
+  if (typeof splat.flipYAxis === "boolean") {
+    cpuInput.splatFlipY = splat.flipYAxis;
   }
   if (Array.isArray(splat.translation)) assignVector(cpuInput.splatTranslation, splat.translation);
   if (Array.isArray(splat.rotation)) assignVector(cpuInput.splatRotation, splat.rotation);
   splatSystem.setVoxelizeEnabled(cpuInput.splatVoxelizeEnabled);
-  voxelSystem.requestRebuild();
-  if (/^(https?:\/\/|\/|\.\.?\/)/.test(cpuInput.splatSourceUrl)) {
+  if (encodingSourceSelected()) {
+    voxelSystem.requestRebuild();
+  }
+  const splatSourceLoadable =
+    /^(https?:\/\/|\/|\.\.?\/)/.test(cpuInput.splatSourceUrl);
+  const splatSourceChanged =
+    cpuInput.splatSourceUrl !== previousSplatSourceUrl;
+  if (
+    splatSourceLoadable &&
+    (reloadSplat || splatSourceChanged || !splatSystem.count)
+  ) {
     cpuInput.splatStatus = "loading...";
     void splatSystem.loadUrl(cpuInput.splatSourceUrl).then((count) => {
       cpuInput.splatStatus = count.toLocaleString() + " splats";
@@ -3995,6 +4781,13 @@ function applyConfig(document) {
       cpuInput.splatStatus = "error: " + error.message;
       refreshControls();
     });
+  } else if (splatSourceLoadable) {
+    cpuInput.splatStatus =
+      splatSystem.count.toLocaleString() + " splats";
+    if (cpuInput.splatVoxelizeEnabled) {
+      splatSystem.requestVoxelize();
+      voxelSystem.requestRebuild();
+    }
   } else if (cpuInput.splatSourceUrl) {
     cpuInput.splatStatus = "drop " + cpuInput.splatSourceUrl + " to reload";
   } else {
@@ -4040,12 +4833,8 @@ function applyConfig(document) {
   sculptCursor = null;
   syncSculptState();
 
-  if (cpuInput.voxelPreviewEnabled || cpuInput.voxelWireframeEnabled ||
-      cpuInput.voxelCellWireframeEnabled || cpuInput.voxelRefinedParentWireframeEnabled ||
-      cpuInput.voxelChildBrickWireframeEnabled || cpuInput.voxelAdaptiveCellWireframeEnabled) {
-    voxelSystem.requestRebuild();
-  }
-
+  // Preview/wireframe settings are views of the existing encoded snapshot.
+  // They do not implicitly mutate/rebuild it.
   const forward = state.cameraForward;
   const length = Math.hypot(forward[0], forward[1], forward[2]);
   if (length > 1e-8) {
@@ -4060,6 +4849,21 @@ function applyConfig(document) {
   }
   if (Number.isFinite(saved.ui?.sliderWidth)) {
     cpuInput.uiSliderWidth = Math.min(Math.max(saved.ui.sliderWidth, 48), 140);
+  }
+  const savedTints = saved.ui?.tints ?? {};
+  const tintBindings = [
+    ["view", cpuInput.uiTintView],
+    ["data", cpuInput.uiTintData],
+    ["rendering", cpuInput.uiTintRendering],
+    ["simulation", cpuInput.uiTintSimulation],
+    ["display", cpuInput.uiTintDisplay],
+    ["diagnostics", cpuInput.uiTintDiagnostics],
+  ];
+  for (const [name, target] of tintBindings) {
+    assignVector(target, savedTints[name]);
+    for (let axis = 0; axis < 3; axis++) {
+      target[axis] = Math.min(Math.max(Number(target[axis]) || 0, 0), 1);
+    }
   }
   adaptiveRenderScale = null;
   applyUiPreferences();
@@ -4151,6 +4955,7 @@ function loadConfig({ silent = false } = {}) {
       return false;
     }
 
+    if (!silent) recordConfigHistory("load", false);
     const migrated = applyConfig(JSON.parse(raw));
 
     // Write back the migrated semantic form immediately so each old schema
@@ -4229,6 +5034,9 @@ function renderPresetList() {
   }
 
   for (const preset of presets) {
+    const row = document.createElement("div");
+    row.className = "preset-row";
+
     const button = document.createElement("button");
     button.type = "button";
     button.className = "preset-entry";
@@ -4241,9 +5049,17 @@ function renderPresetList() {
     meta.className = "preset-entry-meta";
     meta.textContent = presetMeta(preset);
 
+    const deleteButton = document.createElement("button");
+    deleteButton.type = "button";
+    deleteButton.className = "preset-delete";
+    deleteButton.textContent = "Delete";
+    deleteButton.setAttribute("aria-label", 'Delete preset "' + preset.name + '"');
+
     button.append(name, meta);
     button.addEventListener("click", () => loadPreset(preset.id));
-    presetList.append(button);
+    deleteButton.addEventListener("click", () => deletePreset(preset.id));
+    row.append(button, deleteButton);
+    presetList.append(row);
   }
 }
 
@@ -4302,7 +5118,48 @@ function saveAsPreset() {
   }
 }
 
-function loadPreset(id) {
+function deletePreset(id) {
+  try {
+    const presets = readPresetStore();
+    const index = presets.findIndex((candidate) => candidate.id === id);
+    if (index < 0) {
+      setConfigStatus("preset not found");
+      renderPresetList();
+      return false;
+    }
+
+    const preset = presets[index];
+    if (!window.confirm('Delete preset "' + preset.name + '"?')) {
+      return false;
+    }
+
+    presets.splice(index, 1);
+    writePresetStore(presets);
+
+    if (demoRunning) {
+      demoPresetIds = presets.map((candidate) => candidate.id);
+      demoPresetIndex = demoPresetIds.length
+        ? demoPresetIndex % demoPresetIds.length
+        : 0;
+
+      if (!demoPresetIds.length) {
+        cpuInput.demoModeEnabled = false;
+        stopDemoMode();
+        refreshControls();
+      }
+    }
+
+    renderPresetList();
+    setConfigStatus('preset "' + preset.name + '" deleted');
+    return true;
+  } catch (error) {
+    setConfigStatus("preset delete failed");
+    console.error("Fox preset delete failed", error);
+    return false;
+  }
+}
+
+function loadPreset(id, { recordHistory = true } = {}) {
   try {
     const presets = readPresetStore();
     const preset = presets.find((candidate) => candidate.id === id);
@@ -4312,6 +5169,7 @@ function loadPreset(id) {
       return false;
     }
 
+    if (recordHistory) recordConfigHistory("preset:" + id, false);
     const migrated = applyConfig(preset.config);
     const normalized = {
       ...configSnapshot(),
@@ -4479,6 +5337,8 @@ const camera = {
 
 saveConfigButton.addEventListener("click", saveConfig);
 loadConfigButton.addEventListener("click", () => loadConfig());
+undoConfigButton.addEventListener("click", undoConfig);
+redoConfigButton.addEventListener("click", redoConfig);
 exportConfigButton.addEventListener("click", exportEverything);
 presetsConfigButton.addEventListener("click", openPresetModal);
 presetCloseButton.addEventListener("click", closePresetModal);
@@ -4487,6 +5347,26 @@ presetModal.addEventListener("click", (event) => {
   if (event.target === presetModal) closePresetModal();
 });
 document.addEventListener("keydown", (event) => {
+  const target = event.target;
+  const editing =
+    target instanceof HTMLElement &&
+    (target.matches("input,select,textarea") || target.isContentEditable);
+  const modifier = event.metaKey || event.ctrlKey;
+  const key = event.key.toLowerCase();
+
+  if (modifier && !editing && key === "z") {
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    if (event.shiftKey) redoConfig();
+    else undoConfig();
+    return;
+  }
+  if (event.ctrlKey && !editing && key === "y") {
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    redoConfig();
+    return;
+  }
   if (event.key === "Escape" && !presetModal.hidden) {
     closePresetModal();
   }
@@ -4500,6 +5380,7 @@ const travel = {
 };
 
 loadConfig({ silent: true });
+refreshConfigHistoryButtons();
 
 function scheduleParticleStartupReset() {
   window.setTimeout(() => {
@@ -4518,12 +5399,15 @@ document.addEventListener("pointerlockchange", () => {
   if (document.pointerLockElement !== canvas) {
     sculptPainting = false;
   }
+  syncSculptState();
 });
 
 let pickBusy = false;
+let interactionPickHit = null;
+let interactionPickLastAt = -Infinity;
 
 function syncSculptState() {
-  const locked = document.pointerLockElement === canvas;
+  const locked = cameraInteractionLocked();
   voxelSystem.writeSculptState(
     sculptCursor
       ? [
@@ -4587,8 +5471,34 @@ async function sculptPickCenter() {
   }
 }
 
+function sculptBottomPlaneFallback() {
+  const direction = normalize3(state.cameraForward.slice(0, 3));
+  const dy = direction[1];
+  if (Math.abs(dy) < 1e-6) return null;
+
+  const planeY = voxelSystem.volumeMin[1];
+  const t = (planeY - state.cameraPosition[1]) / dy;
+  if (!(t > 0)) return null;
+
+  const position = [
+    state.cameraPosition[0] + direction[0] * t,
+    planeY,
+    state.cameraPosition[2] + direction[2] * t,
+  ];
+  const radius = Math.max(cpuInput.sculptRadius, 0);
+  if (
+    position[0] < voxelSystem.volumeMin[0] - radius ||
+    position[0] > voxelSystem.volumeMax[0] + radius ||
+    position[2] < voxelSystem.volumeMin[2] - radius ||
+    position[2] > voxelSystem.volumeMax[2] + radius
+  ) {
+    return null;
+  }
+  return position;
+}
+
 function updateSculptCursor(now) {
-  const locked = document.pointerLockElement === canvas;
+  const locked = cameraInteractionLocked();
   if (!cpuInput.sculptEnabled || !locked) {
     if (sculptCursor) {
       sculptCursor = null;
@@ -4611,7 +5521,7 @@ function updateSculptCursor(now) {
   }
   sculptLastPickAt = now;
   void sculptPickCenter().then((hit) => {
-    sculptCursor = hit?.position ?? null;
+    sculptCursor = hit?.position ?? sculptBottomPlaneFallback();
     syncSculptState();
     if (sculptPainting && sculptCursor) {
       stampSculpt(true);
@@ -4624,7 +5534,7 @@ function updateSculptCursor(now) {
 function stampSculpt(continuous = false) {
   if (
     !cpuInput.sculptEnabled ||
-    currentCameraMode() !== "locked" ||
+    !cameraInteractionLocked() ||
     !sculptCursor
   ) {
     return false;
@@ -4668,19 +5578,33 @@ function setOrbitMode(enabled) {
   camera.velocity.fill(0);
 }
 
+function cameraFreeLookActive() {
+  return (
+    travel.mode === "idle" &&
+    camera.mode !== "orbit" &&
+    document.pointerLockElement === canvas
+  );
+}
+
+function cameraInteractionLocked() {
+  return (
+    travel.mode === "idle" &&
+    camera.mode !== "orbit" &&
+    document.pointerLockElement !== canvas
+  );
+}
+
 function currentCameraMode() {
   if (travel.mode !== "idle") return "move to";
   if (camera.mode === "orbit") return "orbit";
-  if (document.pointerLockElement === canvas) return "locked";
-  return "free";
+  return cameraFreeLookActive() ? "free" : "locked";
 }
 
 function currentCameraActivity() {
   if (travel.mode === "look") return "camera look";
   if (travel.mode === "move") return "camera move";
   if (camera.mode === "orbit") return "camera orbit";
-  if (document.pointerLockElement === canvas) return "camera locked";
-  return "camera free";
+  return cameraFreeLookActive() ? "camera free" : "camera locked";
 }
 
 function formatInputSpeed() {
@@ -4690,9 +5614,11 @@ function formatInputSpeed() {
 }
 
 function refreshCameraStatus() {
+  const mode = currentCameraMode();
   cameraStatus.hidden = !cpuInput.cameraStatusEnabled;
   cameraStatus.textContent =
-    "CAMERA · " + currentCameraMode().toUpperCase();
+    "CAMERA · " + mode.toUpperCase();
+  interactionCrosshair.hidden = mode !== "locked";
 }
 
 const fluidPointer = {
@@ -4700,17 +5626,66 @@ const fluidPointer = {
   y: 0,
   down: false,
 };
+let fluidInjectionHud = null;
+
+function injectionHudPosition(event) {
+  const rect = canvas.getBoundingClientRect();
+  const locked = document.pointerLockElement === canvas;
+  return [
+    locked ? rect.left + rect.width * 0.5 : event.clientX,
+    locked ? rect.top + rect.height * 0.5 : event.clientY,
+  ];
+}
 
 function showParticleInjectionPulse(event) {
   if (!cpuInput.particleMouseInjectionEnabled) return;
-  const rect = canvas.getBoundingClientRect();
-  const locked = document.pointerLockElement === canvas;
+  const [x, y] = injectionHudPosition(event);
   const pulse = document.createElement("div");
   pulse.className = "particle-injection-pulse";
-  pulse.style.left = (locked ? rect.left + rect.width * 0.5 : event.clientX) + "px";
-  pulse.style.top = (locked ? rect.top + rect.height * 0.5 : event.clientY) + "px";
+  pulse.style.left = x + "px";
+  pulse.style.top = y + "px";
   document.body.appendChild(pulse);
   pulse.addEventListener("animationend", () => pulse.remove(), { once: true });
+}
+
+function showFluidInjectionHold(event) {
+  if (!cpuInput.fluidMouseInjectionEnabled) return;
+  fluidInjectionHud?.remove();
+  const [x, y] = injectionHudPosition(event);
+  const hud = document.createElement("div");
+  hud.className = "fluid-injection-hold";
+  hud.style.left = x + "px";
+  hud.style.top = y + "px";
+  document.body.appendChild(hud);
+  fluidInjectionHud = hud;
+}
+
+function moveFluidInjectionHold(event) {
+  if (!fluidInjectionHud) return;
+  const [x, y] = injectionHudPosition(event);
+  fluidInjectionHud.style.left = x + "px";
+  fluidInjectionHud.style.top = y + "px";
+}
+
+function releaseFluidInjectionHold() {
+  const hud = fluidInjectionHud;
+  fluidInjectionHud = null;
+  if (!hud) return;
+  hud.classList.add("release");
+  window.setTimeout(() => hud.remove(), 180);
+}
+
+function showMoveToIndicator(clientX, clientY) {
+  const arrow = document.createElement("div");
+  arrow.className = "move-to-indicator";
+  arrow.innerHTML =
+    '<svg viewBox="0 0 48 64" aria-hidden="true">' +
+    '<path d="M24 58V10M9 25L24 10L39 25"/>' +
+    '</svg>';
+  arrow.style.left = clientX + "px";
+  arrow.style.top = clientY + "px";
+  document.body.appendChild(arrow);
+  arrow.addEventListener("animationend", () => arrow.remove(), { once: true });
 }
 
 function updateFluidPointer(event) {
@@ -4724,6 +5699,7 @@ function updateFluidPointer(event) {
     ((event.clientX - rect.left) / Math.max(rect.width, 1)) * 2 - 1;
   fluidPointer.y =
     1 - ((event.clientY - rect.top) / Math.max(rect.height, 1)) * 2;
+  if (fluidPointer.down) moveFluidInjectionHold(event);
 }
 
 canvas.addEventListener("pointermove", updateFluidPointer);
@@ -4731,7 +5707,7 @@ canvas.addEventListener("pointerdown", (event) => {
   if (event.button !== 0) return;
   if (
     cpuInput.sculptEnabled &&
-    currentCameraMode() === "locked"
+    cameraInteractionLocked()
   ) {
     sculptPainting = true;
     stampSculpt();
@@ -4741,16 +5717,19 @@ canvas.addEventListener("pointerdown", (event) => {
   updateFluidPointer(event);
   fluidPointer.down = true;
   showParticleInjectionPulse(event);
+  showFluidInjectionHold(event);
 });
 addEventListener("pointerup", (event) => {
   if (event.button === 0) {
     fluidPointer.down = false;
     sculptPainting = false;
+    releaseFluidInjectionHold();
   }
 });
 addEventListener("blur", () => {
   fluidPointer.down = false;
   sculptPainting = false;
+  releaseFluidInjectionHold();
 });
 
 const keys = new Set();
@@ -4759,15 +5738,17 @@ addEventListener("keydown", (e) => {
   const editing =
     target instanceof HTMLElement &&
     (target.matches("input,select,textarea,button") || target.isContentEditable);
+  const textEditing =
+    target instanceof HTMLElement &&
+    (target.matches("input,select,textarea") || target.isContentEditable);
 
   if (!e.repeat && e.code === "KeyP" && !editing) {
     e.preventDefault();
     togglePause();
     return;
   }
-  if (editing) return;
 
-  if (e.code === "Space") {
+  if (e.code === "Space" && !textEditing) {
     e.preventDefault();
     if (document.pointerLockElement === canvas) {
       document.exitPointerLock?.();
@@ -4776,6 +5757,7 @@ addEventListener("keydown", (e) => {
     }
     return;
   }
+  if (editing) return;
   if (!e.repeat && e.code === "KeyO") {
     e.preventDefault();
     setOrbitMode(camera.mode !== "orbit");
@@ -4820,7 +5802,13 @@ canvas.addEventListener("dblclick", (e) => {
   const locked = document.pointerLockElement === canvas;
   const x = locked ? rect.left + rect.width * 0.5 : e.clientX;
   const y = locked ? rect.top + rect.height * 0.5 : e.clientY;
-  pickAt(x, y);
+
+  if (locked && interactionPickHit) {
+    beginTravel(interactionPickHit.target, interactionPickHit.normal);
+    showMoveToIndicator(x, y);
+    return;
+  }
+  void pickAt(x, y);
 });
 canvas.addEventListener("wheel", (event) => {
   if (camera.mode !== "orbit") return;
@@ -4957,8 +5945,8 @@ function updateTravel(dt) {
   return { active: true, target: null, alpha: 0 };
 }
 
-async function pickAt(clientX, clientY) {
-  if (pickBusy) return;
+async function readPickAt(clientX, clientY) {
+  if (pickBusy) return undefined;
   pickBusy = true;
 
   try {
@@ -4996,14 +5984,65 @@ async function pickAt(clientX, clientY) {
 
     const u32 = new Uint32Array(bytes);
     const f32 = new Float32Array(bytes);
-    if (u32[0] === 0) return;
+    if (u32[0] === 0) return null;
 
-    const target = [f32[4], f32[5], f32[6]];
-    const normal = [f32[8], f32[9], f32[10]];
-    beginTravel(target, normal);
+    return {
+      target: [f32[4], f32[5], f32[6]],
+      distance: f32[7],
+      normal: [f32[8], f32[9], f32[10]],
+    };
   } finally {
     pickBusy = false;
   }
+}
+
+async function pickAt(clientX, clientY) {
+  const hit = await readPickAt(clientX, clientY);
+  if (!hit) return false;
+  beginTravel(hit.target, hit.normal);
+  showMoveToIndicator(clientX, clientY);
+  return true;
+}
+
+function updateInteractionCrosshair(now) {
+  refreshCameraStatus();
+  const locked = cameraInteractionLocked();
+  interactionCrosshair.hidden = !locked;
+  if (!locked) {
+    interactionPickHit = null;
+    interactionCrosshair.classList.remove("hit");
+    interactionCrosshair.style.setProperty("--crosshair-scale", "1");
+    return;
+  }
+
+  if (pickBusy || now - interactionPickLastAt < 140) return;
+  interactionPickLastAt = now;
+  const rect = canvas.getBoundingClientRect();
+  const x = rect.left + rect.width * 0.5;
+  const y = rect.top + rect.height * 0.5;
+
+  void readPickAt(x, y).then((hit) => {
+    if (hit === undefined) return;
+    interactionPickHit = hit;
+    if (!hit) {
+      interactionCrosshair.classList.remove("hit");
+      interactionCrosshair.style.setProperty("--crosshair-scale", "1");
+      return;
+    }
+
+    const distance = Math.max(Number(hit.distance) || 0, 0);
+    const scale = Math.min(
+      1.55,
+      Math.max(0.55, 1.45 / Math.sqrt(1 + distance * 2))
+    );
+    interactionCrosshair.classList.add("hit");
+    interactionCrosshair.style.setProperty(
+      "--crosshair-scale",
+      scale.toFixed(3)
+    );
+  }).catch((error) => {
+    console.warn("Fox interaction pick failed", error);
+  });
 }
 
 function updateCamera(dt, suppressMovement = false) {
@@ -5149,6 +6188,8 @@ function updateKernelHud(kernels) {
 }
 
 function encodeFrame() {
+  voxelEncodedThisFrame = false;
+  splatVoxelizedThisFrame = false;
   const rawEncoder = device.createCommandEncoder({ label: "Fox Frame" });
   const kernels = cpuInput.kernelsUiEnabled ? [] : null;
   const encoder = kernels
@@ -5192,6 +6233,12 @@ function encodeFrame() {
 
   navigationSystem.encodeTelemetry(encoder, performance.now());
   device.queue.submit([encoder.finish()]);
+  if (voxelEncodedThisFrame && !cpuInput.encoderStreaming) {
+    cpuInput.fieldVoxelizeEnabled = false;
+    cpuInput.splatVoxelizeEnabled = false;
+    splatSystem.setVoxelizeEnabled(false, false);
+    refreshControls();
+  }
   if (kernels) updateKernelHud(kernels);
 }
 
@@ -5204,9 +6251,10 @@ let rendering = false;
 let paused = false;
 
 function currentVoxelMode() {
-  return cpuInput.voxelPreviewEnabled
-    ? (cpuInput.voxelSplitCompare ? 2 : 1)
-    : 0;
+  if (!cpuInput.voxelPreviewEnabled || !voxelSystem.hasEncoding) {
+    return 0;
+  }
+  return cpuInput.voxelSplitCompare ? 2 : 1;
 }
 
 function writeCurrentVoxelConfig() {
@@ -5227,7 +6275,8 @@ function writeCurrentVoxelConfig() {
     cpuInput.voxelAdaptiveWireframeXray,
     cpuInput.voxelRefinementDepth,
     cpuInput.fieldVoxelizeEnabled,
-    cpuInput.splatVoxelizeEnabled
+    cpuInput.splatVoxelizeEnabled,
+    cpuInput.encoderStreaming || encodingSourceSelected()
   );
 }
 
@@ -5238,11 +6287,23 @@ function syncVoxelSourceRevision() {
   // flicker. Live animated voxelization needs a future double-buffered or
   // hysteretic topology path rather than rebuilding the active cache.
   voxelSystem.setSourceRevision([
+    state.implicitMap,
     ...state.fractalRotationScale,
     ...state.fractalRotationVelocity,
     ...state.fractalTranslationScale,
+    state.fractalBIterations,
+    ...state.fractalBRotationA,
+    ...state.fractalBRotationB,
+    ...state.fractalBRotationC,
+    ...state.fractalBTranslationScale,
+    state.asteroidIterations,
+    ...state.asteroidRotationScale,
+    ...state.asteroidPositionScale,
+    ...state.asteroidFoldWeight,
+    ...state.asteroidField,
     ...state.sceneTranslationScale,
     ...state.sceneRotation,
+    ...state.sceneRotationVelocity,
     state.field[0],
     cpuInput.fieldVoxelizeEnabled ? 1 : 0,
     cpuInput.splatVoxelizeEnabled ? 1 : 0,
@@ -5261,6 +6322,7 @@ function frame(now) {
 
   const travelIntent = updateTravel(dt);
   const movement = updateCamera(dt, travelIntent.active);
+  updateInteractionCrosshair(now);
   updateSculptCursor(now);
   navigationSystem.writeIntent({
     movement,
@@ -5279,21 +6341,12 @@ function frame(now) {
 
   writeCurrentVoxelConfig();
 
-  if (
-    cpuInput.voxelPreviewEnabled ||
-    cpuInput.voxelWireframeEnabled ||
-    cpuInput.voxelCellWireframeEnabled ||
-    cpuInput.voxelRefinedParentWireframeEnabled ||
-    cpuInput.voxelChildBrickWireframeEnabled ||
-    cpuInput.voxelAdaptiveCellWireframeEnabled ||
-    cpuInput.fieldVoxelizeEnabled ||
-    cpuInput.splatVoxelizeEnabled
-  ) {
-    syncVoxelSourceRevision();
+  if (cpuInput.encoderStreaming && encodingSourceSelected()) {
+    requestEncodingBlit();
   }
-  const cameraLocked = document.pointerLockElement === canvas;
+  const pointerLocked = document.pointerLockElement === canvas;
   const particleInjectionDirection = (() => {
-    if (cameraLocked) return state.cameraForward;
+    if (pointerLocked) return state.cameraForward;
     const tanY = Math.tan(state.fovY * 0.5);
     const aspect = renderWidth / Math.max(renderHeight, 1);
     const x = fluidPointer.x * tanY * aspect;
@@ -5314,7 +6367,9 @@ function frame(now) {
     initializationMode: cpuInput.particleInitializationMode,
     simulate: cpuInput.particleSimEnabled,
     render: cpuInput.particleRenderEnabled,
-    renderEdges: cpuInput.particleEdgesEnabled,
+    renderEdges:
+      cpuInput.particleRenderEnabled &&
+      cpuInput.particleEdgesEnabled,
     edgeOpacity: cpuInput.particleEdgeOpacity,
     receiveShadows: cpuInput.particleShadowsEnabled,
     visualSmoothing: cpuInput.particleVisualSmoothing,
@@ -5366,8 +6421,8 @@ function frame(now) {
     laminarEnabled: cpuInput.fluidLaminarEnabled,
     mouseInjection: cpuInput.fluidMouseInjectionEnabled,
     mouseDown: fluidPointer.down,
-    mouseX: cameraLocked ? 0 : fluidPointer.x,
-    mouseY: cameraLocked ? 0 : fluidPointer.y,
+    mouseX: pointerLocked ? 0 : fluidPointer.x,
+    mouseY: pointerLocked ? 0 : fluidPointer.y,
     pressureIterations: cpuInput.fluidPressureIterations,
     acousticSubsteps: cpuInput.fluidAcousticSubsteps,
     dt,
@@ -5431,7 +6486,7 @@ function frame(now) {
       cameraForward: state.cameraForward,
       translation: cpuInput.splatTranslation,
       rotation: cpuInput.splatRotation,
-      scale: cpuInput.splatScale,
+      scale: splatModelScale(),
       boundsMin: voxelSystem.volumeMin,
       boundsMax: voxelSystem.volumeMax,
     });
@@ -5541,9 +6596,12 @@ function frame(now) {
         : "") +
       (cpuInput.particleSimEnabled || cpuInput.particleRenderEnabled
         ? "particles " + particleSystem.count.toLocaleString() +
-          (cpuInput.particleEdgesEnabled
-            ? " edges " + cpuInput.particleNeighborCount
-            : "") + "\n"
+          (
+            cpuInput.particleRenderEnabled &&
+            cpuInput.particleEdgesEnabled
+              ? " edges " + cpuInput.particleNeighborCount
+              : ""
+          ) + "\n"
         : "") +
       (cpuInput.fluidSimEnabled || cpuInput.fluidRenderEnabled ||
        cpuInput.fluidTestRenderEnabled
