@@ -188,8 +188,21 @@ fn fluidRayBox(origin: vec3<f32>, direction: vec3<f32>) -> vec2<f32> {
   );
 }
 
+fn pressureAlpha(value: f32) -> f32 {
+  return clamp(
+    select(
+      fluidConfig.colorPressureNegative.a,
+      fluidConfig.colorPressurePositive.a,
+      value >= 0.0
+    ),
+    0.0,
+    1.0
+  );
+}
+
 fn pressureColor(value: f32) -> vec3<f32> {
-  let amount = clamp(abs(value), 0.0, 1.0);
+  let amount =
+    clamp(abs(value), 0.0, 1.0) * pressureAlpha(value);
   let signedColor = select(
     fluidConfig.colorPressureNegative.rgb,
     fluidConfig.colorPressurePositive.rgb,
@@ -226,9 +239,17 @@ fn fluidTestVisual(world: vec3<f32>, segment: f32) -> FluidVisual {
     blendWeight
   );
 
-  let opticalDepth = 3.0 * scalar * max(segment, 1e-6);
-  let alpha = 1.0 - exp(-opticalDepth);
-  return FluidVisual(color, clamp(alpha, 0.0, 0.35));
+  let opticalDepth = 12.0 * scalar * max(segment, 1e-6);
+  let componentAlpha = mix(
+    clamp(fluidConfig.colorDye.a, 0.0, 1.0),
+    clamp(fluidConfig.colorAcousticU.a, 0.0, 1.0),
+    blendWeight
+  );
+  let alpha =
+    (1.0 - exp(-opticalDepth)) *
+    clamp(fluidConfig.colorLow.a, 0.0, 1.0) *
+    componentAlpha;
+  return FluidVisual(color, clamp(alpha, 0.0, 0.80));
 }
 
 fn fluidVisual(coord: vec3<u32>, segment: f32) -> FluidVisual {
@@ -249,20 +270,36 @@ fn fluidVisual(coord: vec3<u32>, segment: f32) -> FluidVisual {
 
   var color = fluidConfig.colorLow.rgb;
   var scalar = 0.0;
+  var opacityScale = 1.0;
 
   if (mode == 1u) {
     scalar = dye;
-    color = mix(fluidConfig.colorLow.rgb, fluidConfig.colorDye.rgb, clamp(dye,0.0,1.0));
+    opacityScale = clamp(fluidConfig.colorDye.a, 0.0, 1.0);
+    color = mix(
+      fluidConfig.colorLow.rgb,
+      fluidConfig.colorDye.rgb,
+      clamp(dye * opacityScale, 0.0, 1.0)
+    );
   } else if (mode == 2u) {
     scalar = acousticEnergy * acousticGain;
-    color =
-      fluidConfig.colorAcousticU.rgb * abs(u.x) +
-      fluidConfig.colorAcousticV.rgb * (abs(u.y) + 0.5 * length(v));
+    let uWeight =
+      abs(u.x) * clamp(fluidConfig.colorAcousticU.a, 0.0, 1.0);
+    let vWeight =
+      (abs(u.y) + 0.5 * length(v)) *
+      clamp(fluidConfig.colorAcousticV.a, 0.0, 1.0);
+    let weight = max(uWeight + vWeight, 1e-6);
+    color = (
+      fluidConfig.colorAcousticU.rgb * uWeight +
+      fluidConfig.colorAcousticV.rgb * vWeight
+    ) / weight;
+    opacityScale = clamp(weight, 0.0, 1.0);
   } else if (mode == 3u) {
     scalar = abs(pressure) * acousticGain;
+    opacityScale = pressureAlpha(pressure);
     color = pressureColor(pressure);
   } else if (mode == 4u) {
     scalar = speed;
+    opacityScale = clamp(fluidConfig.colorSpeed.a, 0.0, 1.0);
     var direction = vec3<f32>(0.5);
     if (speed > 1e-6) {
       direction = normalize(velocity) * 0.5 + vec3<f32>(0.5);
@@ -271,9 +308,15 @@ fn fluidVisual(coord: vec3<u32>, segment: f32) -> FluidVisual {
   } else if (mode == 5u) {
     let vort = fluidCurlMagnitude(vec3<i32>(coord));
     scalar = vort;
-    color = mix(fluidConfig.colorLow.rgb, fluidConfig.colorVorticity.rgb, clamp(vort,0.0,1.0));
+    opacityScale = clamp(fluidConfig.colorVorticity.a, 0.0, 1.0);
+    color = mix(
+      fluidConfig.colorLow.rgb,
+      fluidConfig.colorVorticity.rgb,
+      clamp(vort * opacityScale, 0.0, 1.0)
+    );
   } else if (mode == 6u) {
     scalar = abs(divergence);
+    opacityScale = pressureAlpha(divergence);
     color = pressureColor(divergence);
   } else {
     let dyeMix = clamp(dye, 0.0, 1.0);
@@ -281,8 +324,11 @@ fn fluidVisual(coord: vec3<u32>, segment: f32) -> FluidVisual {
     let acousticMix = clamp(acousticAmplitude * acousticGain, 0.0, 1.0);
     let pressureMix = clamp(abs(pressure) * 0.65, 0.0, 1.0);
 
-    let uWeight = abs(u.x);
-    let vWeight = abs(u.y) + 0.5 * length(v);
+    let uWeight =
+      abs(u.x) * clamp(fluidConfig.colorAcousticU.a, 0.0, 1.0);
+    let vWeight =
+      (abs(u.y) + 0.5 * length(v)) *
+      clamp(fluidConfig.colorAcousticV.a, 0.0, 1.0);
     let waveWeight = max(uWeight + vWeight, 1e-6);
     let waveColor = (
       fluidConfig.colorAcousticU.rgb * uWeight +
@@ -292,26 +338,45 @@ fn fluidVisual(coord: vec3<u32>, segment: f32) -> FluidVisual {
     var combinedColor = mix(
       fluidConfig.colorLow.rgb,
       fluidConfig.colorDye.rgb,
-      dyeMix
+      dyeMix * clamp(fluidConfig.colorDye.a, 0.0, 1.0)
     );
-    combinedColor = mix(combinedColor, waveColor, acousticMix * 0.65);
+    combinedColor = mix(
+      combinedColor,
+      waveColor,
+      acousticMix * 0.65 * clamp(waveWeight, 0.0, 1.0)
+    );
     // Pressure is a global projection field, not fluid density. Let it tint
     // visible fluid, but never allow low-amplitude pressure across the whole
     // box to create opacity and black out the frame.
-    color = mix(combinedColor, pressureColor(pressure), pressureMix * 0.25);
+    color = mix(
+      combinedColor,
+      pressureColor(pressure),
+      pressureMix * 0.25 * pressureAlpha(pressure)
+    );
 
     let acousticOpacity = max(
-      acousticEnergy * 0.25 * acousticGain - 1e-5,
+      acousticEnergy * 0.25 * acousticGain *
+      max(
+        clamp(fluidConfig.colorAcousticU.a, 0.0, 1.0),
+        clamp(fluidConfig.colorAcousticV.a, 0.0, 1.0)
+      ) - 1e-5,
       0.0
     );
-    scalar = max(dye, acousticOpacity);
+    scalar = max(
+      dye * clamp(fluidConfig.colorDye.a, 0.0, 1.0),
+      acousticOpacity
+    );
   }
 
   // Integrate opacity in world distance. Multiplying by grid resolution made
   // the same physical volume 64x denser at the default 64^3 resolution and
   // quickly turned low-amplitude acoustic state into a nearly opaque blanket.
   let opticalDepth =
-    densityGain * max(scalar, 0.0) * max(segment, 1e-6);
+    densityGain *
+    max(scalar, 0.0) *
+    max(segment, 1e-6) *
+    clamp(fluidConfig.colorLow.a, 0.0, 1.0) *
+    opacityScale;
   let alpha = 1.0 - exp(-opticalDepth);
   return FluidVisual(color, clamp(alpha,0.0,0.98));
 }
@@ -351,7 +416,12 @@ fn fluidFragment(in: VertexOut) -> @location(0) vec4<f32> {
   let opaqueT = opaqueDepth / rayForward;
 
   let start = max(interval.x, 0.0);
-  let stop = min(interval.y, opaqueT);
+  // Diagnostic test rendering must prove the volume renderer itself works,
+  // independently of field-depth composition.
+  var stop = min(interval.y, opaqueT);
+  if ((fluidConfig.flags.w & 2u) == 0u || (fluidConfig.flags.w & 1u) != 0u) {
+    stop = interval.y;
+  }
   if (stop <= start) { discard; }
 
   let stepLength = max(fluidConfig.volumeMaxCell.w, 1e-6);
@@ -363,7 +433,7 @@ fn fluidFragment(in: VertexOut) -> @location(0) vec4<f32> {
     let segment = min(stepLength, stop - t);
     let world = origin + direction * (t + segment * 0.5);
     var visual: FluidVisual;
-    if (fluidConfig.flags.w != 0u) {
+    if ((fluidConfig.flags.w & 1u) != 0u) {
       visual = fluidTestVisual(world, segment);
     } else {
       visual = fluidVisual(fluidCoord(world), segment);

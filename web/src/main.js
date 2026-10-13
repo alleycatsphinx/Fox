@@ -1,11 +1,12 @@
 import { CONFIG, CONFIG_BYTES, createDefaultState, packConfig } from "./config.js?v=20261009-17";
-import { createVoxelSystem } from "./voxel.js?v=20261011-34";
+import { createVoxelSystem } from "./voxel.js?v=20261012-37";
 import { createNavigationSystem } from "./navigation.js";
-import { createGaussianSplatSystem } from "./splat.js?v=20261012-52";
-import { createParticleSystem } from "./particles.js?v=20261012-59";
-import { createFluidSystem } from "./fluid.js?v=20261011-43";
+import { createGaussianSplatSystem } from "./splat.js?v=20261012-53";
+import { createParticleSystem } from "./particles.js?v=20261012-68";
+import { createFluidSystem } from "./fluid.js?v=20261012-51";
 
 const CONFIG_SCHEMA_VERSION = 34;
+const FOX_BUILD_VERSION = 84;
 
 const canvas = document.querySelector("#view");
 const hud = document.querySelector("#hud");
@@ -21,6 +22,7 @@ const savePresetButton = document.querySelector("#save-preset");
 const presetList = document.querySelector("#preset-list");
 const configStatus = document.querySelector("#config-status");
 const cameraStatus = document.querySelector("#camera-status");
+const stopDemoButton = document.querySelector("#stop-demo");
 const analysisTest = document.querySelector("#analysis-test");
 const runAnalysisButton = document.querySelector("#run-analysis");
 const analysisResults = document.querySelector("#analysis-results");
@@ -37,12 +39,13 @@ controlsToggle.id = "controls-toggle";
 controlsToggle.type = "button";
 controlsToggle.textContent = String.fromCharCode(9660);
 const controlsTitleText = document.createElement("span");
-controlsTitleText.textContent = "FOX CONFIGURATION";
+controlsTitleText.textContent = "FOX CONFIGURATION · v" + FOX_BUILD_VERSION;
 controlsTitle.append(controlsToggle, controlsTitleText);
 
 const controlsBody = document.createElement("div");
 controlsBody.id = "controls-body";
-controlsBody.append(cameraStatus, configActions, controlFields);
+controlsBody.append(configActions, controlFields);
+document.body.append(cameraStatus);
 analysisPanel.querySelector("summary").textContent = "tests";
 analysisPanel.classList.add("subgroup");
 controlsPanel.append(controlsBody);
@@ -88,8 +91,19 @@ if (subgroupFeatureAvailable) {
 }
 const device = await adapter.requestDevice({
   requiredFeatures: optionalFeatures,
+  requiredLimits: {
+    maxStorageBufferBindingSize:
+      adapter.limits.maxStorageBufferBindingSize,
+    maxBufferSize: adapter.limits.maxBufferSize,
+  },
 });
 device.lost.then((info) => fail("WebGPU device lost: " + (info.message || info.reason)));
+device.addEventListener("uncapturederror", (event) => {
+  const message = event.error?.message || String(event.error || "unknown WebGPU error");
+  console.error("Fox WebGPU validation error:", message);
+  errorPanel.style.display = "grid";
+  errorPanel.textContent = "WebGPU validation error: " + message;
+});
 
 const context = canvas.getContext("webgpu");
 const canvasFormat = navigator.gpu.getPreferredCanvasFormat();
@@ -108,7 +122,7 @@ const [
   refineSelectWGSL,
   refineSelectSubgroupWGSL,
 ] = await Promise.all([
-  fetch("./src/shaders/field.wgsl?v=20261012-61").then((r) => {
+  fetch("./src/shaders/field.wgsl?v=20261012-72").then((r) => {
     if (!r.ok) throw new Error("field.wgsl: " + r.status);
     return r.text();
   }),
@@ -116,15 +130,15 @@ const [
     if (!r.ok) throw new Error("present.wgsl: " + r.status);
     return r.text();
   }),
-  fetch("./src/shaders/particles.wgsl?v=20261012-58").then((r) => {
+  fetch("./src/shaders/particles.wgsl?v=20261012-67").then((r) => {
     if (!r.ok) throw new Error("particles.wgsl: " + r.status);
     return r.text();
   }),
-  fetch("./src/shaders/fluid-sim.wgsl?v=20261012-59").then((r) => {
+  fetch("./src/shaders/fluid-sim.wgsl?v=20261012-66").then((r) => {
     if (!r.ok) throw new Error("fluid-sim.wgsl: " + r.status);
     return r.text();
   }),
-  fetch("./src/shaders/fluid-render.wgsl?v=20261012-59").then((r) => {
+  fetch("./src/shaders/fluid-render.wgsl?v=20261012-65").then((r) => {
     if (!r.ok) throw new Error("fluid-render.wgsl: " + r.status);
     return r.text();
   }),
@@ -231,6 +245,22 @@ const voxelSystem = await createVoxelSystem(
     splatVoxelSourceBuffer: splatSystem.voxelBuffer,
   }
 );
+device.pushErrorScope("validation");
+let fluidSystem = createFluidSystem(
+  device,
+  fluidSimulationModule,
+  fluidRenderModule,
+  configBuffer,
+  navigationSystem.stateBuffer,
+  voxelSystem.particleCollisionResources,
+  "rgba8unorm",
+  64
+);
+const fluidPipelineError = await device.popErrorScope();
+if (fluidPipelineError) {
+  fail("Fox Fluid pipeline validation failed: " + fluidPipelineError.message);
+}
+
 const particleSystem = createParticleSystem(
   device,
   fieldModule,
@@ -238,17 +268,64 @@ const particleSystem = createParticleSystem(
   configBuffer,
   navigationSystem.stateBuffer,
   voxelSystem.particleCollisionResources,
+  fluidSystem.particleResources,
   "rgba8unorm"
 );
-const fluidSystem = createFluidSystem(
-  device,
-  fluidSimulationModule,
-  fluidRenderModule,
-  configBuffer,
-  navigationSystem.stateBuffer,
-  voxelSystem.particleCollisionResources,
-  "rgba8unorm"
-);
+
+const FLUID_RESOLUTION_CANDIDATES = [32, 64, 96, 128, 160, 192, 256];
+const fluidResolutionChoices = FLUID_RESOLUTION_CANDIDATES
+  .filter((dimension) => {
+    const cells = dimension ** 3;
+    const largestStorageBuffer = cells * 16;
+    return (
+      largestStorageBuffer <= device.limits.maxStorageBufferBindingSize &&
+      largestStorageBuffer <= device.limits.maxBufferSize
+    );
+  })
+  .map((dimension) => {
+    const approximateMiB = Math.round(
+      dimension ** 3 * 76 / (1024 * 1024)
+    );
+    return {
+      value: dimension,
+      label:
+        dimension + "³ (~" + approximateMiB + " MiB)" +
+        (dimension >= 256 ? " experimental" : ""),
+    };
+  });
+
+function nearestFluidResolution(value) {
+  const choices = fluidResolutionChoices.map((choice) => choice.value);
+  if (!choices.length) return 64;
+  const target = Number(value) || 64;
+  return choices.reduce((best, candidate) =>
+    Math.abs(candidate - target) < Math.abs(best - target)
+      ? candidate
+      : best
+  );
+}
+
+function ensureFluidResolution() {
+  const requested = nearestFluidResolution(cpuInput.fluidResolution);
+  cpuInput.fluidResolution = requested;
+  if (requested === fluidSystem.dimension) return;
+
+  const previous = fluidSystem;
+  const replacement = createFluidSystem(
+    device,
+    fluidSimulationModule,
+    fluidRenderModule,
+    configBuffer,
+    navigationSystem.stateBuffer,
+    voxelSystem.particleCollisionResources,
+    "rgba8unorm",
+    requested
+  );
+  replacement.setFieldDepthView(fieldDepthView);
+  fluidSystem = replacement;
+  particleSystem.setFluidResources(replacement.particleResources);
+  previous.destroy();
+}
 
 const PICK_RESULT_BYTES = 48;
 const pickRequestBuffer = device.createBuffer({
@@ -273,12 +350,6 @@ const sampler = device.createSampler({
   minFilter: "linear",
 });
 
-const fieldPipeline = device.createComputePipeline({
-  label: "Field / Implicit",
-  layout: "auto",
-  compute: { module: fieldModule, entryPoint: "fieldMain" },
-});
-
 const pickPipeline = device.createComputePipeline({
   label: "Field / Pick",
   layout: "auto",
@@ -295,6 +366,44 @@ const pickBindGroup = device.createBindGroup({
     { binding: 30, resource: { buffer: navigationSystem.stateBuffer } },
   ],
 });
+
+const sculptPickResultBuffer = device.createBuffer({
+  label: "Voxel Sculpt Pick Result",
+  size: PICK_RESULT_BYTES,
+  usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
+});
+const sculptPickReadbackBuffer = device.createBuffer({
+  label: "Voxel Sculpt Pick Readback",
+  size: PICK_RESULT_BYTES,
+  usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+});
+const sculptPickPipeline = device.createComputePipeline({
+  label: "Voxel / Sculpt Pick",
+  layout: "auto",
+  compute: { module: fieldModule, entryPoint: "sculptPickMain" },
+});
+const sculptVoxelResources = voxelSystem.particleCollisionResources;
+const sculptPickBindGroup = device.createBindGroup({
+  label: "Voxel / Sculpt Pick Bind Group",
+  layout: sculptPickPipeline.getBindGroupLayout(0),
+  entries: [
+    { binding: 0, resource: { buffer: configBuffer } },
+    { binding: 2, resource: { buffer: pickRequestBuffer } },
+    { binding: 3, resource: { buffer: sculptPickResultBuffer } },
+    { binding: 6, resource: { buffer: sculptVoxelResources.voxelConfigBuffer } },
+    { binding: 7, resource: { buffer: sculptVoxelResources.pageTableBuffer } },
+    { binding: 9, resource: { buffer: sculptVoxelResources.brickDistanceBuffer } },
+    { binding: 15, resource: { buffer: sculptVoxelResources.refinedDistanceBuffer } },
+    { binding: 20, resource: { buffer: sculptVoxelResources.refinedNodeBuffer } },
+    { binding: 25, resource: { buffer: sculptVoxelResources.grandchildDistanceBuffer } },
+    { binding: 30, resource: { buffer: navigationSystem.stateBuffer } },
+  ],
+});
+
+let sculptCursor = null;
+let sculptPickBusy = false;
+let sculptLastPickAt = -Infinity;
+let sculptPainting = false;
 
 const presentPipeline = device.createRenderPipeline({
   label: "Present",
@@ -387,13 +496,6 @@ const systems = [
     ],
   },
   {
-    name: "fluid-render",
-    kind: "custom",
-    enabled: () =>
-      cpuInput.fluidRenderEnabled || cpuInput.fluidTestRenderEnabled,
-    encode: (encoder) => fluidSystem.encodeRender(encoder, fieldView),
-  },
-  {
     name: "splat-render",
     kind: "custom",
     enabled: () => cpuInput.splatEnabled && splatSystem.count > 0,
@@ -405,6 +507,19 @@ const systems = [
     enabled: () =>
       cpuInput.particleRenderEnabled || cpuInput.particleEdgesEnabled,
     encode: (encoder) => particleSystem.encodeRender(encoder, fieldView),
+  },
+  {
+    name: "fluid-render",
+    kind: "custom",
+    enabled: () =>
+      cpuInput.fluidRenderEnabled && !cpuInput.fluidTestRenderEnabled,
+    encode: (encoder) => fluidSystem.encodeRender(encoder, fieldView),
+  },
+  {
+    name: "fluid-test-render",
+    kind: "custom",
+    enabled: () => cpuInput.fluidTestRenderEnabled,
+    encode: (encoder) => fluidSystem.encodeRender(encoder, fieldView),
   },
   {
     name: "voxel-timing-resolve",
@@ -453,6 +568,9 @@ const cpuInput = {
   diagnosticComputeEnabled: false,
   diagnosticReverseEnabled: false,
   telemetryUiEnabled: true,
+  cameraStatusEnabled: false,
+  demoModeEnabled: false,
+  demoDurationSeconds: 8,
   kernelsUiEnabled: false,
   adaptiveFpsEnabled: false,
   adaptiveFpsTarget: 60,
@@ -472,6 +590,9 @@ const cpuInput = {
   voxelChildBrickWireframeEnabled: false,
   voxelAdaptiveCellWireframeEnabled: false,
   voxelAdaptiveWireframeXray: true,
+  sculptEnabled: false,
+  sculptAdd: true,
+  sculptRadius: 0.05,
   voxelWireframeTint: [1, 1, 1],
   fieldRenderEnabled: true,
   fieldVoxelizeEnabled: true,
@@ -494,6 +615,11 @@ const cpuInput = {
   particleRenderEnabled: false,
   particleEdgesEnabled: false,
   particleEdgeOpacity: 0.22,
+  particleShadowsEnabled: false,
+  particleVisualSmoothing: 0,
+  particleHaze: 1,
+  particleFluidInfluence: 1,
+  particleFluidVisual: 1,
   particleRainEnabled: false,
   particleImplicitCollision: true,
   particleVoxelCollision: false,
@@ -518,8 +644,10 @@ const cpuInput = {
   particleRenderMode: 0,
 
   fluidSimEnabled: false,
+  fluidResolution: 64,
   fluidRenderEnabled: false,
   fluidTestRenderEnabled: false,
+  fluidDepthOcclusionEnabled: true,
   fluidMouseInjectionEnabled: true,
   fluidImplicitCollision: true,
   fluidVoxelCollision: true,
@@ -553,14 +681,14 @@ const cpuInput = {
   fluidVisualizationMode: 0,
   fluidDensityGain: 1,
   fluidAcousticGain: 1,
-  fluidColorLow: [0.03, 0.05, 0.08],
-  fluidColorDye: [0.75, 0.9, 1.0],
-  fluidColorSpeed: [1.0, 0.7, 0.25],
-  fluidColorAcousticU: [0.2, 0.5, 1.0],
-  fluidColorAcousticV: [1.0, 0.2, 0.15],
-  fluidColorPressureNegative: [0.15, 0.35, 1.0],
-  fluidColorPressurePositive: [1.0, 0.25, 0.1],
-  fluidColorVorticity: [0.9, 0.2, 1.0],
+  fluidColorLow: [0.03, 0.05, 0.08, 1],
+  fluidColorDye: [0.75, 0.9, 1.0, 1],
+  fluidColorSpeed: [1.0, 0.7, 0.25, 1],
+  fluidColorAcousticU: [0.2, 0.5, 1.0, 1],
+  fluidColorAcousticV: [1.0, 0.2, 0.15, 1],
+  fluidColorPressureNegative: [0.15, 0.35, 1.0, 1],
+  fluidColorPressurePositive: [1.0, 0.25, 0.1, 1],
+  fluidColorVorticity: [0.9, 0.2, 1.0, 1],
 
   uiFontSize: 12,
   uiSliderWidth: 82,
@@ -599,6 +727,7 @@ const field = (label, key, index = null, options = {}) => ({
   cpuOnly: options.cpuOnly ?? false,
   boolean: options.boolean ?? false,
   color: options.color ?? false,
+  alpha: options.alpha ?? false,
   text: options.text ?? false,
   choices: options.choices ?? null,
 });
@@ -734,12 +863,78 @@ const CONFIG_GROUPS = [
           cpuOnly: true, min: 0, max: 1, step: 0.001,
         }),
       ]),
+      subgroup("fluid", [
+          field("render", "fluidRenderEnabled", null, {
+            cpuOnly: true, boolean: true,
+          }),
+          field("test render", "fluidTestRenderEnabled", null, {
+            cpuOnly: true, boolean: true,
+          }),
+          field("depth occlusion", "fluidDepthOcclusionEnabled", null, {
+            cpuOnly: true, boolean: true,
+          }),
+          field("mode", "fluidVisualizationMode", null, {
+            cpuOnly: true,
+            integer: true,
+            choices: [
+              { value: 0, label: "dye + pressure" },
+              { value: 1, label: "dye" },
+              { value: 2, label: "acoustic UV" },
+              { value: 3, label: "pressure" },
+              { value: 4, label: "speed + direction" },
+              { value: 5, label: "vorticity" },
+              { value: 6, label: "divergence" },
+            ],
+          }),
+          field("density", "fluidDensityGain", null, {
+            cpuOnly: true, min: 0, max: 16, step: 0.01,
+          }),
+          field("acoustic gain", "fluidAcousticGain", null, {
+            cpuOnly: true, min: 0, max: 16, step: 0.01,
+          }),
+          subgroup("colors", [
+            field("background", "fluidColorLow", null, {
+              cpuOnly: true, color: true, alpha: true,
+            }),
+            field("dye", "fluidColorDye", null, {
+              cpuOnly: true, color: true, alpha: true,
+            }),
+            field("speed", "fluidColorSpeed", null, {
+              cpuOnly: true, color: true, alpha: true,
+            }),
+            field("acoustic U", "fluidColorAcousticU", null, {
+              cpuOnly: true, color: true, alpha: true,
+            }),
+            field("acoustic V", "fluidColorAcousticV", null, {
+              cpuOnly: true, color: true, alpha: true,
+            }),
+            field("pressure negative", "fluidColorPressureNegative", null, {
+              cpuOnly: true, color: true, alpha: true,
+            }),
+            field("pressure positive", "fluidColorPressurePositive", null, {
+              cpuOnly: true, color: true, alpha: true,
+            }),
+            field("vorticity", "fluidColorVorticity", null, {
+              cpuOnly: true, color: true, alpha: true,
+            }),
+          ]),
+        ]),
       subgroup("particles", [
         field("neighbor edges", "particleEdgesEnabled", null, {
           cpuOnly: true, boolean: true,
         }),
         field("edge opacity", "particleEdgeOpacity", null, {
           cpuOnly: true, min: 0, max: 1, step: 0.01,
+        }),
+        field("receive shadows", "particleShadowsEnabled", null, { cpuOnly: true, boolean: true }),
+        field("motion smoothing", "particleVisualSmoothing", null, {
+          cpuOnly: true, min: 0, max: 1, step: 0.01,
+        }),
+        field("haze", "particleHaze", null, {
+          cpuOnly: true, min: 0, max: 1, step: 0.01,
+        }),
+        field("fluid tint", "particleFluidVisual", null, {
+          cpuOnly: true, min: 0, max: 4, step: 0.01,
         }),
       ]),
       subgroup("voxel", [
@@ -1069,6 +1264,9 @@ const CONFIG_GROUPS = [
           field("surface attraction", "particleSurfaceAttraction", null, {
             cpuOnly: true, min: 0, max: 10, step: 0.01,
           }),
+          field("fluid coupling", "particleFluidInfluence", null, {
+            cpuOnly: true, min: 0, max: 20, step: 0.01,
+          }),
           subgroup("flocking", [
             field("separation", "particleBoidsSeparation", null, {
               cpuOnly: true, min: 0, max: 10, step: 0.01,
@@ -1125,6 +1323,11 @@ const CONFIG_GROUPS = [
           cpuOnly: true, boolean: true,
         }),
         actionField("reset", "resetFluid", "Reset"),
+        field("resolution", "fluidResolution", null, {
+          cpuOnly: true,
+          integer: true,
+          choices: fluidResolutionChoices,
+        }),
         subgroup("collision", [
           field("implicit field", "fluidImplicitCollision", null, {
             cpuOnly: true, boolean: true,
@@ -1233,56 +1436,6 @@ const CONFIG_GROUPS = [
             cpuOnly: true, min: 0, max: 32, step: 0.01,
           }),
         ]),
-        subgroup("visualization", [
-          field("test render", "fluidTestRenderEnabled", null, {
-            cpuOnly: true, boolean: true,
-          }),
-          field("mode", "fluidVisualizationMode", null, {
-            cpuOnly: true,
-            integer: true,
-            choices: [
-              { value: 0, label: "dye + pressure" },
-              { value: 1, label: "dye" },
-              { value: 2, label: "acoustic UV" },
-              { value: 3, label: "pressure" },
-              { value: 4, label: "speed + direction" },
-              { value: 5, label: "vorticity" },
-              { value: 6, label: "divergence" },
-            ],
-          }),
-          field("density", "fluidDensityGain", null, {
-            cpuOnly: true, min: 0, max: 16, step: 0.01,
-          }),
-          field("acoustic gain", "fluidAcousticGain", null, {
-            cpuOnly: true, min: 0, max: 16, step: 0.01,
-          }),
-          subgroup("colors", [
-            field("background", "fluidColorLow", null, {
-              cpuOnly: true, color: true,
-            }),
-            field("dye", "fluidColorDye", null, {
-              cpuOnly: true, color: true,
-            }),
-            field("speed", "fluidColorSpeed", null, {
-              cpuOnly: true, color: true,
-            }),
-            field("acoustic U", "fluidColorAcousticU", null, {
-              cpuOnly: true, color: true,
-            }),
-            field("acoustic V", "fluidColorAcousticV", null, {
-              cpuOnly: true, color: true,
-            }),
-            field("pressure negative", "fluidColorPressureNegative", null, {
-              cpuOnly: true, color: true,
-            }),
-            field("pressure positive", "fluidColorPressurePositive", null, {
-              cpuOnly: true, color: true,
-            }),
-            field("vorticity", "fluidColorVorticity", null, {
-              cpuOnly: true, color: true,
-            }),
-          ]),
-        ]),
       ], { open: true }),
     ],
   },
@@ -1315,12 +1468,26 @@ const CONFIG_GROUPS = [
           { value: 2, label: "6-direction macro skips" },
         ],
       }),
+      subgroup("sculpt", [
+        field("active", "sculptEnabled", null, {
+          cpuOnly: true, boolean: true,
+        }),
+        field("add (off = remove)", "sculptAdd", null, {
+          cpuOnly: true, boolean: true,
+        }),
+        field("radius", "sculptRadius", null, {
+          cpuOnly: true, min: 0.002, max: 0.25, step: 0.001,
+        }),
+      ]),
     ],
   },
   {
-    name: "telemetry",
+    name: "display",
     fields: [
       field("ui", "telemetryUiEnabled", null, {
+        cpuOnly: true, boolean: true,
+      }),
+      field("camera status", "cameraStatusEnabled", null, {
         cpuOnly: true, boolean: true,
       }),
     ],
@@ -1389,6 +1556,14 @@ function restructureConfigGroups() {
         nestedConfigGroup(input),
         nestedConfigGroup(motion),
         nestedConfigGroup(position),
+        subgroup("demo mode", [
+          field("active", "demoModeEnabled", null, {
+            cpuOnly: true, boolean: true,
+          }),
+          field("duration coefficient (seconds)", "demoDurationSeconds", null, {
+            cpuOnly: true, min: 1, max: 120, step: 0.5,
+          }),
+        ]),
       ],
     });
   }
@@ -1430,7 +1605,11 @@ function restructureConfigGroups() {
       );
       particles.fields = [
         ...(edge ? [edge] : []),
+        field("receive shadows", "particleShadowsEnabled", null, { cpuOnly: true, boolean: true }),
         ...(edgeOpacity ? [edgeOpacity] : []),
+        field("motion smoothing", "particleVisualSmoothing", null, { cpuOnly: true, min: 0, max: 1, step: 0.01 }),
+        field("haze", "particleHaze", null, { cpuOnly: true, min: 0, max: 1, step: 0.01 }),
+        field("fluid tint", "particleFluidVisual", null, { cpuOnly: true, min: 0, max: 4, step: 0.01 }),
         field("mode", "particleRenderMode", null, {
           cpuOnly: true,
           integer: true,
@@ -1508,7 +1687,7 @@ function restructureConfigGroups() {
   }
   if (encoder) encoder.name = "encoding";
 
-  const telemetry = configGroupNamed("telemetry");
+  const telemetry = configGroupNamed("display") ?? configGroupNamed("telemetry");
   if (telemetry) {
     telemetry.name = "display";
     const toggle = telemetry.fields.find(
@@ -1614,7 +1793,7 @@ async function loadSplatUrlFromControls() {
 async function loadLocalSplatFile(file) {
   if (!file) return;
   const name = file.name.toLowerCase();
-  if (!name.endsWith(".splat") && !name.endsWith(".ply")) {
+  if (!name.endsWith(".splat") && !name.endsWith(".ply") && !name.endsWith(".zip")) {
     cpuInput.splatStatus = "unsupported file: " + file.name;
     refreshControls();
     return;
@@ -1632,7 +1811,7 @@ async function loadLocalSplatFile(file) {
 
 const splatFilePicker = document.createElement("input");
 splatFilePicker.type = "file";
-splatFilePicker.accept = ".ply,.splat,application/octet-stream";
+splatFilePicker.accept = ".ply,.splat,.zip,application/zip,application/octet-stream";
 splatFilePicker.hidden = true;
 document.body.append(splatFilePicker);
 splatFilePicker.addEventListener("change", () => {
@@ -1674,6 +1853,84 @@ function applyUiPreferences() {
   );
 }
 
+let demoRunning = false;
+let demoPresetIds = [];
+let demoPresetIndex = 0;
+let demoNextAt = 0;
+
+function collapseControlsForDemo() {
+  if (controlsPanel.classList.contains("collapsed")) return;
+  const rect = controlsPanel.getBoundingClientRect();
+  controlsPanel.style.width = rect.width + "px";
+  controlsPanel.style.height = rect.height + "px";
+  controlsPanel.classList.add("collapsed");
+  controlsToggle.textContent = String.fromCharCode(9658);
+  closePrecisionPanel();
+}
+
+function loadDemoPreset(id) {
+  const panelLayout = panelGeometrySnapshot();
+  const durationSeconds = cpuInput.demoDurationSeconds;
+  const loaded = loadPreset(id);
+  cpuInput.demoModeEnabled = true;
+  cpuInput.demoDurationSeconds = durationSeconds;
+  applyPanelGeometry(panelLayout);
+  refreshControls();
+  return loaded;
+}
+
+function startDemoMode(now) {
+  const presets = readPresetStore();
+  if (!presets.length) {
+    cpuInput.demoModeEnabled = false;
+    refreshControls();
+    setConfigStatus("demo needs at least one preset");
+    return;
+  }
+  demoRunning = true;
+  demoPresetIds = presets.map((preset) => preset.id);
+  demoPresetIndex = 0;
+  stopDemoButton.hidden = false;
+  collapseControlsForDemo();
+
+  loadDemoPreset(demoPresetIds[demoPresetIndex]);
+  demoPresetIndex = (demoPresetIndex + 1) % demoPresetIds.length;
+  demoNextAt =
+    now + Math.max(Number(cpuInput.demoDurationSeconds) || 8, 1) * 1000;
+}
+
+function stopDemoMode() {
+  demoRunning = false;
+  demoPresetIds = [];
+  demoPresetIndex = 0;
+  demoNextAt = 0;
+  stopDemoButton.hidden = true;
+}
+
+function updateDemoMode(now) {
+  if (cpuInput.demoModeEnabled && !demoRunning) {
+    startDemoMode(now);
+    return;
+  }
+  if (!cpuInput.demoModeEnabled && demoRunning) {
+    stopDemoMode();
+    return;
+  }
+  if (!demoRunning || now < demoNextAt || !demoPresetIds.length) return;
+
+  loadDemoPreset(demoPresetIds[demoPresetIndex]);
+  demoPresetIndex = (demoPresetIndex + 1) % demoPresetIds.length;
+  demoNextAt =
+    now + Math.max(Number(cpuInput.demoDurationSeconds) || 8, 1) * 1000;
+}
+
+stopDemoButton.addEventListener("click", () => {
+  cpuInput.demoModeEnabled = false;
+  stopDemoMode();
+  refreshControls();
+});
+
+
 function setSpecValue(spec, next) {
   if (spec.cpuOnly) {
     if (spec.index == null) cpuInput[spec.key] = next;
@@ -1682,6 +1939,9 @@ function setSpecValue(spec, next) {
     if (spec.key === "telemetryUiEnabled") {
       hud.style.display = next ? "" : "none";
     }
+    if (spec.key === "cameraStatusEnabled") {
+      refreshCameraStatus();
+    }
     if (spec.key === "kernelsUiEnabled") {
       kernelHud.hidden = !next;
     }
@@ -1689,7 +1949,8 @@ function setSpecValue(spec, next) {
       adaptiveRenderScale = null;
     }
     if (spec.key === "uiFontSize" || spec.key === "uiSliderWidth") {
-      applyUiPreferences();
+
+applyUiPreferences();
     }
 
     if (
@@ -1763,8 +2024,15 @@ function colorHex(value) {
 function setColorSpec(spec, hex) {
   const current = getSpecValue(spec);
   const rgb = [1, 3, 5].map((offset) => parseInt(hex.slice(offset, offset + 2), 16) / 255);
-  const next = Array.isArray(current) && current.length >= 4
-    ? [rgb[0], rgb[1], rgb[2], current[3] ?? 1]
+  const next = spec.alpha
+    ? [
+        rgb[0],
+        rgb[1],
+        rgb[2],
+        Array.isArray(current) && Number.isFinite(current[3])
+          ? current[3]
+          : 1,
+      ]
     : [rgb[0], rgb[1], rgb[2]];
   setSpecValue(spec, next);
 }
@@ -1921,13 +2189,55 @@ function buildControls() {
         row.append(button);
         controlInputs.push({ kind: "boolean", spec, input: button });
       } else if (spec.color) {
+        const widget = document.createElement("div");
+        widget.className = "color-alpha-control control-widget";
         const input = document.createElement("input");
         input.type = "color";
-        input.className = "color-control control-widget";
+        input.className = "color-control";
         input.value = colorHex(getSpecValue(spec));
         input.addEventListener("input", () => setColorSpec(spec, input.value));
-        row.append(input);
-        controlInputs.push({ kind: "color", spec, input });
+        widget.append(input);
+
+        let alpha = null;
+        let alphaValue = null;
+        if (spec.alpha) {
+          alpha = document.createElement("input");
+          alpha.type = "range";
+          alpha.min = "0";
+          alpha.max = "1";
+          alpha.step = "0.01";
+          alpha.className = "color-alpha-slider";
+          const current = getSpecValue(spec);
+          alpha.value = String(
+            Array.isArray(current) && Number.isFinite(current[3])
+              ? current[3]
+              : 1
+          );
+          alphaValue = document.createElement("span");
+          alphaValue.className = "color-alpha-value";
+          alphaValue.textContent = "α " + Number(alpha.value).toFixed(2);
+          alpha.addEventListener("input", () => {
+            const currentValue = getSpecValue(spec);
+            const next = Array.isArray(currentValue)
+              ? [...currentValue]
+              : [1, 1, 1, 1];
+            while (next.length < 4) next.push(1);
+            next[3] = Number(alpha.value);
+            setSpecValue(spec, next);
+            alphaValue.textContent =
+              "α " + Number(alpha.value).toFixed(2);
+          });
+          widget.append(alpha, alphaValue);
+        }
+
+        row.append(widget);
+        controlInputs.push({
+          kind: "color",
+          spec,
+          input,
+          alpha,
+          alphaValue,
+        });
       } else if (spec.text) {
         const input = document.createElement("input");
         input.type = "text";
@@ -2057,7 +2367,20 @@ function refreshControls() {
         ? "◼"
         : "◻";
     } else if (kind === "color") {
-      if (document.activeElement !== input) input.value = colorHex(getSpecValue(spec));
+      const value = getSpecValue(spec);
+      if (document.activeElement !== input) {
+        input.value = colorHex(value);
+      }
+      if (record.alpha && document.activeElement !== record.alpha) {
+        const alpha =
+          Array.isArray(value) && Number.isFinite(value[3])
+            ? value[3]
+            : 1;
+        record.alpha.value = String(alpha);
+        if (record.alphaValue) {
+          record.alphaValue.textContent = "α " + alpha.toFixed(2);
+        }
+      }
     } else if (kind === "number") {
       if (![record.minInput, record.maxInput, record.slider, record.valueInput]
         .includes(document.activeElement)) {
@@ -2345,6 +2668,11 @@ function configSnapshot() {
         adaptiveCellWireframes: cpuInput.voxelAdaptiveCellWireframeEnabled,
         adaptiveWireframeXray: cpuInput.voxelAdaptiveWireframeXray,
         tint: [...cpuInput.voxelWireframeTint],
+        sculpt: {
+          enabled: cpuInput.sculptEnabled,
+          add: cpuInput.sculptAdd,
+          radius: cpuInput.sculptRadius,
+        },
       },
       particles: {
         simulate: cpuInput.particleSimEnabled,
@@ -2352,6 +2680,11 @@ function configSnapshot() {
         render: cpuInput.particleRenderEnabled,
         edges: cpuInput.particleEdgesEnabled,
         edgeOpacity: cpuInput.particleEdgeOpacity,
+        receiveShadows: cpuInput.particleShadowsEnabled,
+        visualSmoothing: cpuInput.particleVisualSmoothing,
+        haze: cpuInput.particleHaze,
+        fluidInfluence: cpuInput.particleFluidInfluence,
+        fluidVisual: cpuInput.particleFluidVisual,
         rain: cpuInput.particleRainEnabled,
         implicitCollision: cpuInput.particleImplicitCollision,
         voxelCollision: cpuInput.particleVoxelCollision,
@@ -2377,8 +2710,10 @@ function configSnapshot() {
       },
       fluid: {
         simulate: cpuInput.fluidSimEnabled,
+        resolution: cpuInput.fluidResolution,
         render: cpuInput.fluidRenderEnabled,
         testRender: cpuInput.fluidTestRenderEnabled,
+        depthOcclusion: cpuInput.fluidDepthOcclusionEnabled,
         mouseInjection: cpuInput.fluidMouseInjectionEnabled,
         implicitCollision: cpuInput.fluidImplicitCollision,
         voxelCollision: cpuInput.fluidVoxelCollision,
@@ -2438,7 +2773,11 @@ function configSnapshot() {
         scale: [...cpuInput.splatScale],
       },
       telemetryUi: cpuInput.telemetryUiEnabled,
+      cameraStatus: cpuInput.cameraStatusEnabled,
       kernelsUi: cpuInput.kernelsUiEnabled,
+      demo: {
+        durationSeconds: cpuInput.demoDurationSeconds,
+      },
       adaptiveFps: {
         enabled: cpuInput.adaptiveFpsEnabled,
         target: cpuInput.adaptiveFpsTarget,
@@ -3450,6 +3789,16 @@ function applyConfig(document) {
   if (typeof cpu.telemetryUi === "boolean") {
     cpuInput.telemetryUiEnabled = cpu.telemetryUi;
   }
+  if (typeof cpu.cameraStatus === "boolean") {
+    cpuInput.cameraStatusEnabled = cpu.cameraStatus;
+  }
+  const savedDemo = cpu.demo ?? {};
+  if (Number.isFinite(savedDemo.durationSeconds)) {
+    cpuInput.demoDurationSeconds = Math.min(
+      Math.max(savedDemo.durationSeconds, 1),
+      120
+    );
+  }
   if (typeof cpu.kernelsUi === "boolean") {
     cpuInput.kernelsUiEnabled = cpu.kernelsUi;
   }
@@ -3472,6 +3821,7 @@ function applyConfig(document) {
   const particleBooleans = [
     ["simulate", "particleSimEnabled"],
     ["render", "particleRenderEnabled"],
+    ["receiveShadows", "particleShadowsEnabled"],
     ["edges", "particleEdgesEnabled"],
     ["rain", "particleRainEnabled"],
     ["mouseInjection", "particleMouseInjectionEnabled"],
@@ -3490,6 +3840,10 @@ function applyConfig(document) {
     ["neighborRadius", "particleNeighborRadius", 0.0001, 0.25, false],
     ["neighborCount", "particleNeighborCount", 1, 8, true],
     ["edgeOpacity", "particleEdgeOpacity", 0, 1, false],
+    ["visualSmoothing", "particleVisualSmoothing", 0, 1, false],
+    ["haze", "particleHaze", 0, 1, false],
+    ["fluidInfluence", "particleFluidInfluence", 0, 20, false],
+    ["fluidVisual", "particleFluidVisual", 0, 4, false],
     ["gravity", "particleGravity", -10, 10, false],
     ["damping", "particleDamping", 0, 10, false],
     ["restitution", "particleRestitution", 0, 1, false],
@@ -3518,6 +3872,7 @@ function applyConfig(document) {
     ["simulate", "fluidSimEnabled"],
     ["render", "fluidRenderEnabled"],
     ["testRender", "fluidTestRenderEnabled"],
+    ["depthOcclusion", "fluidDepthOcclusionEnabled"],
     ["mouseInjection", "fluidMouseInjectionEnabled"],
     ["implicitCollision", "fluidImplicitCollision"],
     ["voxelCollision", "fluidVoxelCollision"],
@@ -3530,6 +3885,7 @@ function applyConfig(document) {
     }
   }
   const fluidNumbers = [
+    ["resolution", "fluidResolution", 32, 256, true],
     ["pressureIterations", "fluidPressureIterations", 1, 32, true],
     ["acousticSubsteps", "fluidAcousticSubsteps", 0, 16, true],
     ["dtScale", "fluidDtScale", 0, 16, false],
@@ -3665,6 +4021,22 @@ function applyConfig(document) {
   if (Array.isArray(voxel.tint)) {
     for (let i = 0; i < 3; i++) if (Number.isFinite(voxel.tint[i])) cpuInput.voxelWireframeTint[i] = Math.min(Math.max(voxel.tint[i], 0), 1);
   }
+
+  const savedSculpt = voxel.sculpt ?? {};
+  if (typeof savedSculpt.enabled === "boolean") {
+    cpuInput.sculptEnabled = savedSculpt.enabled;
+  }
+  if (typeof savedSculpt.add === "boolean") {
+    cpuInput.sculptAdd = savedSculpt.add;
+  }
+  if (Number.isFinite(savedSculpt.radius)) {
+    cpuInput.sculptRadius = Math.min(
+      Math.max(savedSculpt.radius, 0.002),
+      0.25
+    );
+  }
+  sculptCursor = null;
+  syncSculptState();
 
   if (cpuInput.voxelPreviewEnabled || cpuInput.voxelWireframeEnabled ||
       cpuInput.voxelCellWireframeEnabled || cpuInput.voxelRefinedParentWireframeEnabled ||
@@ -3910,7 +4282,6 @@ let fieldTexture = null;
 let fieldView = null;
 let fieldDepthTexture = null;
 let fieldDepthView = null;
-let fieldBindGroup = null;
 let presentBindGroup = null;
 let renderWidth = 0;
 let renderHeight = 0;
@@ -4021,19 +4392,9 @@ function rebuildTargets() {
   });
   fieldDepthView = fieldDepthTexture.createView();
 
-  fieldBindGroup = device.createBindGroup({
-    label: "Field Bind Group",
-    layout: fieldPipeline.getBindGroupLayout(0),
-    entries: [
-      { binding: 0, resource: { buffer: configBuffer } },
-      { binding: 1, resource: fieldView },
-      { binding: 30, resource: { buffer: navigationSystem.stateBuffer } },
-      { binding: 34, resource: fieldDepthView },
-    ],
-  });
-
   voxelSystem.createRenderBindGroup(fieldView, fieldDepthView);
   splatSystem.setFieldDepthView(fieldDepthView);
+  particleSystem.setRenderSize(renderWidth, renderHeight);
   particleSystem.setFieldDepthView(fieldDepthView);
   fluidSystem.setFieldDepthView(fieldDepthView);
 
@@ -4091,9 +4452,127 @@ if (document.readyState === "complete") {
 }
 
 refreshCameraStatus();
-document.addEventListener("pointerlockchange", refreshCameraStatus);
+document.addEventListener("pointerlockchange", () => {
+  refreshCameraStatus();
+  if (document.pointerLockElement !== canvas) {
+    sculptPainting = false;
+  }
+});
 
 let pickBusy = false;
+
+function syncSculptState() {
+  const locked = document.pointerLockElement === canvas;
+  voxelSystem.writeSculptState(
+    sculptCursor
+      ? [
+          sculptCursor[0],
+          sculptCursor[1],
+          sculptCursor[2],
+          cpuInput.sculptRadius,
+        ]
+      : null,
+    cpuInput.sculptEnabled && locked && !!sculptCursor,
+    cpuInput.sculptAdd
+  );
+}
+
+async function sculptPickCenter() {
+  if (sculptPickBusy) return null;
+  sculptPickBusy = true;
+  try {
+    rebuildTargets();
+    state.resolution[0] = renderWidth;
+    state.resolution[1] = renderHeight;
+    packEffectiveConfig();
+    device.queue.writeBuffer(configBuffer, 0, packedConfig);
+    device.queue.writeBuffer(
+      pickRequestBuffer,
+      0,
+      new Float32Array([0, 0, 0, 0])
+    );
+
+    const encoder = device.createCommandEncoder({
+      label: "Voxel Sculpt Pick",
+    });
+    const pass = encoder.beginComputePass({
+      label: "voxel sculpt pick",
+    });
+    pass.setPipeline(sculptPickPipeline);
+    pass.setBindGroup(0, sculptPickBindGroup);
+    pass.dispatchWorkgroups(1, 1, 1);
+    pass.end();
+    encoder.copyBufferToBuffer(
+      sculptPickResultBuffer,
+      0,
+      sculptPickReadbackBuffer,
+      0,
+      PICK_RESULT_BYTES
+    );
+    device.queue.submit([encoder.finish()]);
+
+    await sculptPickReadbackBuffer.mapAsync(GPUMapMode.READ);
+    const bytes = sculptPickReadbackBuffer.getMappedRange().slice(0);
+    sculptPickReadbackBuffer.unmap();
+    const u32 = new Uint32Array(bytes);
+    const f32 = new Float32Array(bytes);
+    if (u32[0] === 0) return null;
+    return {
+      position: [f32[4], f32[5], f32[6]],
+      normal: [f32[8], f32[9], f32[10]],
+    };
+  } finally {
+    sculptPickBusy = false;
+  }
+}
+
+function updateSculptCursor(now) {
+  const locked = document.pointerLockElement === canvas;
+  if (!cpuInput.sculptEnabled || !locked) {
+    if (sculptCursor) {
+      sculptCursor = null;
+      syncSculptState();
+    }
+    return;
+  }
+
+  if (
+    !cpuInput.voxelPreviewEnabled ||
+    cpuInput.voxelSplitCompare
+  ) {
+    cpuInput.voxelPreviewEnabled = true;
+    cpuInput.voxelSplitCompare = false;
+    refreshControls();
+  }
+  if (sculptPickBusy || now - sculptLastPickAt < 80) {
+    syncSculptState();
+    return;
+  }
+  sculptLastPickAt = now;
+  void sculptPickCenter().then((hit) => {
+    sculptCursor = hit?.position ?? null;
+    syncSculptState();
+    if (sculptPainting && sculptCursor) {
+      stampSculpt(true);
+    }
+  }).catch((error) => {
+    console.warn("Voxel sculpt pick failed", error);
+  });
+}
+
+function stampSculpt(continuous = false) {
+  if (
+    !cpuInput.sculptEnabled ||
+    currentCameraMode() !== "locked" ||
+    !sculptCursor
+  ) {
+    return false;
+  }
+  syncSculptState();
+  voxelSystem.applySculptStroke();
+  if (!continuous) sculptLastPickAt = -Infinity;
+  return true;
+}
 
 function encodingCenter() {
   return [
@@ -4150,8 +4629,9 @@ function formatInputSpeed() {
 }
 
 function refreshCameraStatus() {
+  cameraStatus.hidden = !cpuInput.cameraStatusEnabled;
   cameraStatus.textContent =
-    "camera " + currentCameraMode() + " | input speed " + formatInputSpeed();
+    "CAMERA · " + currentCameraMode().toUpperCase();
 }
 
 const fluidPointer = {
@@ -4159,6 +4639,18 @@ const fluidPointer = {
   y: 0,
   down: false,
 };
+
+function showParticleInjectionPulse(event) {
+  if (!cpuInput.particleMouseInjectionEnabled) return;
+  const rect = canvas.getBoundingClientRect();
+  const locked = document.pointerLockElement === canvas;
+  const pulse = document.createElement("div");
+  pulse.className = "particle-injection-pulse";
+  pulse.style.left = (locked ? rect.left + rect.width * 0.5 : event.clientX) + "px";
+  pulse.style.top = (locked ? rect.top + rect.height * 0.5 : event.clientY) + "px";
+  document.body.appendChild(pulse);
+  pulse.addEventListener("animationend", () => pulse.remove(), { once: true });
+}
 
 function updateFluidPointer(event) {
   if (document.pointerLockElement === canvas) {
@@ -4176,14 +4668,28 @@ function updateFluidPointer(event) {
 canvas.addEventListener("pointermove", updateFluidPointer);
 canvas.addEventListener("pointerdown", (event) => {
   if (event.button !== 0) return;
+  if (
+    cpuInput.sculptEnabled &&
+    currentCameraMode() === "locked"
+  ) {
+    sculptPainting = true;
+    stampSculpt();
+    event.preventDefault();
+    return;
+  }
   updateFluidPointer(event);
   fluidPointer.down = true;
+  showParticleInjectionPulse(event);
 });
 addEventListener("pointerup", (event) => {
-  if (event.button === 0) fluidPointer.down = false;
+  if (event.button === 0) {
+    fluidPointer.down = false;
+    sculptPainting = false;
+  }
 });
 addEventListener("blur", () => {
   fluidPointer.down = false;
+  sculptPainting = false;
 });
 
 const keys = new Set();
@@ -4276,7 +4782,7 @@ canvas.addEventListener("drop", (event) => {
   event.preventDefault();
   const file = [...(event.dataTransfer?.files ?? [])].find((candidate) => {
     const name = candidate.name.toLowerCase();
-    return name.endsWith(".splat") || name.endsWith(".ply");
+    return name.endsWith(".splat") || name.endsWith(".ply") || name.endsWith(".zip");
   });
   if (!file) return;
   void loadLocalSplatFile(file);
@@ -4602,7 +5108,7 @@ function encodeFrame() {
         : { label: system.name };
       const pass = encoder.beginComputePass(passDescriptor);
       pass.setPipeline(system.getPipeline ? system.getPipeline() : system.pipeline);
-      pass.setBindGroup(0, system.getBindGroup ? system.getBindGroup() : fieldBindGroup);
+      pass.setBindGroup(0, system.getBindGroup());
       pass.dispatchWorkgroups(...system.dispatch(renderWidth, renderHeight));
       pass.end();
       continue;
@@ -4689,8 +5195,12 @@ function frame(now) {
   const dt = Math.min((now - lastTime) * 0.001, 0.05);
   lastTime = now;
 
+  updateDemoMode(now);
+  refreshCameraStatus();
+
   const travelIntent = updateTravel(dt);
   const movement = updateCamera(dt, travelIntent.active);
+  updateSculptCursor(now);
   navigationSystem.writeIntent({
     movement,
     collisionEnabled: cpuInput.collisionEnabled,
@@ -4721,6 +5231,22 @@ function frame(now) {
     syncVoxelSourceRevision();
   }
   const cameraLocked = document.pointerLockElement === canvas;
+  const particleInjectionDirection = (() => {
+    if (cameraLocked) return state.cameraForward;
+    const tanY = Math.tan(state.fovY * 0.5);
+    const aspect = renderWidth / Math.max(renderHeight, 1);
+    const x = fluidPointer.x * tanY * aspect;
+    const y = fluidPointer.y * tanY;
+    const direction = [
+      state.cameraForward[0] + state.cameraRight[0] * x + state.cameraUp[0] * y,
+      state.cameraForward[1] + state.cameraRight[1] * x + state.cameraUp[1] * y,
+      state.cameraForward[2] + state.cameraRight[2] * x + state.cameraUp[2] * y,
+    ];
+    const magnitude = Math.hypot(...direction) || 1;
+    return direction.map((component) => component / magnitude);
+  })();
+
+  ensureFluidResolution();
 
   particleSystem.updateFrame({
     particleCount: cpuInput.particleCount,
@@ -4729,19 +5255,27 @@ function frame(now) {
     render: cpuInput.particleRenderEnabled,
     renderEdges: cpuInput.particleEdgesEnabled,
     edgeOpacity: cpuInput.particleEdgeOpacity,
+    receiveShadows: cpuInput.particleShadowsEnabled,
+    visualSmoothing: cpuInput.particleVisualSmoothing,
+    haze: cpuInput.particleHaze,
+    fluidInfluence: cpuInput.particleFluidInfluence,
+    fluidVisual: cpuInput.particleFluidVisual,
+    fluidUseA:
+      cpuInput.fluidSimEnabled
+        ? !fluidSystem.finalFluidA
+        : fluidSystem.finalFluidA,
     implicitCollision: cpuInput.particleImplicitCollision,
     voxelCollision: cpuInput.particleVoxelCollision,
     rain: cpuInput.particleRainEnabled,
     rainMinimumHeight: cpuInput.particleRainMinimumHeight,
     rainStartingHeight: cpuInput.particleRainStartingHeight,
-    mouseInjection:
-      cpuInput.particleMouseInjectionEnabled && cameraLocked,
+    mouseInjection: cpuInput.particleMouseInjectionEnabled,
     mouseDown: fluidPointer.down,
     capsuleRadius: cpuInput.particleMouseCapsuleRadius,
     capsuleRestitution: cpuInput.particleMouseCapsuleRestitution,
     capsuleVelocity: cpuInput.particleMouseCapsuleVelocity,
     cameraPosition: state.cameraPosition,
-    cameraForward: state.cameraForward,
+    cameraForward: particleInjectionDirection,
     dt,
     gravity: cpuInput.particleGravity,
     damping: cpuInput.particleDamping,
@@ -4764,15 +5298,15 @@ function frame(now) {
     simulate: cpuInput.fluidSimEnabled,
     render: cpuInput.fluidRenderEnabled,
     testRender: cpuInput.fluidTestRenderEnabled,
+    depthOcclusion: cpuInput.fluidDepthOcclusionEnabled,
     implicitCollision: cpuInput.fluidImplicitCollision,
     voxelCollision: cpuInput.fluidVoxelCollision,
     wrapBounds: cpuInput.fluidWrapBounds,
     laminarEnabled: cpuInput.fluidLaminarEnabled,
-    mouseInjection:
-      cpuInput.fluidMouseInjectionEnabled && cameraLocked,
+    mouseInjection: cpuInput.fluidMouseInjectionEnabled,
     mouseDown: fluidPointer.down,
-    mouseX: 0,
-    mouseY: 0,
+    mouseX: cameraLocked ? 0 : fluidPointer.x,
+    mouseY: cameraLocked ? 0 : fluidPointer.y,
     pressureIterations: cpuInput.fluidPressureIterations,
     acousticSubsteps: cpuInput.fluidAcousticSubsteps,
     dt,
@@ -4858,6 +5392,7 @@ function frame(now) {
     navigationLastCollision = telemetry.collision;
   });
   void voxelSystem.pollStats();
+  void fluidSystem.pollStats();
   void voxelSystem.pollTraversalStats();
   void voxelSystem.pollTraversalTiming();
 
@@ -4949,6 +5484,15 @@ function frame(now) {
             ? " edges " + cpuInput.particleNeighborCount
             : "") + "\n"
         : "") +
+      (cpuInput.fluidSimEnabled || cpuInput.fluidRenderEnabled ||
+       cpuInput.fluidTestRenderEnabled
+        ? "fluid " + fluidSystem.dimension + "^3" +
+          " sim " + (cpuInput.fluidSimEnabled ? "on" : "off") +
+          " render " + (fluidSystem.rendering ? "on" : "off") +
+          " test " + (cpuInput.fluidTestRenderEnabled ? "on" : "off") +
+          " data " + fluidSystem.fluidBufferLabel +
+          " acoustic " + fluidSystem.acousticBufferLabel + " dye " + fluidSystem.maxDye.toFixed(3) + " speed " + fluidSystem.maxSpeed.toFixed(3) + " wave " + fluidSystem.maxAcoustic.toFixed(3) + "\n"
+        : "") +
       "double-click move-to / O orbit / R reset particles / space lock toggle\n" +
       "WASDQE / C faster / X slower / shift fast";
   }
@@ -4978,7 +5522,7 @@ function stopRendering() {
 function togglePause() {
   paused = !paused;
   controlsTitleText.textContent =
-    paused ? "FOX CONFIGURATION - PAUSED" : "FOX CONFIGURATION";
+    paused ? "FOX CONFIGURATION · v" + FOX_BUILD_VERSION + " - PAUSED" : "FOX CONFIGURATION · v" + FOX_BUILD_VERSION;
   if (paused) {
     stopRendering();
   } else if (!document.hidden) {

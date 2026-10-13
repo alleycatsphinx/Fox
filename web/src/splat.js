@@ -328,6 +328,212 @@ function computeCenterBounds(parsed) {
   return { ...parsed, boundsMin: min, boundsMax: max };
 }
 
+function zipEndOfCentralDirectory(view) {
+  const minimum = 22;
+  const maximumComment = 0xffff;
+  const start = Math.max(0, view.byteLength - minimum - maximumComment);
+  for (let offset = view.byteLength - minimum; offset >= start; offset--) {
+    if (view.getUint32(offset, true) === 0x06054b50) return offset;
+  }
+  throw new Error("ZIP end-of-central-directory record missing");
+}
+
+function gaussianPlyZipScore(name) {
+  const normalized = String(name ?? "").replace(/\\/g, "/").toLowerCase();
+  const basename = normalized.split("/").pop() ?? normalized;
+  if (basename === "gaussian_splatting_point_cloud.ply") return 100;
+  if (basename === "gs_point_cloud.ply") return 95;
+  if (basename === "point_cloud.ply") return 90;
+  if (/gaussian|splat|point[_ -]?cloud/.test(basename)) return 80;
+  return 10;
+}
+
+function zipCentralEntries(buffer) {
+  const view = new DataView(buffer);
+  const eocd = zipEndOfCentralDirectory(view);
+  const diskNumber = view.getUint16(eocd + 4, true);
+  const centralDisk = view.getUint16(eocd + 6, true);
+  const entriesOnDisk = view.getUint16(eocd + 8, true);
+  const entryCount = view.getUint16(eocd + 10, true);
+  const centralSize = view.getUint32(eocd + 12, true);
+  const centralOffset = view.getUint32(eocd + 16, true);
+
+  if (
+    diskNumber !== 0 ||
+    centralDisk !== 0 ||
+    entriesOnDisk !== entryCount
+  ) {
+    throw new Error("multi-disk ZIP archives are not supported");
+  }
+  if (
+    entryCount === 0xffff ||
+    centralSize === 0xffffffff ||
+    centralOffset === 0xffffffff
+  ) {
+    throw new Error("ZIP64 archives are not supported yet");
+  }
+  if (centralOffset + centralSize > buffer.byteLength) {
+    throw new Error("ZIP central directory is truncated");
+  }
+
+  const decoder = new TextDecoder("utf-8");
+  const entries = [];
+  let offset = centralOffset;
+  for (let index = 0; index < entryCount; index++) {
+    if (
+      offset + 46 > buffer.byteLength ||
+      view.getUint32(offset, true) !== 0x02014b50
+    ) {
+      throw new Error("ZIP central directory entry is invalid");
+    }
+    const flags = view.getUint16(offset + 8, true);
+    const method = view.getUint16(offset + 10, true);
+    const compressedSize = view.getUint32(offset + 20, true);
+    const uncompressedSize = view.getUint32(offset + 24, true);
+    const nameLength = view.getUint16(offset + 28, true);
+    const extraLength = view.getUint16(offset + 30, true);
+    const commentLength = view.getUint16(offset + 32, true);
+    const localOffset = view.getUint32(offset + 42, true);
+    const nameStart = offset + 46;
+    const nameEnd = nameStart + nameLength;
+    if (nameEnd > buffer.byteLength) {
+      throw new Error("ZIP entry filename is truncated");
+    }
+    const name = decoder.decode(
+      new Uint8Array(buffer, nameStart, nameLength)
+    );
+    if (
+      compressedSize === 0xffffffff ||
+      uncompressedSize === 0xffffffff ||
+      localOffset === 0xffffffff
+    ) {
+      throw new Error("ZIP64 entries are not supported yet");
+    }
+    entries.push({
+      name,
+      flags,
+      method,
+      compressedSize,
+      uncompressedSize,
+      localOffset,
+    });
+    offset = nameEnd + extraLength + commentLength;
+  }
+  return entries;
+}
+
+async function inflateZipEntry(buffer, entry) {
+  if ((entry.flags & 1) !== 0) {
+    throw new Error("encrypted ZIP entries are not supported");
+  }
+  const view = new DataView(buffer);
+  const offset = entry.localOffset;
+  if (
+    offset + 30 > buffer.byteLength ||
+    view.getUint32(offset, true) !== 0x04034b50
+  ) {
+    throw new Error("ZIP local file header is invalid: " + entry.name);
+  }
+  const nameLength = view.getUint16(offset + 26, true);
+  const extraLength = view.getUint16(offset + 28, true);
+  const dataOffset = offset + 30 + nameLength + extraLength;
+  const dataEnd = dataOffset + entry.compressedSize;
+  if (dataEnd > buffer.byteLength) {
+    throw new Error("ZIP member is truncated: " + entry.name);
+  }
+  const compressed = new Uint8Array(
+    buffer,
+    dataOffset,
+    entry.compressedSize
+  );
+
+  let output;
+  if (entry.method === 0) {
+    output = compressed.slice().buffer;
+  } else if (entry.method === 8) {
+    if (typeof DecompressionStream !== "function") {
+      throw new Error(
+        "this browser cannot decompress deflated ZIP entries"
+      );
+    }
+    let stream;
+    try {
+      stream = new Blob([compressed]).stream().pipeThrough(
+        new DecompressionStream("deflate-raw")
+      );
+    } catch (error) {
+      throw new Error(
+        "could not start ZIP deflate decompression: " +
+        (error?.message ?? String(error))
+      );
+    }
+    output = await new Response(stream).arrayBuffer();
+  } else {
+    throw new Error(
+      "unsupported ZIP compression method " +
+      entry.method +
+      " for " +
+      entry.name
+    );
+  }
+
+  if (
+    Number.isFinite(entry.uncompressedSize) &&
+    output.byteLength !== entry.uncompressedSize
+  ) {
+    throw new Error(
+      "ZIP member size mismatch for " +
+      entry.name +
+      ": expected " +
+      entry.uncompressedSize +
+      ", got " +
+      output.byteLength
+    );
+  }
+  return output;
+}
+
+export async function extractGaussianPlyFromZip(buffer) {
+  const entries = zipCentralEntries(buffer);
+  const plyEntries = entries.filter(
+    (entry) =>
+      !entry.name.endsWith("/") &&
+      /\.ply$/i.test(entry.name)
+  );
+  if (!plyEntries.length) {
+    throw new Error("ZIP archive contains no PLY file");
+  }
+
+  const ranked = plyEntries
+    .map((entry) => ({
+      entry,
+      score: gaussianPlyZipScore(entry.name),
+    }))
+    .sort(
+      (a, b) =>
+        b.score - a.score ||
+        b.entry.uncompressedSize - a.entry.uncompressedSize ||
+        a.entry.name.localeCompare(b.entry.name)
+    );
+
+  if (
+    ranked.length > 1 &&
+    ranked[0].score <= 10 &&
+    ranked[1].score === ranked[0].score
+  ) {
+    throw new Error(
+      "ZIP contains multiple PLY files but none is clearly Gaussian: " +
+      ranked.slice(0, 5).map(({ entry }) => entry.name).join(", ")
+    );
+  }
+
+  const selected = ranked[0].entry;
+  return {
+    buffer: await inflateZipEntry(buffer, selected),
+    name: selected.name,
+  };
+}
+
 export function parseGaussianSplatBuffer(buffer, options = {}) {
   const bytes = new Uint8Array(buffer, 0, Math.min(buffer.byteLength, 4));
   const isPly =
@@ -795,12 +1001,6 @@ export async function createGaussianSplatSystem(device, activeCameraBuffer) {
         "Luma capture has no directly loadable Gaussian PLY artifact"
       );
     }
-    if (/\.zip(?:$|\?)/i.test(resolved)) {
-      throw new Error(
-        "Luma capture only exposes a zipped Gaussian PLY; direct ZIP loading is not supported yet"
-      );
-    }
-
     let lumaMeta = null;
     const metaUrl = byType.get("gs_point_cloud_meta");
     if (directPly) {
@@ -832,6 +1032,13 @@ export async function createGaussianSplatSystem(device, activeCameraBuffer) {
       captureUuid: uuid,
       lumaMeta,
     };
+  }
+
+  function isZipArchive(buffer) {
+    return (
+      buffer.byteLength >= 4 &&
+      new DataView(buffer).getUint32(0, true) === 0x04034b50
+    );
   }
 
   async function loadUrl(url) {
@@ -868,8 +1075,14 @@ export async function createGaussianSplatSystem(device, activeCameraBuffer) {
         label = pathname.split("/").filter(Boolean).pop() || label;
       } catch {}
     }
+    let buffer = await response.arrayBuffer();
+    if (/\.zip(?:$|\?)/i.test(fetchUrl) || isZipArchive(buffer)) {
+      const extracted = await extractGaussianPlyFromZip(buffer);
+      buffer = extracted.buffer;
+      label += " / " + extracted.name;
+    }
     return loadArrayBuffer(
-      await response.arrayBuffer(),
+      buffer,
       label,
       luma?.lumaMeta ? { lumaMeta: luma.lumaMeta } : {}
     );
@@ -877,7 +1090,14 @@ export async function createGaussianSplatSystem(device, activeCameraBuffer) {
 
   async function loadFile(file) {
     sourceUrl = file.name;
-    return loadArrayBuffer(await file.arrayBuffer(), file.name);
+    let buffer = await file.arrayBuffer();
+    let label = file.name;
+    if (/\.zip$/i.test(file.name) || isZipArchive(buffer)) {
+      const extracted = await extractGaussianPlyFromZip(buffer);
+      buffer = extracted.buffer;
+      label += " / " + extracted.name;
+    }
+    return loadArrayBuffer(buffer, label);
   }
 
   sortWorker.onmessage = (event) => {

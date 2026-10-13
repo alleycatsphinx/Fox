@@ -5,6 +5,7 @@ export const VOXEL_SAMPLES_PER_BRICK = VOXEL_BRICK_SIZE ** 3;
 export const VOXEL_MAX_BRICKS = VOXEL_PAGE_COUNT;
 
 const VOXEL_CONFIG_BYTES = 64;
+const VOXEL_SCULPT_BYTES = 32;
 const VOXEL_CHILD_COUNT = VOXEL_PAGE_COUNT * 8;
 const VOXEL_MAX_REFINED_CHILDREN = 8192;
 const VOXEL_MAX_REFINEMENT_DEPTH = 5;
@@ -95,6 +96,14 @@ export async function createVoxelSystem(
     size: VOXEL_CONFIG_BYTES,
     usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
   });
+
+  const sculptConfigBuffer = device.createBuffer({
+    label: "Voxel / Sculpt Configuration",
+    size: VOXEL_SCULPT_BYTES,
+    usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+  });
+  const sculptData = new ArrayBuffer(VOXEL_SCULPT_BYTES);
+  device.queue.writeBuffer(sculptConfigBuffer, 0, sculptData);
 
   const pageTableBuffer = device.createBuffer({
     label: "Voxel / Virtual Pages",
@@ -353,6 +362,11 @@ export async function createVoxelSystem(
     layout: "auto",
     compute: { module: fieldModule, entryPoint: "voxelizeMain" },
   });
+  const sculptWritePipeline = device.createComputePipeline({
+    label: "Voxel / Sculpt Write",
+    layout: "auto",
+    compute: { module: fieldModule, entryPoint: "voxelSculptWriteMain" },
+  });
 
   const hierarchyPipeline = device.createComputePipeline({
     label: "Voxel / Build Macro Occupancy",
@@ -498,6 +512,18 @@ export async function createVoxelSystem(
       { binding: 8, resource: { buffer: brickCounterBuffer } },
       { binding: 9, resource: { buffer: brickDistanceBuffer } },
       { binding: 33, resource: { buffer: splatVoxelSourceBuffer } },
+    ],
+  });
+
+  const sculptWriteBindGroup = device.createBindGroup({
+    label: "Voxel / Sculpt Write Bind Group",
+    layout: sculptWritePipeline.getBindGroupLayout(0),
+    entries: [
+      { binding: 6, resource: { buffer: voxelConfigBuffer } },
+      { binding: 7, resource: { buffer: pageTableBuffer } },
+      { binding: 8, resource: { buffer: brickCounterBuffer } },
+      { binding: 9, resource: { buffer: brickDistanceBuffer } },
+      { binding: 55, resource: { buffer: sculptConfigBuffer } },
     ],
   });
 
@@ -725,7 +751,6 @@ export async function createVoxelSystem(
       layout: deepClassifyPipeline.getBindGroupLayout(0),
       entries: [
         { binding: 0, resource: { buffer: configBuffer } },
-        { binding: 5, resource: { buffer: navigationStateBuffer } },
         { binding: 6, resource: { buffer: voxelConfigBuffer } },
         { binding: 15, resource: { buffer: refinedDistanceBuffer } },
         { binding: 21, resource: { buffer: refinedWorklistBuffer } },
@@ -950,6 +975,7 @@ export async function createVoxelSystem(
         { binding: 25, resource: { buffer: grandchildDistanceBuffer } },
         { binding: 30, resource: { buffer: navigationStateBuffer } },
         { binding: 34, resource: depthView },
+        { binding: 55, resource: { buffer: sculptConfigBuffer } },
       ],
     });
   }
@@ -2138,6 +2164,85 @@ export async function createVoxelSystem(
     }
   }
 
+  function writeSculptState(
+    cursor = null,
+    cursorActive = false,
+    add = true
+  ) {
+    const buffer = new ArrayBuffer(VOXEL_SCULPT_BYTES);
+    const u32 = new Uint32Array(buffer);
+    const f32 = new Float32Array(buffer);
+    u32[0] = cursor ? 1 : 0;
+    u32[1] = cursorActive && cursor ? 1 : 0;
+    u32[2] = add ? 1 : 0;
+    if (cursor) {
+      f32[4] = Number(cursor[0]) || 0;
+      f32[5] = Number(cursor[1]) || 0;
+      f32[6] = Number(cursor[2]) || 0;
+      f32[7] = Math.max(Number(cursor[3]) || 0, 0);
+    }
+    device.queue.writeBuffer(sculptConfigBuffer, 0, buffer);
+  }
+
+  function applySculptStroke() {
+    const encoder = device.createCommandEncoder({
+      label: "Voxel Sculpt Stroke",
+    });
+
+    const pass = encoder.beginComputePass({
+      label: "voxel sculpt write",
+    });
+    pass.setPipeline(sculptWritePipeline);
+    pass.setBindGroup(0, sculptWriteBindGroup);
+    pass.dispatchWorkgroups(
+      VOXEL_GRID_SIZE,
+      VOXEL_GRID_SIZE,
+      VOXEL_GRID_SIZE
+    );
+    pass.end();
+
+    // Sculpt edits are now authoritative in the coarse distance pool.
+    // Remove adaptive caches so stale fine samples cannot override them.
+    encoder.clearBuffer(refinedChildBuffer);
+    encoder.clearBuffer(refinedNodeBuffer);
+    encoder.clearBuffer(refinedWorklistBuffer);
+    encoder.clearBuffer(refinedCounterBuffer);
+    encoder.clearBuffer(grandchildLookupBuffer);
+    encoder.clearBuffer(grandchildWorklistBuffer);
+    encoder.clearBuffer(grandchildCounterBuffer);
+    encoder.clearBuffer(deepDescriptorBuffer);
+
+    encoder.clearBuffer(macroOccupancyBuffer);
+    encoder.clearBuffer(directionalSkipBuffer);
+
+    const hierarchyPass = encoder.beginComputePass({
+      label: "voxel sculpt macro occupancy",
+    });
+    hierarchyPass.setPipeline(hierarchyPipeline);
+    hierarchyPass.setBindGroup(0, hierarchyBindGroup);
+    hierarchyPass.dispatchWorkgroups(1, 1, 1);
+    hierarchyPass.end();
+
+    const directionalPass = encoder.beginComputePass({
+      label: "voxel sculpt directional skips",
+    });
+    directionalPass.setPipeline(directionalPipeline);
+    directionalPass.setBindGroup(0, directionalBindGroup);
+    directionalPass.dispatchWorkgroups(1, 1, 1);
+    directionalPass.end();
+
+    device.queue.submit([encoder.finish()]);
+
+    refinedChildren = 0;
+    refinedParents = 0;
+    refinedGrandchildren = 0;
+    grandchildParents = 0;
+    statsGeneration++;
+    statsSnapshotNeeded = true;
+    statsCurrent = false;
+  }
+
+
   writeConfig(0);
 
   return {
@@ -2187,9 +2292,12 @@ export async function createVoxelSystem(
         refinedDistanceBuffer,
         refinedNodeBuffer,
         grandchildDistanceBuffer,
+        sculptConfigBuffer,
       };
     },
     createRenderBindGroup,
+    writeSculptState,
+    applySculptStroke,
     writeConfig,
     setSourceRevision,
     requestRebuild,

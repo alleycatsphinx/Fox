@@ -166,3 +166,17 @@ assert.match(main, /details\.dataset\.configDropdownPath = groupPath/);
 assert.match(main, /analysisPanel\.dataset\.configDropdownPath/);
 assert.match(main, /dropdowns: configDropdownStateSnapshot\(\)/);
 assert.match(main, /applyConfigDropdownState\(saved\.ui\?\.dropdowns\)/);
+
+assert.match(main, /subgroup\("demo mode"/);
+assert.match(main, /field\("active", "demoModeEnabled"/);
+assert.match(main, /field\(\s*"duration coefficient \(seconds\)",\s*"demoDurationSeconds"/);
+assert.match(main, /function startDemoMode\(now\)/);
+assert.match(main, /function stopDemoMode\(\)/);
+assert.match(main, /function updateDemoMode\(now\)/);
+assert.match(main, /collapseControlsForDemo/);
+assert.match(main, /stopDemoButton\.addEventListener\("click"/);
+assert.match(main, /field\("camera status", "cameraStatusEnabled"/);
+assert.match(main, /cameraStatus\.hidden = !cpuInput\.cameraStatusEnabled/);
+assert.match(html, /id="stop-demo"[^>]*hidden>Stop Demo<\/button>/);
+assert.match(html, /#camera-status \{/);
+assert.match(html, /bottom:12px/);

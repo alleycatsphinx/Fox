@@ -35,6 +35,7 @@ struct FluidConfig {
 @group(0) @binding(48) var<storage, read_write> fluidAcousticUB: array<vec2<f32>>;
 @group(0) @binding(49) var<storage, read_write> fluidAcousticVA: array<vec2<f32>>;
 @group(0) @binding(50) var<storage, read_write> fluidAcousticVB: array<vec2<f32>>;
+@group(0) @binding(52) var<storage, read_write> fluidStats: array<atomic<u32>>;
 
 fn fluidDim() -> u32 { return max(fluidConfig.shape.x, 1u); }
 
@@ -271,9 +272,37 @@ fn fluidCollisionDistance(world: vec3<f32>) -> f32 {
     distance = min(distance, mapScene(world).distance);
   }
   if ((mask & 2u) != 0u) {
-    distance = min(distance, voxelSampleWorld(world));
+    let pageCoord = voxelPageCoord(world);
+    let entry = voxelPageEntry(pageCoord);
+    if (entry != 0u && entry != VOXEL_PAGE_OVERFLOW) {
+      distance = min(
+        distance,
+        voxelSampleBrick(entry - 1u, pageCoord, world)
+      );
+    }
   }
   return distance;
+}
+
+fn fluidAcousticSolid(coord: vec3<u32>) -> bool {
+  if (fluidConfig.control.z == 0u) { return false; }
+  let world = fluidWorldPosition(coord);
+  let thickness =
+    max(fluidConfig.collision.z, 0.0) *
+    fluidConfig.volumeMaxCell.w;
+  return fluidCollisionDistance(world) <= thickness;
+}
+
+fn fluidAcousticUReflective(
+  p: vec3<i32>,
+  current: vec2<f32>,
+  fromA: bool
+) -> vec2<f32> {
+  let coord = fluidBoundaryCoord(p);
+  if (fluidAcousticSolid(coord)) {
+    return current;
+  }
+  return fluidAcousticU(fluidIndex(coord), fromA);
 }
 
 fn fluidCollisionNormal(world: vec3<f32>) -> vec3<f32> {
@@ -305,7 +334,7 @@ fn fluidCurlAt(p: vec3<i32>) -> vec3<f32> {
 }
 
 @compute @workgroup_size(4,4,4)
-fn fluidResetMain(@builtin(global_invocation_id) id: vec3<u32>) {
+fn fluidResetStateMain(@builtin(global_invocation_id) id: vec3<u32>) {
   let n = fluidDim();
   if (any(id >= vec3<u32>(n))) { return; }
   let index = fluidIndex(id);
@@ -314,10 +343,13 @@ fn fluidResetMain(@builtin(global_invocation_id) id: vec3<u32>) {
   fluidPressureA[index] = 0.0;
   fluidPressureB[index] = 0.0;
   fluidDivergence[index] = 0.0;
+}
 
-  // Reset is intentionally empty. Sources such as mouse-ray injection and
-  // laminar flow populate the state explicitly; do not inject an implicit
-  // center pulse that can cover the camera and darken the entire view.
+@compute @workgroup_size(4,4,4)
+fn fluidResetAcousticMain(@builtin(global_invocation_id) id: vec3<u32>) {
+  let n = fluidDim();
+  if (any(id >= vec3<u32>(n))) { return; }
+  let index = fluidIndex(id);
   fluidAcousticUA[index] = vec2<f32>(0.0);
   fluidAcousticUB[index] = vec2<f32>(0.0);
   fluidAcousticVA[index] = vec2<f32>(0.0);
@@ -565,13 +597,22 @@ fn fluidAcousticStep(id: vec3<u32>, fromA: bool) {
   let q = vec3<i32>(id);
   let u = fluidAcousticU(index, fromA);
   let v = fluidAcousticV(index, fromA);
+  if (fluidAcousticSolid(id)) {
+    fluidStoreAcoustic(
+      index,
+      vec2<f32>(0.0),
+      vec2<f32>(0.0),
+      !fromA
+    );
+    return;
+  }
   let lap =
-    fluidAcousticUBoundary(q + vec3<i32>(-1,0,0), fromA) +
-    fluidAcousticUBoundary(q + vec3<i32>( 1,0,0), fromA) +
-    fluidAcousticUBoundary(q + vec3<i32>(0,-1,0), fromA) +
-    fluidAcousticUBoundary(q + vec3<i32>(0, 1,0), fromA) +
-    fluidAcousticUBoundary(q + vec3<i32>(0,0,-1), fromA) +
-    fluidAcousticUBoundary(q + vec3<i32>(0,0, 1), fromA) -
+    fluidAcousticUReflective(q + vec3<i32>(-1,0,0), u, fromA) +
+    fluidAcousticUReflective(q + vec3<i32>( 1,0,0), u, fromA) +
+    fluidAcousticUReflective(q + vec3<i32>(0,-1,0), u, fromA) +
+    fluidAcousticUReflective(q + vec3<i32>(0, 1,0), u, fromA) +
+    fluidAcousticUReflective(q + vec3<i32>(0,0,-1), u, fromA) +
+    fluidAcousticUReflective(q + vec3<i32>(0,0, 1), u, fromA) -
     6.0 * u;
   let dt = max(fluidConfig.acoustic.x, 0.0);
   let nonlinear = fluidConfig.acoustic.w * (1.0 - dot(u,u)) * u;
@@ -597,13 +638,26 @@ fn fluidCoupleAcoustic(id: vec3<u32>, fromA: bool) {
   let index = fluidIndex(id);
   let u = fluidAcousticU(index, fromA);
   let v = fluidAcousticV(index, fromA);
+  if (fluidAcousticSolid(id)) { return; }
   let grad = 0.5 * vec3<f32>(
-    fluidAcousticUBoundary(q + vec3<i32>(1,0,0), fromA).x -
-      fluidAcousticUBoundary(q + vec3<i32>(-1,0,0), fromA).x,
-    fluidAcousticUBoundary(q + vec3<i32>(0,1,0), fromA).x -
-      fluidAcousticUBoundary(q + vec3<i32>(0,-1,0), fromA).x,
-    fluidAcousticUBoundary(q + vec3<i32>(0,0,1), fromA).x -
-      fluidAcousticUBoundary(q + vec3<i32>(0,0,-1), fromA).x
+    fluidAcousticUReflective(
+      q + vec3<i32>(1,0,0), u, fromA
+    ).x -
+      fluidAcousticUReflective(
+        q + vec3<i32>(-1,0,0), u, fromA
+      ).x,
+    fluidAcousticUReflective(
+      q + vec3<i32>(0,1,0), u, fromA
+    ).x -
+      fluidAcousticUReflective(
+        q + vec3<i32>(0,-1,0), u, fromA
+      ).x,
+    fluidAcousticUReflective(
+      q + vec3<i32>(0,0,1), u, fromA
+    ).x -
+      fluidAcousticUReflective(
+        q + vec3<i32>(0,0,-1), u, fromA
+      ).x
   );
   let energy = dot(u,u) + dot(v,v);
   var value = fluidLatest(index);
@@ -653,4 +707,25 @@ fn fluidCollisionMain(@builtin(global_invocation_id) id: vec3<u32>) {
   }
   value = vec4<f32>(value.xyz * (1.0 - clamp(fluidConfig.collision.y, 0.0, 1.0)), value.w);
   fluidStoreLatest(index, value);
+}
+
+
+@compute @workgroup_size(256)
+fn fluidStatsMain(@builtin(global_invocation_id) id: vec3<u32>) {
+  let index = id.x;
+  let n = fluidDim();
+  let count = n * n * n;
+  if (index >= count) { return; }
+
+  let value = fluidLatest(index);
+  let dye = clamp(max(value.w, 0.0), 0.0, 64.0);
+  let speed = clamp(length(value.xyz), 0.0, 128.0);
+  let acousticFromA = fluidConfig.state.w != 0u;
+  let u = fluidAcousticU(index, acousticFromA);
+  let v = fluidAcousticV(index, acousticFromA);
+  let acoustic = clamp(sqrt(max(dot(u,u) + dot(v,v), 0.0)), 0.0, 64.0);
+
+  atomicMax(&fluidStats[0], u32(dye * 100000.0));
+  atomicMax(&fluidStats[1], u32(speed * 100000.0));
+  atomicMax(&fluidStats[2], u32(acoustic * 100000.0));
 }

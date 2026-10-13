@@ -3,7 +3,7 @@ const PARTICLE_CELL_DIM = 64;
 const PARTICLE_CELL_COUNT = PARTICLE_CELL_DIM ** 3;
 const PARTICLE_NEIGHBOR_SLOTS = 8;
 const PARTICLE_STATE_BYTES = 32;
-const PARTICLE_CONFIG_BYTES = 144;
+const PARTICLE_CONFIG_BYTES = 160;
 
 const blend = {
   color: {
@@ -58,6 +58,7 @@ export function createParticleSystem(
   configBuffer,
   activeCameraBuffer,
   voxelResources,
+  fluidResources,
   canvasFormat = "rgba8unorm"
 ) {
   const particleBuffer = device.createBuffer({
@@ -85,6 +86,15 @@ export function createParticleSystem(
     size: PARTICLE_MAX_COUNT * 16,
     usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
   });
+  const renderPositionBuffer = device.createBuffer({ label: "Particles / Render Positions", size: PARTICLE_MAX_COUNT * 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+  const shadowVisibilityBuffer = device.createBuffer({ label: "Particles / Shadow Visibility", size: PARTICLE_MAX_COUNT * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+  const shadowResetValues = new Float32Array(PARTICLE_MAX_COUNT);
+  shadowResetValues.fill(1);
+  device.queue.writeBuffer(
+    shadowVisibilityBuffer,
+    0,
+    shadowResetValues
+  );
   const fallbackSplatCoverageTexture = device.createTexture({
     label: "Particles / Transparent Splat Coverage",
     size: [1, 1],
@@ -143,22 +153,38 @@ export function createParticleSystem(
     ],
   });
 
-  const simulateBindGroup = device.createBindGroup({
-    label: "Particles / Simulation Bind Group",
-    layout: simulatePipeline.getBindGroupLayout(0),
-    entries: [
-      { binding: 0, resource: { buffer: configBuffer } },
-      { binding: 6, resource: { buffer: voxelResources.voxelConfigBuffer } },
-      { binding: 7, resource: { buffer: voxelResources.pageTableBuffer } },
-      { binding: 9, resource: { buffer: voxelResources.brickDistanceBuffer } },
-      { binding: 15, resource: { buffer: voxelResources.refinedDistanceBuffer } },
-      { binding: 20, resource: { buffer: voxelResources.refinedNodeBuffer } },
-      { binding: 25, resource: { buffer: voxelResources.grandchildDistanceBuffer } },
-      { binding: 35, resource: { buffer: particleConfigBuffer } },
-      { binding: 36, resource: { buffer: particleBuffer } },
-      { binding: 41, resource: { buffer: steeringBuffer } },
-    ],
-  });
+  let fluidStateA = fluidResources.fluidA;
+  let fluidStateB = fluidResources.fluidB;
+  let fluidConfigBuffer = fluidResources.configBuffer;
+
+  const createSimulationBindGroup = (fluidBuffer, label) =>
+    device.createBindGroup({
+      label,
+      layout: simulatePipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: configBuffer } },
+        { binding: 6, resource: { buffer: voxelResources.voxelConfigBuffer } },
+        { binding: 7, resource: { buffer: voxelResources.pageTableBuffer } },
+        { binding: 9, resource: { buffer: voxelResources.brickDistanceBuffer } },
+        { binding: 15, resource: { buffer: voxelResources.refinedDistanceBuffer } },
+        { binding: 20, resource: { buffer: voxelResources.refinedNodeBuffer } },
+        { binding: 25, resource: { buffer: voxelResources.grandchildDistanceBuffer } },
+        { binding: 35, resource: { buffer: particleConfigBuffer } },
+        { binding: 36, resource: { buffer: particleBuffer } },
+        { binding: 41, resource: { buffer: steeringBuffer } },
+        { binding: 53, resource: { buffer: fluidBuffer } },
+        { binding: 54, resource: { buffer: fluidConfigBuffer } },
+      ],
+    });
+
+  let simulateBindGroupA = createSimulationBindGroup(
+    fluidStateA,
+    "Particles / Simulation Fluid A"
+  );
+  let simulateBindGroupB = createSimulationBindGroup(
+    fluidStateB,
+    "Particles / Simulation Fluid B"
+  );
 
   const flockingBindGroup = device.createBindGroup({
     label: "Particles / Boids Steering Bind Group",
@@ -195,6 +221,14 @@ export function createParticleSystem(
     ],
   });
 
+  const renderResetPipeline = device.createComputePipeline({ label: "Particles / Render Position Reset", layout: "auto", compute: { module: fieldModule, entryPoint: "particleRenderResetMain" } });
+  const renderSmoothPipeline = device.createComputePipeline({ label: "Particles / Render Position Smooth", layout: "auto", compute: { module: fieldModule, entryPoint: "particleRenderSmoothMain" } });
+  const shadowPipeline = device.createComputePipeline({ label: "Particles / SDF Shadows", layout: "auto", compute: { module: fieldModule, entryPoint: "particleShadowMain" } });
+
+  const renderResetBindGroup = device.createBindGroup({ label: "Particles / Render Position Reset Bind Group", layout: renderResetPipeline.getBindGroupLayout(0), entries: [{ binding: 35, resource: { buffer: particleConfigBuffer } }, { binding: 36, resource: { buffer: particleBuffer } }, { binding: 43, resource: { buffer: renderPositionBuffer } }] });
+  const renderSmoothBindGroup = device.createBindGroup({ label: "Particles / Render Position Smooth Bind Group", layout: renderSmoothPipeline.getBindGroupLayout(0), entries: [{ binding: 35, resource: { buffer: particleConfigBuffer } }, { binding: 36, resource: { buffer: particleBuffer } }, { binding: 43, resource: { buffer: renderPositionBuffer } }] });
+  const shadowBindGroup = device.createBindGroup({ label: "Particles / SDF Shadow Bind Group", layout: shadowPipeline.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: configBuffer } }, { binding: 35, resource: { buffer: particleConfigBuffer } }, { binding: 36, resource: { buffer: particleBuffer } }, { binding: 43, resource: { buffer: renderPositionBuffer } }, { binding: 44, resource: { buffer: shadowVisibilityBuffer } }] });
+
   const pointPipeline = device.createRenderPipeline({
     label: "Particles / Points",
     layout: "auto",
@@ -205,6 +239,7 @@ export function createParticleSystem(
       targets: [{ format: canvasFormat, blend }],
     },
     primitive: { topology: "triangle-strip", stripIndexFormat: undefined },
+    depthStencil: { format: "depth24plus", depthWriteEnabled: true, depthCompare: "less" },
   });
 
   const edgePipeline = device.createRenderPipeline({
@@ -217,33 +252,69 @@ export function createParticleSystem(
       targets: [{ format: canvasFormat, blend }],
     },
     primitive: { topology: "line-list" },
+    depthStencil: { format: "depth24plus", depthWriteEnabled: false, depthCompare: "less-equal" },
   });
 
   let fieldDepthView = null;
   let splatCoverageView = fallbackSplatCoverageView;
-  let pointBindGroup = null;
+  let pointBindGroupA = null;
+  let pointBindGroupB = null;
   let edgeBindGroup = null;
+  let particleDepthTexture = null;
+  let particleDepthView = null;
+  let particleDepthWidth = 0;
+  let particleDepthHeight = 0;
+
+  function setRenderSize(width, height) {
+    const nextWidth = Math.max(Math.floor(width), 1);
+    const nextHeight = Math.max(Math.floor(height), 1);
+    if (particleDepthTexture && nextWidth === particleDepthWidth && nextHeight === particleDepthHeight) return;
+    particleDepthTexture?.destroy();
+    particleDepthWidth = nextWidth;
+    particleDepthHeight = nextHeight;
+    particleDepthTexture = device.createTexture({
+      label: "Particles / Depth",
+      size: [nextWidth, nextHeight],
+      format: "depth24plus",
+      usage: GPUTextureUsage.RENDER_ATTACHMENT,
+    });
+    particleDepthView = particleDepthTexture.createView();
+  }
 
   function rebuildRenderBindGroups() {
     if (!fieldDepthView) {
-      pointBindGroup = null;
+      pointBindGroupA = null;
+      pointBindGroupB = null;
       edgeBindGroup = null;
       return;
     }
 
-    pointBindGroup = device.createBindGroup({
-      label: "Particles / Point Render Bind Group",
-      layout: pointPipeline.getBindGroupLayout(0),
-      entries: [
-        { binding: 0, resource: { buffer: configBuffer } },
-        { binding: 30, resource: { buffer: activeCameraBuffer } },
-        { binding: 35, resource: { buffer: particleConfigBuffer } },
-        { binding: 36, resource: { buffer: particleBuffer } },
-        { binding: 39, resource: { buffer: neighborBuffer } },
-        { binding: 40, resource: fieldDepthView },
-        { binding: 42, resource: splatCoverageView },
-      ],
-    });
+    const createPointBindGroup = (fluidBuffer, label) =>
+      device.createBindGroup({
+        label,
+        layout: pointPipeline.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: configBuffer } },
+          { binding: 30, resource: { buffer: activeCameraBuffer } },
+          { binding: 35, resource: { buffer: particleConfigBuffer } },
+          { binding: 36, resource: { buffer: particleBuffer } },
+          { binding: 39, resource: { buffer: neighborBuffer } },
+          { binding: 40, resource: fieldDepthView },
+          { binding: 42, resource: splatCoverageView },
+          { binding: 43, resource: { buffer: renderPositionBuffer } },
+          { binding: 44, resource: { buffer: shadowVisibilityBuffer } },
+          { binding: 53, resource: { buffer: fluidBuffer } },
+          { binding: 54, resource: { buffer: fluidConfigBuffer } },
+        ],
+      });
+    pointBindGroupA = createPointBindGroup(
+      fluidStateA,
+      "Particles / Point Render Fluid A"
+    );
+    pointBindGroupB = createPointBindGroup(
+      fluidStateB,
+      "Particles / Point Render Fluid B"
+    );
 
     edgeBindGroup = device.createBindGroup({
       label: "Particles / Edge Render Bind Group",
@@ -256,6 +327,7 @@ export function createParticleSystem(
         { binding: 39, resource: { buffer: neighborBuffer } },
         { binding: 40, resource: fieldDepthView },
         { binding: 42, resource: splatCoverageView },
+        { binding: 43, resource: { buffer: renderPositionBuffer } },
       ],
     });
   }
@@ -264,6 +336,8 @@ export function createParticleSystem(
   let enabled = false;
   let renderEnabled = false;
   let edgeEnabled = false;
+  let shadowsEnabled = false;
+  let fluidStateUseA = true;
   let neighborCount = 8;
   let renderModeValue = 0;
   let initializationModeValue = 0;
@@ -284,6 +358,12 @@ export function createParticleSystem(
     render = false,
     renderEdges = false,
     edgeOpacity = 0.22,
+    receiveShadows = false,
+    visualSmoothing = 0,
+    haze = 1,
+    fluidInfluence = 1,
+    fluidVisual = 1,
+    fluidUseA = true,
     implicitCollision = true,
     voxelCollision = false,
     rain = false,
@@ -344,6 +424,16 @@ export function createParticleSystem(
     enabled = nextEnabled;
     renderEnabled = !!render;
     edgeEnabled = !!renderEdges;
+    const nextShadowsEnabled = !!receiveShadows;
+    if (nextShadowsEnabled && !shadowsEnabled) {
+      device.queue.writeBuffer(
+        shadowVisibilityBuffer,
+        0,
+        shadowResetValues
+      );
+    }
+    shadowsEnabled = nextShadowsEnabled;
+    fluidStateUseA = !!fluidUseA;
     neighborCount = Math.min(Math.max(Math.floor(nearestNeighbors), 1), 8);
     renderModeValue = Math.min(Math.max(Math.floor(renderMode), 0), 3);
     flockingActive =
@@ -430,6 +520,7 @@ export function createParticleSystem(
       (edgeEnabled ? 4 : 0) |
       (capsuleActiveForFrame ? 8 : 0) |
       (initializationModeValue << 4) |
+      (receiveShadows ? 32 : 0) |
       (renderModeValue << 8);
 
     f32[4] = Math.min(Math.max(dt, 0), 0.05);
@@ -440,7 +531,7 @@ export function createParticleSystem(
     f32[8] = Math.max(radius, 1e-6);
     f32[9] = Math.max(neighborRadius, 0);
     f32[10] = rainMinimumHeight;
-    f32[11] = time;
+    f32[11] = Math.min(Math.max(Number(visualSmoothing) || 0, 0), 1);
 
     f32.set(
       [volumeMin[0], volumeMin[1], volumeMin[2], rainStartingHeight],
@@ -479,6 +570,12 @@ export function createParticleSystem(
       capsuleVelocityVector[2],
       Math.min(Math.max(edgeOpacity, 0), 1),
     ], 32);
+    f32.set([
+      Math.min(Math.max(Number(haze) || 0, 0), 1),
+      Math.max(Number(fluidInfluence) || 0, 0),
+      Math.max(Number(fluidVisual) || 0, 0),
+      0,
+    ], 36);
 
     device.queue.writeBuffer(particleConfigBuffer, 0, buffer);
   }
@@ -522,8 +619,21 @@ export function createParticleSystem(
       reset.setBindGroup(0, resetBindGroup);
       reset.dispatchWorkgroups(workgroups);
       reset.end();
+      const renderReset = encoder.beginComputePass({ label: "Particles / Reset Render Positions" });
+      renderReset.setPipeline(renderResetPipeline);
+      renderReset.setBindGroup(0, renderResetBindGroup);
+      renderReset.dispatchWorkgroups(workgroups);
+      renderReset.end();
       resetRequested = false;
       spatialDirty = true;
+
+      if (renderEnabled && shadowsEnabled) {
+        const shadows = encoder.beginComputePass({ label: "Particles / Reset SDF Shadows" });
+        shadows.setPipeline(shadowPipeline);
+        shadows.setBindGroup(0, shadowBindGroup);
+        shadows.dispatchWorkgroups(workgroups);
+        shadows.end();
+      }
 
       // Preserve the original FOX initialization boundary: render the freshly
       // seeded particles for one frame before integration starts.
@@ -553,10 +663,28 @@ export function createParticleSystem(
         label: "Particles / Simulate",
       });
       simulate.setPipeline(simulatePipeline);
-      simulate.setBindGroup(0, simulateBindGroup);
+      simulate.setBindGroup(
+        0, fluidStateUseA ? simulateBindGroupA : simulateBindGroupB
+      );
       simulate.dispatchWorkgroups(workgroups);
       simulate.end();
       spatialDirty = true;
+    }
+
+    if (renderEnabled || edgeEnabled) {
+      const smooth = encoder.beginComputePass({ label: "Particles / Smooth Render Positions" });
+      smooth.setPipeline(renderSmoothPipeline);
+      smooth.setBindGroup(0, renderSmoothBindGroup);
+      smooth.dispatchWorkgroups(workgroups);
+      smooth.end();
+    }
+
+    if (renderEnabled && shadowsEnabled) {
+      const shadows = encoder.beginComputePass({ label: "Particles / SDF Shadows" });
+      shadows.setPipeline(shadowPipeline);
+      shadows.setBindGroup(0, shadowBindGroup);
+      shadows.dispatchWorkgroups(workgroups);
+      shadows.end();
     }
 
     // Restore original FOX behavior: this graph only exists for edge/density
@@ -572,7 +700,8 @@ export function createParticleSystem(
     if (
       (!renderEnabled && !edgeEnabled) ||
       !count ||
-      !pointBindGroup ||
+      !pointBindGroupA ||
+      !pointBindGroupB ||
       !edgeBindGroup
     ) {
       return false;
@@ -585,7 +714,21 @@ export function createParticleSystem(
         loadOp: "load",
         storeOp: "store",
       }],
+      depthStencilAttachment: particleDepthView ? {
+        view: particleDepthView,
+        depthLoadOp: "clear",
+        depthClearValue: 1,
+        depthStoreOp: "store",
+      } : undefined,
     });
+
+    if (renderEnabled) {
+      pass.setPipeline(pointPipeline);
+      pass.setBindGroup(
+        0, fluidStateUseA ? pointBindGroupA : pointBindGroupB
+      );
+      pass.draw(4, count);
+    }
 
     if (edgeEnabled) {
       pass.setPipeline(edgePipeline);
@@ -593,14 +736,26 @@ export function createParticleSystem(
       pass.draw(2, count * neighborCount);
     }
 
-    if (renderEnabled) {
-      pass.setPipeline(pointPipeline);
-      pass.setBindGroup(0, pointBindGroup);
-      pass.draw(4, count);
-    }
-
     pass.end();
     return true;
+  }
+
+  function setFluidResources(resources) {
+    if (!resources?.fluidA || !resources?.fluidB || !resources?.configBuffer) {
+      return;
+    }
+    fluidStateA = resources.fluidA;
+    fluidStateB = resources.fluidB;
+    fluidConfigBuffer = resources.configBuffer;
+    simulateBindGroupA = createSimulationBindGroup(
+      fluidStateA,
+      "Particles / Simulation Fluid A"
+    );
+    simulateBindGroupB = createSimulationBindGroup(
+      fluidStateB,
+      "Particles / Simulation Fluid B"
+    );
+    rebuildRenderBindGroups();
   }
 
   return {
@@ -614,6 +769,8 @@ export function createParticleSystem(
       capsuleMouseWasDown = false;
       capsuleTravelRemaining = 0;
     },
+    setRenderSize,
+    setFluidResources,
     setFieldDepthView(view) {
       if (view === fieldDepthView) return;
       fieldDepthView = view;

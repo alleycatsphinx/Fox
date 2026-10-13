@@ -92,6 +92,11 @@ struct VoxelConfig {
   refinement: vec4<f32>,
 };
 
+struct VoxelSculptConfig {
+  control: vec4<u32>,
+  cursor: vec4<f32>,
+};
+
 struct DeepBuildConfig {
   depth: u32,
   sourceBase: u32,
@@ -134,6 +139,7 @@ const VOXEL_MAX_REFINEMENT_DEPTH: u32 = 5u;
 @group(0) @binding(27) var<storage, read_write> voxelGrandchildHistogram: array<atomic<u32>>;
 @group(0) @binding(29) var<storage, read_write> voxelGrandchildWorklist: array<u32>;
 @group(0) @binding(30) var<uniform> activeCamera: ActiveCamera;
+@group(0) @binding(55) var<uniform> voxelSculpt: VoxelSculptConfig;
 
 struct ParticleConfig {
   control: vec4<u32>,
@@ -145,11 +151,21 @@ struct ParticleConfig {
   capsuleA: vec4<f32>,
   capsuleB: vec4<f32>,
   capsuleVelocityActive: vec4<f32>,
+  renderParams: vec4<f32>,
 };
 
 struct ParticleState {
   positionRadius: vec4<f32>,
   velocityLife: vec4<f32>,
+};
+
+struct ParticleFluidConfig {
+  control: vec4<u32>,
+  shape: vec4<u32>,
+  state: vec4<u32>,
+  flags: vec4<u32>,
+  volumeMinDt: vec4<f32>,
+  volumeMaxCell: vec4<f32>,
 };
 
 @group(0) @binding(35) var<uniform> particleConfig: ParticleConfig;
@@ -158,6 +174,58 @@ struct ParticleState {
 @group(0) @binding(38) var<storage, read_write> particleNext: array<u32>;
 @group(0) @binding(39) var<storage, read_write> particleNeighbors: array<u32>;
 @group(0) @binding(41) var<storage, read_write> particleSteering: array<vec4<f32>>;
+@group(0) @binding(43) var<storage, read_write> particleRenderPositions: array<vec4<f32>>;
+@group(0) @binding(44) var<storage, read_write> particleShadowVisibility: array<f32>;
+@group(0) @binding(53) var<storage, read> particleFluidState: array<vec4<f32>>;
+@group(0) @binding(54) var<uniform> particleFluidConfig: ParticleFluidConfig;
+
+fn particleFluidFetch(coord: vec3<u32>, dim: u32) -> vec4<f32> {
+  let index = coord.x + coord.y * dim + coord.z * dim * dim;
+  let value = particleFluidState[index];
+  if (!all(value == value) || any(abs(value) > vec4<f32>(1e6))) {
+    return vec4<f32>(0.0);
+  }
+  return value;
+}
+
+fn particleFluidSample(position: vec3<f32>) -> vec4<f32> {
+  let dim = max(particleFluidConfig.shape.x, 1u);
+  let volumeMin = particleFluidConfig.volumeMinDt.xyz;
+  let volumeMax = particleFluidConfig.volumeMaxCell.xyz;
+  let extent = max(volumeMax - volumeMin, vec3<f32>(1e-6));
+  let uv = (position - volumeMin) / extent;
+  if (any(uv < vec3<f32>(0.0)) || any(uv > vec3<f32>(1.0))) {
+    return vec4<f32>(0.0);
+  }
+
+  let maxIndex = f32(dim - 1u);
+  let q = clamp(uv * maxIndex, vec3<f32>(0.0), vec3<f32>(maxIndex));
+  let baseF = min(floor(q), vec3<f32>(max(maxIndex - 1.0, 0.0)));
+  let base = vec3<u32>(baseF);
+  let fraction = q - baseF;
+  let hi = min(base + vec3<u32>(1u), vec3<u32>(dim - 1u));
+
+  let c000 = particleFluidFetch(base, dim);
+  let c100 = particleFluidFetch(vec3<u32>(hi.x, base.y, base.z), dim);
+  let c010 = particleFluidFetch(vec3<u32>(base.x, hi.y, base.z), dim);
+  let c110 = particleFluidFetch(vec3<u32>(hi.x, hi.y, base.z), dim);
+  let c001 = particleFluidFetch(vec3<u32>(base.x, base.y, hi.z), dim);
+  let c101 = particleFluidFetch(vec3<u32>(hi.x, base.y, hi.z), dim);
+  let c011 = particleFluidFetch(vec3<u32>(base.x, hi.y, hi.z), dim);
+  let c111 = particleFluidFetch(hi, dim);
+
+  let z0 = mix(
+    mix(c000, c100, fraction.x),
+    mix(c010, c110, fraction.x),
+    fraction.y
+  );
+  let z1 = mix(
+    mix(c001, c101, fraction.x),
+    mix(c011, c111, fraction.x),
+    fraction.y
+  );
+  return mix(z0, z1, fraction.z);
+}
 
 const PARTICLE_CELL_DIM: u32 = 64u;
 const PARTICLE_NEIGHBOR_SLOTS: u32 = 8u;
@@ -1094,7 +1162,7 @@ fn voxelFallbackFaceDistance(
 }
 
 
-fn voxelSampleWorld(position: vec3<f32>) -> f32 {
+fn voxelSampleWorldBase(position: vec3<f32>) -> f32 {
   let pageCoord = voxelPageCoord(position);
   let entry = voxelPageEntry(pageCoord);
   if (entry == 0u || entry == VOXEL_PAGE_OVERFLOW) {
@@ -1204,6 +1272,108 @@ fn voxelSampleWorld(position: vec3<f32>) -> f32 {
     0.0, transition, faceDistance
   );
   return mix(coarseValue, resolvedFine, fineWeight);
+}
+
+fn voxelSampleWorld(position: vec3<f32>) -> f32 {
+  return voxelSampleWorldBase(position);
+}
+
+fn voxelSculptCoarseDistance(position: vec3<f32>) -> f32 {
+  return voxelSampleWorldBase(position);
+}
+
+fn voxelSculptNormal(position: vec3<f32>, epsilon: f32) -> vec3<f32> {
+  let e = max(epsilon, 1e-5);
+  let ex = vec3<f32>(e, 0.0, 0.0);
+  let ey = vec3<f32>(0.0, e, 0.0);
+  let ez = vec3<f32>(0.0, 0.0, e);
+  let gradient = vec3<f32>(
+    voxelSampleWorld(position + ex) -
+      voxelSampleWorld(position - ex),
+    voxelSampleWorld(position + ey) -
+      voxelSampleWorld(position - ey),
+    voxelSampleWorld(position + ez) -
+      voxelSampleWorld(position - ez)
+  );
+  let magnitude = length(gradient);
+  return select(
+    vec3<f32>(0.0, 1.0, 0.0),
+    gradient / max(magnitude, 1e-8),
+    magnitude > 1e-8
+  );
+}
+
+fn traceSculptVoxel(
+  origin: vec3<f32>,
+  direction: vec3<f32>
+) -> TraceHit {
+  let n = f32(voxelConfig.shape.x);
+  let pageSize = voxelConfig.originPageSize.w;
+  let boxMin = voxelConfig.originPageSize.xyz;
+  let boxMax = boxMin + vec3<f32>(n * pageSize);
+  let interval = voxelRayBox(origin, direction, boxMin, boxMax);
+  if (interval.y < max(interval.x, 0.0)) {
+    return TraceHit(0u, 0u, 0u, 0u, 0.0, 1e6, origin);
+  }
+
+  let spacing =
+    pageSize / f32(max(voxelConfig.shape.y - 1u, 1u));
+  var t = max(interval.x, 0.0);
+  var lastDistance = 1e6;
+  var steps = 0u;
+  for (var step = 0u; step < 256u; step = step + 1u) {
+    if (t > interval.y) { break; }
+    let position = origin + direction * t;
+    let distance = voxelSampleWorld(position);
+    lastDistance = distance;
+    steps = steps + 1u;
+    let epsilon = max(spacing * 0.55, 1e-5);
+    if (abs(distance) <= epsilon) {
+      return TraceHit(
+        1u, steps, 1u, 0u, t, distance, position
+      );
+    }
+    let advance = clamp(
+      abs(distance) * 0.4,
+      spacing * 0.10,
+      spacing * 0.75
+    );
+    t = t + advance;
+  }
+
+  return TraceHit(
+    0u, steps, 0u, 0u, min(t, interval.y), lastDistance,
+    origin + direction * min(t, interval.y)
+  );
+}
+
+fn sculptCursorOverlay(
+  color: vec3<f32>,
+  origin: vec3<f32>,
+  direction: vec3<f32>,
+  sceneDistance: f32,
+  sceneHit: u32
+) -> vec3<f32> {
+  if (voxelSculpt.control.y == 0u || voxelSculpt.cursor.w <= 0.0) {
+    return color;
+  }
+  let center = voxelSculpt.cursor.xyz;
+  let radius = voxelSculpt.cursor.w;
+  let oc = origin - center;
+  let b = dot(oc, direction);
+  let c = dot(oc, oc) - radius * radius;
+  let discriminant = b * b - c;
+  if (discriminant < 0.0) { return color; }
+  let t = -b - sqrt(max(discriminant, 0.0));
+  if (t <= 0.0) { return color; }
+  if (sceneHit != 0u && t > sceneDistance + radius * 0.10) {
+    return color;
+  }
+  let position = origin + direction * t;
+  let normal = normalize(position - center);
+  let facing = 0.35 + 0.65 * abs(dot(normal, -direction));
+  let alpha = 0.16 + 0.10 * facing;
+  return mix(color, vec3<f32>(1.0), alpha);
 }
 fn voxelRayBox(origin: vec3<f32>, direction: vec3<f32>, boxMin: vec3<f32>, boxMax: vec3<f32>) -> vec2<f32> {
   let directionSign = select(vec3<f32>(-1.0), vec3<f32>(1.0), direction >= vec3<f32>(0.0));
@@ -1471,7 +1641,7 @@ fn traceVoxelMultiDDA(origin: vec3<f32>, direction: vec3<f32>) -> TraceHit {
     let exitDelta = voxelPageExitDelta(pagePoint, direction, pageCoord);
     let pageExit = min(interval.y, t + max(exitDelta, nudge));
 
-    if (entry != 0u && entry != VOXEL_PAGE_OVERFLOW) {
+    if ((entry != 0u && entry != VOXEL_PAGE_OVERFLOW)) {
       var localT = t;
       var previousT = localT;
       var previousDistance = 0.0;
@@ -1606,7 +1776,7 @@ fn traceVoxelMacroDDA(
       let pageExit =
         min(macroExit, pageT + max(pageExitDelta, nudge));
 
-      if (entry != 0u && entry != VOXEL_PAGE_OVERFLOW) {
+      if ((entry != 0u && entry != VOXEL_PAGE_OVERFLOW)) {
         var localT = pageT;
         var previousT = localT;
         var previousDistance = 0.0;
@@ -1776,7 +1946,7 @@ fn traceVoxelDirectional(
       let pageExit =
         min(macroExit, pageT + max(pageExitDelta, nudge));
 
-      if (entry != 0u && entry != VOXEL_PAGE_OVERFLOW) {
+      if ((entry != 0u && entry != VOXEL_PAGE_OVERFLOW)) {
         var localT = pageT;
         var previousT = localT;
         var previousDistance = 0.0;
@@ -3140,6 +3310,25 @@ fn pickMain() {
   pickResult.normalField = vec4<f32>(normal, hit.fieldDistance);
 }
 
+@compute @workgroup_size(1, 1, 1)
+fn sculptPickMain() {
+  let direction = cameraRay(pickRequest.uv);
+  let hit = traceSculptVoxel(activeCameraPosition(), direction);
+  var normal = vec3<f32>(0.0);
+  if (hit.hit != 0u) {
+    let spacing =
+      voxelConfig.originPageSize.w /
+      f32(max(voxelConfig.shape.y - 1u, 1u));
+    normal = faceNormalToRay(
+      voxelSculptNormal(hit.position, spacing * 0.5),
+      direction
+    );
+  }
+  pickResult.info = vec4<u32>(hit.hit, hit.steps, hit.material, 0u);
+  pickResult.positionDistance = vec4<f32>(hit.position, hit.distance);
+  pickResult.normalField = vec4<f32>(normal, hit.fieldDistance);
+}
+
 
 @compute @workgroup_size(64, 1, 1)
 fn voxelHierarchyMain(
@@ -3295,6 +3484,87 @@ fn voxelizeMain(
 // This mirrors sparse-brick systems: only half-page regions that can contain
 // the zero surface and whose coarse interpolation exceeds the error threshold
 // receive a physical 8^3 child brick.
+@compute @workgroup_size(256, 1, 1)
+fn voxelSculptWriteMain(
+  @builtin(workgroup_id) pageCoord: vec3<u32>,
+  @builtin(local_invocation_index) localIndex: u32
+) {
+  let n = voxelConfig.shape.x;
+  if (pageCoord.x >= n || pageCoord.y >= n || pageCoord.z >= n) {
+    return;
+  }
+
+  let radius = max(voxelSculpt.cursor.w, 0.0);
+  if (radius <= 0.0) { return; }
+
+  let pageSize = voxelConfig.originPageSize.w;
+  let pageMin =
+    voxelConfig.originPageSize.xyz +
+    vec3<f32>(pageCoord) * pageSize;
+  let pageMax = pageMin + vec3<f32>(pageSize);
+  let closest = clamp(voxelSculpt.cursor.xyz, pageMin, pageMax);
+  let sampleSpacing =
+    pageSize / f32(max(voxelConfig.shape.y - 1u, 1u));
+  let overlaps =
+    distance(closest, voxelSculpt.cursor.xyz) <=
+    radius + sampleSpacing;
+  if (!overlaps) { return; }
+
+  let pageIndex = voxelPageIndex(pageCoord);
+  if (localIndex == 0u) {
+    voxelSharedBrick = VOXEL_PAGE_OVERFLOW;
+    voxelSharedGenerate = 0u;
+
+    let entry = atomicLoad(&voxelPages[pageIndex]);
+    if (entry != 0u && entry != VOXEL_PAGE_OVERFLOW) {
+      voxelSharedBrick = entry - 1u;
+      voxelSharedGenerate = 2u;
+    } else if (voxelSculpt.control.z != 0u) {
+      let brick = atomicAdd(&voxelBrickCount[0], 1u);
+      if (brick < voxelConfig.shape.z) {
+        voxelSharedBrick = brick;
+        voxelSharedGenerate = 1u;
+        atomicStore(&voxelPages[pageIndex], brick + 1u);
+      }
+    }
+  }
+
+  workgroupBarrier();
+
+  if (voxelSharedBrick == VOXEL_PAGE_OVERFLOW) {
+    return;
+  }
+
+  let b = voxelConfig.shape.y;
+  let sampleMax = f32(max(b - 1u, 1u));
+  for (var batch = 0u; batch < 2u; batch = batch + 1u) {
+    let sampleIndex = localIndex + batch * 256u;
+    if (sampleIndex >= b * b * b) { continue; }
+
+    let x = sampleIndex % b;
+    let y = (sampleIndex / b) % b;
+    let z = sampleIndex / (b * b);
+    let local =
+      vec3<f32>(f32(x), f32(y), f32(z)) / sampleMax;
+    let position = pageMin + local * pageSize;
+    let sphere =
+      length(position - voxelSculpt.cursor.xyz) - radius;
+
+    let offset =
+      voxelSharedBrick * b * b * b + sampleIndex;
+    var current = voxelDistances[offset];
+    if (voxelSharedGenerate == 1u) {
+      current = 1e6;
+    }
+
+    if (voxelSculpt.control.z != 0u) {
+      voxelDistances[offset] = min(current, sphere);
+    } else {
+      voxelDistances[offset] = max(current, -sphere);
+    }
+  }
+}
+
 @compute @workgroup_size(64, 1, 1)
 fn voxelClassifyRefinementMain(
   @builtin(global_invocation_id) id: vec3<u32>
@@ -3774,7 +4044,7 @@ fn voxelClassifyDeepMain(
     0.0, 1.0
   );
   let cameraDistance = length(
-    brickCenter - navigationState.positionClearance.xyz
+    brickCenter - config.cameraPosition.xyz
   );
   let projectedScale = f32(1u << min(depth + 4u, 10u));
   let projectedImportance = clamp(
@@ -3966,6 +4236,9 @@ fn voxelFieldMain(
     }
 
     color = shade(hit, direction, useVoxel);
+    color = sculptCursorOverlay(
+      color, cameraPosition, direction, hit.distance, hit.hit
+    );
     if ((debugFlags & 1420u) != 0u) {
       let wire = voxelDebugWire(
         cameraPosition,
@@ -4272,6 +4545,109 @@ fn particleResetMain(@builtin(global_invocation_id) id: vec3<u32>) {
   }
 }
 
+@compute @workgroup_size(256)
+fn particleRenderResetMain(@builtin(global_invocation_id) id: vec3<u32>) {
+  let index = id.x;
+  if (index >= particleConfig.control.x) { return; }
+  let state = particleStates[index];
+  particleRenderPositions[index] = vec4<f32>(state.positionRadius.xyz, state.velocityLife.w);
+}
+
+@compute @workgroup_size(256)
+fn particleRenderSmoothMain(@builtin(global_invocation_id) id: vec3<u32>) {
+  let index = id.x;
+  if (index >= particleConfig.control.x) { return; }
+  let state = particleStates[index];
+  let current = state.positionRadius.xyz;
+  let previous = particleRenderPositions[index];
+  let coefficient = clamp(particleConfig.shapeTime.w, 0.0, 0.985);
+  let generationChanged = abs(previous.w - state.velocityLife.w) > 0.5;
+  let smoothed = select(
+    mix(current, previous.xyz, coefficient),
+    current,
+    generationChanged
+  );
+  particleRenderPositions[index] = vec4<f32>(smoothed, state.velocityLife.w);
+}
+
+@compute @workgroup_size(256)
+fn particleShadowMain(@builtin(global_invocation_id) id: vec3<u32>) {
+  let index = id.x;
+  if (index >= particleConfig.control.x) { return; }
+  if ((particleConfig.control.w & 32u) == 0u) {
+    particleShadowVisibility[index] = 1.0;
+    return;
+  }
+
+  let state = particleStates[index];
+  let center = particleRenderPositions[index].xyz;
+  let radius = max(state.positionRadius.w, 1e-6);
+  let toLight = config.light.xyz - center;
+  let lightDistance = length(toLight);
+  if (lightDistance <= radius * 2.0) {
+    particleShadowVisibility[index] = 1.0;
+    return;
+  }
+
+  let direction = toLight / lightDistance;
+
+  // Start on the light-facing point of the sphere, not at its center.
+  // This prevents nearby geometry beneath or beside the particle from
+  // becoming an immediate false occluder simply because it lies within
+  // one particle radius of the center.
+  let originEpsilon = max(radius * 0.02, 1e-5);
+  let origin =
+    center + direction * (radius + originEpsilon);
+  let remainingDistance =
+    max(lightDistance - radius - originEpsilon, 0.0);
+
+  var t = 0.0;
+  var targetVisibility = 1.0;
+  for (var step = 0u; step < 8u; step = step + 1u) {
+    if (t >= remainingDistance) { break; }
+    let samplePosition = origin + direction * t;
+    let clearance = mapScene(samplePosition).distance;
+    let hitEpsilon = max(radius * 0.05, 1e-5);
+    let penumbraWidth = max(radius * 1.5, hitEpsilon * 4.0);
+
+    // Convert closest SDF clearance into a continuous visibility estimate.
+    // This is intentionally cheap rather than a full area-light shadow.
+    let sampleVisibility = smoothstep(
+      hitEpsilon,
+      penumbraWidth,
+      clearance
+    );
+    targetVisibility = min(targetVisibility, sampleVisibility);
+
+    if (targetVisibility <= 0.001) {
+      break;
+    }
+
+    let advance = clamp(
+      max(clearance, hitEpsilon) * 0.85,
+      max(radius * 0.25, hitEpsilon),
+      max(remainingDistance * 0.25, hitEpsilon)
+    );
+    t = t + advance;
+  }
+
+  // Ease into/out of shadow so particles do not pop when a sparse
+  // eight-sample cast crosses an occluder boundary.
+  let previousRaw = particleShadowVisibility[index];
+  let previousValid =
+    previousRaw == previousRaw &&
+    previousRaw >= 0.0 &&
+    previousRaw <= 1.0;
+  let previous = select(targetVisibility, previousRaw, previousValid);
+  let dt = min(max(particleConfig.dynamics.x, 0.0), 0.05);
+  let response = 1.0 - exp(-dt * 12.0);
+  particleShadowVisibility[index] = mix(
+    previous,
+    targetVisibility,
+    response
+  );
+}
+
 fn particleVectorValid(value: vec3<f32>) -> bool {
   return
     all(value == value) &&
@@ -4566,6 +4942,14 @@ fn particleSimulateMain(@builtin(global_invocation_id) id: vec3<u32>) {
   velocity = velocity +
     particleSurfaceAttraction(position, radius) * dt;
   velocity = velocity + vec3<f32>(0.0, particleConfig.dynamics.y, 0.0) * dt;
+
+  let fluidCoupling = max(particleConfig.renderParams.y, 0.0);
+  if (fluidCoupling > 0.0 && particleFluidConfig.control.x != 0u) {
+    let localFluid = particleFluidSample(position);
+    let response = 1.0 - exp(-fluidCoupling * dt);
+    velocity = mix(velocity, localFluid.xyz, response);
+  }
+
   velocity = velocity * exp(-max(particleConfig.dynamics.z, 0.0) * dt);
 
   let capsuleResult = particleApplyCapsuleImpulse(position, velocity, radius);
@@ -4608,7 +4992,7 @@ fn particleSimulateMain(@builtin(global_invocation_id) id: vec3<u32>) {
         if (clearance <= 0.0) {
           let epsilon = max(radius * 0.35, 1e-5);
           let normal = particleCollisionNormal(position, epsilon);
-          position = position + normal * (-clearance + radius * 0.02);
+          position = position + normal * (-clearance + max(radius * 0.001, 1e-6));
           let normalVelocity = dot(velocity, normal);
           if (normalVelocity < 0.0) {
             velocity = velocity -

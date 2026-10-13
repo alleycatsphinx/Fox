@@ -1,6 +1,5 @@
 
-const FLUID_DIM = 64;
-const FLUID_CELL_COUNT = FLUID_DIM ** 3;
+const DEFAULT_FLUID_DIM = 64;
 const FLUID_CONFIG_BYTES = 384;
 
 function createStorageBuffer(device, label, bytes) {
@@ -18,8 +17,14 @@ export function createFluidSystem(
   configBuffer,
   activeCameraBuffer,
   voxelResources,
-  canvasFormat = "rgba8unorm"
+  canvasFormat = "rgba8unorm",
+  dimension = DEFAULT_FLUID_DIM
 ) {
+  const FLUID_DIM = Math.max(
+    16,
+    Math.floor(Number(dimension) || DEFAULT_FLUID_DIM)
+  );
+  const FLUID_CELL_COUNT = FLUID_DIM ** 3;
   const fluidA = createStorageBuffer(
     device, "Fluid / State A", FLUID_CELL_COUNT * 16
   );
@@ -52,94 +57,148 @@ export function createFluidSystem(
     size: FLUID_CONFIG_BYTES,
     usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
   });
+  const fluidStatsBuffer = device.createBuffer({
+    label: "Fluid / Stats",
+    size: 16,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+  });
+  const fluidStatsReadbackBuffer = device.createBuffer({
+    label: "Fluid / Stats Readback",
+    size: 16,
+    usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+  });
 
-  const computeEntries = [
-    { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
-    { binding: 6, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
-    { binding: 7, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
-    { binding: 9, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
-    { binding: 15, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
-    { binding: 20, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
-    { binding: 25, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
-    { binding: 30, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
-    { binding: 41, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
-  ];
-  for (let binding = 42; binding <= 50; binding++) {
-    computeEntries.push({
-      binding,
-      visibility: GPUShaderStage.COMPUTE,
-      buffer: { type: "storage" },
+  const computeResources = new Map([
+    [0, { buffer: configBuffer }],
+    [6, { buffer: voxelResources.voxelConfigBuffer }],
+    [7, { buffer: voxelResources.pageTableBuffer }],
+    [9, { buffer: voxelResources.brickDistanceBuffer }],
+    [30, { buffer: activeCameraBuffer }],
+    [41, { buffer: fluidConfigBuffer }],
+    [42, { buffer: fluidA }],
+    [43, { buffer: fluidB }],
+    [44, { buffer: pressureA }],
+    [45, { buffer: pressureB }],
+    [46, { buffer: divergence }],
+    [47, { buffer: acousticUA }],
+    [48, { buffer: acousticUB }],
+    [49, { buffer: acousticVA }],
+    [50, { buffer: acousticVB }],
+  ]);
+
+  const computeStage = (entryPoint, label, bindings) => {
+    const pipeline = device.createComputePipeline({
+      label: "Fluid / " + label,
+      layout: "auto",
+      compute: { module: simulationModule, entryPoint },
     });
-  }
-  const computeBindGroupLayout = device.createBindGroupLayout({
-    label: "Fluid / Compute Bind Group Layout",
-    entries: computeEntries,
-  });
-  const computePipelineLayout = device.createPipelineLayout({
-    label: "Fluid / Compute Pipeline Layout",
-    bindGroupLayouts: [computeBindGroupLayout],
-  });
-
-  const computePipeline = (entryPoint, label) => device.createComputePipeline({
-    label: "Fluid / " + label,
-    layout: computePipelineLayout,
-    compute: { module: simulationModule, entryPoint },
-  });
-
-  const pipelines = {
-    reset: computePipeline("fluidResetMain", "Reset"),
-    advect: computePipeline("fluidAdvectMain", "Advect"),
-    inject: computePipeline("fluidInjectMain", "Mouse Injection"),
-    divergence: computePipeline("fluidDivergenceMain", "Divergence"),
-    pressureInit: computePipeline("fluidPressureInitMain", "Pressure Init"),
-    pressureAB: computePipeline("fluidPressureABMain", "Pressure A to B"),
-    pressureBA: computePipeline("fluidPressureBAMain", "Pressure B to A"),
-    projectA: computePipeline("fluidProjectAMain", "Project Pressure A"),
-    projectB: computePipeline("fluidProjectBMain", "Project Pressure B"),
-    vorticity: computePipeline("fluidVorticityMain", "Vorticity"),
-    acousticAdvectAB: computePipeline(
-      "fluidAcousticAdvectABMain", "Acoustic Advect A to B"
-    ),
-    acousticAdvectBA: computePipeline(
-      "fluidAcousticAdvectBAMain", "Acoustic Advect B to A"
-    ),
-    acousticStepAB: computePipeline(
-      "fluidAcousticStepABMain", "Acoustic Step A to B"
-    ),
-    acousticStepBA: computePipeline(
-      "fluidAcousticStepBAMain", "Acoustic Step B to A"
-    ),
-    coupleA: computePipeline(
-      "fluidCoupleAcousticAMain", "Acoustic Coupling A"
-    ),
-    coupleB: computePipeline(
-      "fluidCoupleAcousticBMain", "Acoustic Coupling B"
-    ),
-    collision: computePipeline("fluidCollisionMain", "Fox Collision"),
+    const bindGroup = device.createBindGroup({
+      label: "Fluid / " + label + " Bind Group",
+      layout: pipeline.getBindGroupLayout(0),
+      entries: bindings.map((binding) => ({
+        binding,
+        resource: computeResources.get(binding),
+      })),
+    });
+    return { pipeline, bindGroup };
   };
 
-  const computeBindGroup = device.createBindGroup({
-    label: "Fluid / Compute Bind Group",
-    layout: computeBindGroupLayout,
+  // Keep every compute entry point under the WebGPU minimum guarantee of
+  // eight storage buffers per shader stage. A single shared layout previously
+  // declared fourteen storage bindings and failed on adapters exposing only
+  // the guaranteed minimum.
+  const pipelines = {
+    resetState: computeStage(
+      "fluidResetStateMain", "Reset State",
+      [41, 42, 43, 44, 45, 46]
+    ),
+    resetAcoustic: computeStage(
+      "fluidResetAcousticMain", "Reset Acoustic",
+      [41, 47, 48, 49, 50]
+    ),
+    advect: computeStage(
+      "fluidAdvectMain", "Advect",
+      [41, 42, 43]
+    ),
+    inject: computeStage(
+      "fluidInjectMain", "Mouse Injection",
+      [0, 30, 41, 42, 43, 47, 48, 49, 50]
+    ),
+    divergence: computeStage(
+      "fluidDivergenceMain", "Divergence",
+      [41, 42, 43, 46]
+    ),
+    pressureInit: computeStage(
+      "fluidPressureInitMain", "Pressure Init",
+      [41, 44, 45]
+    ),
+    pressureAB: computeStage(
+      "fluidPressureABMain", "Pressure A to B",
+      [41, 44, 45, 46]
+    ),
+    pressureBA: computeStage(
+      "fluidPressureBAMain", "Pressure B to A",
+      [41, 44, 45, 46]
+    ),
+    projectA: computeStage(
+      "fluidProjectAMain", "Project Pressure A",
+      [41, 42, 43, 44, 45]
+    ),
+    projectB: computeStage(
+      "fluidProjectBMain", "Project Pressure B",
+      [41, 42, 43, 44, 45]
+    ),
+    vorticity: computeStage(
+      "fluidVorticityMain", "Vorticity",
+      [41, 42, 43]
+    ),
+    acousticAdvectAB: computeStage(
+      "fluidAcousticAdvectABMain", "Acoustic Advect A to B",
+      [41, 42, 43, 47, 48, 49, 50]
+    ),
+    acousticAdvectBA: computeStage(
+      "fluidAcousticAdvectBAMain", "Acoustic Advect B to A",
+      [41, 42, 43, 47, 48, 49, 50]
+    ),
+    acousticStepAB: computeStage(
+      "fluidAcousticStepABMain", "Acoustic Step A to B",
+      [0, 6, 7, 9, 41, 47, 48, 49, 50]
+    ),
+    acousticStepBA: computeStage(
+      "fluidAcousticStepBAMain", "Acoustic Step B to A",
+      [0, 6, 7, 9, 41, 47, 48, 49, 50]
+    ),
+    coupleA: computeStage(
+      "fluidCoupleAcousticAMain", "Acoustic Coupling A",
+      [0, 6, 7, 9, 41, 42, 43, 47, 48, 49, 50]
+    ),
+    coupleB: computeStage(
+      "fluidCoupleAcousticBMain", "Acoustic Coupling B",
+      [0, 6, 7, 9, 41, 42, 43, 47, 48, 49, 50]
+    ),
+    collision: computeStage(
+      "fluidCollisionMain", "Fox Collision",
+      [0, 6, 7, 9, 41, 42, 43]
+    ),
+  };
+
+  const statsPipeline = device.createComputePipeline({
+    label: "Fluid / Stats",
+    layout: "auto",
+    compute: { module: simulationModule, entryPoint: "fluidStatsMain" },
+  });
+  const statsBindGroup = device.createBindGroup({
+    label: "Fluid / Stats Bind Group",
+    layout: statsPipeline.getBindGroupLayout(0),
     entries: [
-      { binding: 0, resource: { buffer: configBuffer } },
-      { binding: 6, resource: { buffer: voxelResources.voxelConfigBuffer } },
-      { binding: 7, resource: { buffer: voxelResources.pageTableBuffer } },
-      { binding: 9, resource: { buffer: voxelResources.brickDistanceBuffer } },
-      { binding: 15, resource: { buffer: voxelResources.refinedDistanceBuffer } },
-      { binding: 20, resource: { buffer: voxelResources.refinedNodeBuffer } },
-      { binding: 25, resource: { buffer: voxelResources.grandchildDistanceBuffer } },
-      { binding: 30, resource: { buffer: activeCameraBuffer } },
       { binding: 41, resource: { buffer: fluidConfigBuffer } },
       { binding: 42, resource: { buffer: fluidA } },
       { binding: 43, resource: { buffer: fluidB } },
-      { binding: 44, resource: { buffer: pressureA } },
-      { binding: 45, resource: { buffer: pressureB } },
-      { binding: 46, resource: { buffer: divergence } },
       { binding: 47, resource: { buffer: acousticUA } },
       { binding: 48, resource: { buffer: acousticUB } },
       { binding: 49, resource: { buffer: acousticVA } },
       { binding: 50, resource: { buffer: acousticVB } },
+      { binding: 52, resource: { buffer: fluidStatsBuffer } },
     ],
   });
 
@@ -214,6 +273,11 @@ export function createFluidSystem(
   let acousticSubsteps = 4;
   let finalFluidA = true;
   let finalAcousticA = true;
+  let statsCopyPending = false;
+  let statsMapPending = false;
+  let maxDye = 0;
+  let maxSpeed = 0;
+  let maxAcoustic = 0;
 
   function setFieldDepthView(view) {
     if (!view) {
@@ -305,7 +369,9 @@ export function createFluidSystem(
         : 0;
     u32[13] = options.wrapBounds ? 1 : 0;
     u32[14] = options.laminarEnabled ? 1 : 0;
-    u32[15] = options.testRender ? 1 : 0;
+    u32[15] =
+      (options.testRender ? 1 : 0) |
+      (options.depthOcclusion !== false ? 2 : 0);
 
     const volumeMin = options.volumeMin ?? [-0.5, -0.5, -0.5];
     const volumeMax = options.volumeMax ?? [0.5, 0.5, 0.5];
@@ -393,20 +459,42 @@ export function createFluidSystem(
     pass.dispatchWorkgroups(groups, groups, groups);
   }
 
-  function encodeVolumePass(encoder, pipeline, label) {
+  function encodeVolumePass(encoder, stage, label) {
     const pass = encoder.beginComputePass({ label: "fluid " + label });
-    pass.setPipeline(pipeline);
-    pass.setBindGroup(0, computeBindGroup);
+    pass.setPipeline(stage.pipeline);
+    pass.setBindGroup(0, stage.bindGroup);
     dispatchVolume(pass);
     pass.end();
   }
 
+  function encodeStats(encoder) {
+    if (statsCopyPending || statsMapPending) return;
+    encoder.clearBuffer(fluidStatsBuffer);
+    const pass = encoder.beginComputePass({ label: "fluid stats" });
+    pass.setPipeline(statsPipeline);
+    pass.setBindGroup(0, statsBindGroup);
+    pass.dispatchWorkgroups(Math.ceil(FLUID_CELL_COUNT / 256));
+    pass.end();
+    encoder.copyBufferToBuffer(
+      fluidStatsBuffer,
+      0,
+      fluidStatsReadbackBuffer,
+      0,
+      16
+    );
+    statsCopyPending = true;
+  }
+
   function encodeSimulation(encoder) {
     if (resetRequested) {
-      encodeVolumePass(encoder, pipelines.reset, "reset");
+      encodeVolumePass(encoder, pipelines.resetState, "reset state");
+      encodeVolumePass(encoder, pipelines.resetAcoustic, "reset acoustic");
       resetRequested = false;
     }
-    if (!simulateEnabled) return;
+    if (!simulateEnabled) {
+      encodeStats(encoder);
+      return;
+    }
 
     encodeVolumePass(encoder, pipelines.advect, "advect");
 
@@ -415,8 +503,8 @@ export function createFluidSystem(
         ? "fluid startup injection"
         : "fluid mouse injection",
     });
-    inject.setPipeline(pipelines.inject);
-    inject.setBindGroup(0, computeBindGroup);
+    inject.setPipeline(pipelines.inject.pipeline);
+    inject.setBindGroup(0, pipelines.inject.bindGroup);
     inject.dispatchWorkgroups(1);
     inject.end();
     startupSeedRequested = false;
@@ -465,6 +553,28 @@ export function createFluidSystem(
 
     fluidReadA = finalFluidA;
     acousticReadA = finalAcousticA;
+    encodeStats(encoder);
+  }
+
+  async function pollStats() {
+    if (!statsCopyPending || statsMapPending) return;
+    statsCopyPending = false;
+    statsMapPending = true;
+    try {
+      await fluidStatsReadbackBuffer.mapAsync(GPUMapMode.READ);
+      const values = new Uint32Array(
+        fluidStatsReadbackBuffer.getMappedRange().slice(0)
+      );
+      maxDye = (values[0] ?? 0) / 100000;
+      maxSpeed = (values[1] ?? 0) / 100000;
+      maxAcoustic = (values[2] ?? 0) / 100000;
+      fluidStatsReadbackBuffer.unmap();
+    } catch (error) {
+      console.warn("Fluid stats readback failed", error);
+      try { fluidStatsReadbackBuffer.unmap(); } catch {}
+    } finally {
+      statsMapPending = false;
+    }
   }
 
   function encodeRender(encoder, targetView) {
@@ -492,14 +602,47 @@ export function createFluidSystem(
     finalAcousticA = true;
   }
 
+  function destroy() {
+    try { fluidStatsReadbackBuffer.unmap(); } catch {}
+    for (const buffer of [
+      fluidA,
+      fluidB,
+      pressureA,
+      pressureB,
+      divergence,
+      acousticUA,
+      acousticUB,
+      acousticVA,
+      acousticVB,
+      fluidConfigBuffer,
+      fluidStatsBuffer,
+      fluidStatsReadbackBuffer,
+    ]) {
+      try { buffer.destroy(); } catch {}
+    }
+  }
+
   return {
     updateFrame,
     encodeSimulation,
     encodeRender,
     setFieldDepthView,
     requestReset,
+    pollStats,
+    destroy,
+    particleResources: {
+      fluidA,
+      fluidB,
+      configBuffer: fluidConfigBuffer,
+    },
     get enabled() { return simulateEnabled; },
     get rendering() { return renderEnabled; },
     get dimension() { return FLUID_DIM; },
+    get finalFluidA() { return finalFluidA; },
+    get fluidBufferLabel() { return finalFluidA ? "A" : "B"; },
+    get acousticBufferLabel() { return finalAcousticA ? "A" : "B"; },
+    get maxDye() { return maxDye; },
+    get maxSpeed() { return maxSpeed; },
+    get maxAcoustic() { return maxAcoustic; },
   };
 }

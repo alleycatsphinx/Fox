@@ -46,6 +46,7 @@ struct ParticleConfig {
   capsuleA: vec4<f32>,
   capsuleB: vec4<f32>,
   capsuleVelocityActive: vec4<f32>,
+  renderParams: vec4<f32>,
 };
 
 struct ParticleState {
@@ -53,10 +54,35 @@ struct ParticleState {
   velocityLife: vec4<f32>,
 };
 
+struct ParticleFluidRenderConfig {
+  control: vec4<u32>,
+  shape: vec4<u32>,
+  state: vec4<u32>,
+  flags: vec4<u32>,
+  volumeMinDt: vec4<f32>,
+  volumeMaxCell: vec4<f32>,
+  mouse: vec4<f32>,
+  dynamics: vec4<f32>,
+  injection: vec4<f32>,
+  laminar: vec4<f32>,
+  acoustic: vec4<f32>,
+  coupling: vec4<f32>,
+  acousticInput: vec4<f32>,
+  collision: vec4<f32>,
+  render: vec4<f32>,
+  colorLow: vec4<f32>,
+  colorDye: vec4<f32>,
+  colorSpeed: vec4<f32>,
+};
+
 @group(0) @binding(0) var<uniform> config: Config;
 @group(0) @binding(35) var<uniform> particleConfig: ParticleConfig;
 @group(0) @binding(36) var<storage, read> particleStates: array<ParticleState>;
 @group(0) @binding(39) var<storage, read> particleNeighbors: array<u32>;
+@group(0) @binding(43) var<storage, read> particleRenderPositions: array<vec4<f32>>;
+@group(0) @binding(44) var<storage, read> particleShadowVisibility: array<f32>;
+@group(0) @binding(53) var<storage, read> particleFluidState: array<vec4<f32>>;
+@group(0) @binding(54) var<uniform> particleFluidConfig: ParticleFluidRenderConfig;
 
 struct ActiveCamera {
   positionClearance: vec4<f32>,
@@ -66,13 +92,70 @@ struct ActiveCamera {
 @group(0) @binding(40) var fieldDepthTexture: texture_2d<f32>;
 @group(0) @binding(42) var splatCoverageTexture: texture_2d<f32>;
 
+fn particleFluidVisualFetch(
+  coord: vec3<u32>,
+  dim: u32
+) -> vec4<f32> {
+  let index = coord.x + coord.y * dim + coord.z * dim * dim;
+  let value = particleFluidState[index];
+  if (!all(value == value) || any(abs(value) > vec4<f32>(1e6))) {
+    return vec4<f32>(0.0);
+  }
+  return value;
+}
+
+fn particleFluidVisualSample(position: vec3<f32>) -> vec4<f32> {
+  let dim = max(particleFluidConfig.shape.x, 1u);
+  let volumeMin = particleFluidConfig.volumeMinDt.xyz;
+  let volumeMax = particleFluidConfig.volumeMaxCell.xyz;
+  let extent = max(volumeMax - volumeMin, vec3<f32>(1e-6));
+  let uv = (position - volumeMin) / extent;
+  if (any(uv < vec3<f32>(0.0)) || any(uv > vec3<f32>(1.0))) {
+    return vec4<f32>(0.0);
+  }
+
+  let maxIndex = f32(dim - 1u);
+  let q = clamp(uv * maxIndex, vec3<f32>(0.0), vec3<f32>(maxIndex));
+  let baseF = min(floor(q), vec3<f32>(max(maxIndex - 1.0, 0.0)));
+  let base = vec3<u32>(baseF);
+  let fraction = q - baseF;
+  let hi = min(base + vec3<u32>(1u), vec3<u32>(dim - 1u));
+
+  let c000 = particleFluidVisualFetch(base, dim);
+  let c100 = particleFluidVisualFetch(vec3<u32>(hi.x, base.y, base.z), dim);
+  let c010 = particleFluidVisualFetch(vec3<u32>(base.x, hi.y, base.z), dim);
+  let c110 = particleFluidVisualFetch(vec3<u32>(hi.x, hi.y, base.z), dim);
+  let c001 = particleFluidVisualFetch(vec3<u32>(base.x, base.y, hi.z), dim);
+  let c101 = particleFluidVisualFetch(vec3<u32>(hi.x, base.y, hi.z), dim);
+  let c011 = particleFluidVisualFetch(vec3<u32>(base.x, hi.y, hi.z), dim);
+  let c111 = particleFluidVisualFetch(hi, dim);
+
+  let z0 = mix(
+    mix(c000, c100, fraction.x),
+    mix(c010, c110, fraction.x),
+    fraction.y
+  );
+  let z1 = mix(
+    mix(c001, c101, fraction.x),
+    mix(c011, c111, fraction.x),
+    fraction.y
+  );
+  return mix(z0, z1, fraction.z);
+}
+
 const PARTICLE_NEIGHBOR_SLOTS: u32 = 8u;
 const PARTICLE_EMPTY: u32 = 0xffffffffu;
 const DIAGNOSTIC_REVERSE: u32 = 16384u;
+const EFFECT_HAZE: u32 = 4u;
 const TAU: f32 = 6.283185307179586;
 
 fn particleRenderMode() -> u32 {
   return (particleConfig.control.w >> 8u) & 3u;
+}
+
+fn particleEffectEnabled(flag: u32) -> bool {
+  let mask = u32(max(config.cameraPosition.w, 0.0) + 0.5);
+  return (mask & flag) != 0u;
 }
 
 fn particleRenderSafeDirection(value: vec3<f32>) -> vec3<f32> {
@@ -156,6 +239,10 @@ fn particleMetricForIndex(index: u32) -> f32 {
   return 0.0;
 }
 
+fn particleRenderPosition(index: u32) -> vec3<f32> {
+  return particleRenderPositions[index].xyz;
+}
+
 fn particleBaseColorForIndex(index: u32) -> vec3<f32> {
   if (particleRenderMode() == 0u) {
     return vec3<f32>(1.0);
@@ -219,6 +306,8 @@ struct PointOut {
   @location(3) worldRadius: f32,
   @location(4) centerWorld: vec3<f32>,
   @location(5) metric: f32,
+  @location(6) shadow: f32,
+  @location(7) fluidVisual: vec4<f32>,
 };
 
 @vertex
@@ -242,16 +331,19 @@ fn particlePointVertex(
     hidden.worldRadius = 0.0;
     hidden.centerWorld = vec3<f32>(0.0);
     hidden.metric = 0.0;
+    hidden.shadow = 1.0;
+    hidden.fluidVisual = vec4<f32>(0.0);
     return hidden;
   }
 
   let state = particleStates[instanceIndex];
+  let centerWorld = particleRenderPosition(instanceIndex);
   let centerDepth = dot(
-    state.positionRadius.xyz - activeCamera.positionClearance.xyz,
+    centerWorld - activeCamera.positionClearance.xyz,
     config.cameraForward.xyz
   );
   let worldRadius = max(state.positionRadius.w, 1e-7);
-  var clip = projectParticle(state.positionRadius.xyz);
+  var clip = projectParticle(centerWorld);
   let corner = corners[vertexIndex];
 
   if (centerDepth > max(config.nearPlane, 1e-5)) {
@@ -272,8 +364,34 @@ fn particlePointVertex(
   out.speed = length(state.velocityLife.xyz);
   out.viewDepth = centerDepth;
   out.worldRadius = worldRadius;
-  out.centerWorld = state.positionRadius.xyz;
+  out.centerWorld = centerWorld;
   out.metric = particleMetricForIndex(instanceIndex);
+  out.shadow = 1.0;
+  if ((particleConfig.control.w & 32u) != 0u) {
+    out.shadow = particleShadowVisibility[instanceIndex];
+  }
+
+  let localFluid = particleFluidVisualSample(centerWorld);
+  let fluidSpeed = length(localFluid.xyz);
+  let speedMix = clamp(fluidSpeed * 0.5, 0.0, 1.0);
+  let fluidColorAlpha = mix(
+    clamp(particleFluidConfig.colorDye.a, 0.0, 1.0),
+    clamp(particleFluidConfig.colorSpeed.a, 0.0, 1.0),
+    speedMix
+  );
+  let fluidMix = clamp(
+    (localFluid.w * 0.25 + fluidSpeed * 0.20) *
+    max(particleConfig.renderParams.z, 0.0) *
+    fluidColorAlpha,
+    0.0,
+    1.0
+  );
+  let flowColor = mix(
+    particleFluidConfig.colorDye.rgb,
+    particleFluidConfig.colorSpeed.rgb,
+    speedMix
+  );
+  out.fluidVisual = vec4<f32>(flowColor, fluidMix);
   return out;
 }
 
@@ -289,8 +407,19 @@ fn particleOccluded(pixel: vec2<f32>, viewDepth: f32) -> bool {
   return viewDepth > sceneDepth + tolerance;
 }
 
+struct ParticleFragmentOut {
+  @location(0) color: vec4<f32>,
+  @builtin(frag_depth) depth: f32,
+};
+
+fn particleDepth01(viewDepth: f32) -> f32 {
+  let nearPlane = max(config.nearPlane, 1e-6);
+  let farPlane = max(config.farPlane, nearPlane + 1e-6);
+  return clamp((viewDepth - nearPlane) / (farPlane - nearPlane), 0.0, 1.0);
+}
+
 @fragment
-fn particlePointFragment(in: PointOut) -> @location(0) vec4<f32> {
+fn particlePointFragment(in: PointOut) -> ParticleFragmentOut {
   let r2 = dot(in.local, in.local);
   if (r2 > 1.0 || in.viewDepth <= 0.0) { discard; }
 
@@ -317,11 +446,42 @@ fn particlePointFragment(in: PointOut) -> @location(0) vec4<f32> {
   if (mode != 0u) {
     baseColor = particleDiagnosticGradient(in.metric);
   }
-  let color = baseColor * (0.28 + 0.72 * diffuse + 0.18 * rim);
+  baseColor = mix(
+    baseColor,
+    in.fluidVisual.rgb,
+    clamp(in.fluidVisual.a, 0.0, 0.85)
+  );
+
+  let shadow = clamp(in.shadow, 0.0, 1.0);
+  var color = baseColor * (
+    0.28 +
+    (0.72 * diffuse + 0.18 * rim) * shadow
+  );
+
+  if (particleEffectEnabled(EFFECT_HAZE)) {
+    let viewDistance = length(
+      surfacePosition - activeCamera.positionClearance.xyz
+    );
+    let haze =
+      1.0 - exp(
+        -viewDistance * max(config.atmosphere.y, 0.0)
+      );
+    let particleHaze = clamp(particleConfig.renderParams.x, 0.0, 1.0);
+    color = mix(
+      color,
+      config.hazeColor.rgb,
+      clamp(haze * particleHaze, 0.0, 0.94)
+    );
+  }
+
   let transmission = particleSplatTransmission(in.position.xy);
   let alpha = smoothstep(1.0, 0.82, r2) * 0.95 * transmission;
   if (alpha <= 1.0 / 255.0) { discard; }
-  return vec4<f32>(color, alpha);
+
+  var out: ParticleFragmentOut;
+  out.color = vec4<f32>(color, alpha);
+  out.depth = particleDepth01(frontDepth);
+  return out;
 }
 
 struct EdgeOut {
@@ -365,8 +525,8 @@ fn particleEdgeVertex(
     return out;
   }
 
-  let particlePoint = particleStates[particleIndex].positionRadius.xyz;
-  let neighborPoint = particleStates[neighbor].positionRadius.xyz;
+  let particlePoint = particleRenderPosition(particleIndex);
+  let neighborPoint = particleRenderPosition(neighbor);
   let particleDepth = dot(
     particlePoint - activeCamera.positionClearance.xyz,
     config.cameraForward.xyz
@@ -391,9 +551,24 @@ fn particleEdgeVertex(
   let useParticle = vertexIndex == 0u;
   let endpointIndex = select(neighbor, particleIndex, useParticle);
   let point = select(neighborPoint, particlePoint, useParticle);
-  out.position = projectParticle(point);
-  out.alpha = clamp(particleConfig.capsuleVelocityActive.w, 0.0, 1.0);
   out.viewDepth = select(neighborDepth, particleDepth, useParticle);
+  out.position = projectParticle(point);
+  out.position.z = particleDepth01(out.viewDepth);
+
+  // Fade edges as their endpoint particles become large on screen.
+  // This keeps near particles visually dominant and avoids translucent
+  // lines appearing to cut through large foreground spheres.
+  let endpointRadius =
+    max(particleStates[endpointIndex].positionRadius.w, 1e-7);
+  let tanY = max(tan(config.fovY * 0.5), 1e-6);
+  let apparentRadius =
+    endpointRadius / max(out.viewDepth * tanY, 1e-7);
+  let proximityFade =
+    1.0 - smoothstep(0.015, 0.075, apparentRadius);
+  out.alpha =
+    clamp(particleConfig.capsuleVelocityActive.w, 0.0, 1.0)
+    * proximityFade;
+
   out.color = particleBaseColorForIndex(endpointIndex);
   return out;
 }
@@ -403,8 +578,21 @@ fn particleEdgeFragment(in: EdgeOut) -> @location(0) vec4<f32> {
   if (in.alpha <= 0.0 || particleOccluded(in.position.xy, in.viewDepth)) {
     discard;
   }
+  var color = in.color;
+  if (particleEffectEnabled(EFFECT_HAZE)) {
+    let haze =
+      1.0 - exp(
+        -in.viewDepth * max(config.atmosphere.y, 0.0)
+      );
+    let particleHaze = clamp(particleConfig.renderParams.x, 0.0, 1.0);
+    color = mix(
+      color,
+      config.hazeColor.rgb,
+      clamp(haze * particleHaze, 0.0, 0.94)
+    );
+  }
   let transmission = particleSplatTransmission(in.position.xy);
   let alpha = in.alpha * transmission;
   if (alpha <= 1.0 / 255.0) { discard; }
-  return vec4<f32>(in.color, alpha);
+  return vec4<f32>(color, alpha);
 }

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import { parseGaussianSplatBuffer } from "../src/splat.js";
+import { deflateRawSync } from "node:zlib";
+import { parseGaussianSplatBuffer, extractGaussianPlyFromZip } from "../src/splat.js";
 
 const splatHost = await readFile(new URL("../src/splat.js", import.meta.url), "utf8");
 const splatShader = await readFile(new URL("../src/shaders/splat.wgsl", import.meta.url), "utf8");
@@ -110,6 +111,78 @@ assert.ok(Math.abs(parsedPly.data[8] - 0.5) < 1e-6);
 assert.deepEqual(Array.from(parsedPly.data.slice(12, 16)), [0, 0, 0, 1]);
 assert.deepEqual(parsedPly.boundsMin, [1, 2, 3]);
 assert.deepEqual(parsedPly.boundsMax, [1, 2, 3]);
+function makeZip(entries) {
+  const localParts = [];
+  const centralParts = [];
+  let localOffset = 0;
+  for (const entry of entries) {
+    const nameBytes = new TextEncoder().encode(entry.name);
+    const input = Buffer.from(entry.data);
+    const method = entry.method ?? 0;
+    const compressed = method === 8 ? deflateRawSync(input) : input;
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(method, 8);
+    local.writeUInt32LE(compressed.byteLength, 18);
+    local.writeUInt32LE(input.byteLength, 22);
+    local.writeUInt16LE(nameBytes.byteLength, 26);
+    localParts.push(local, Buffer.from(nameBytes), compressed);
+
+    const central = Buffer.alloc(46);
+    central.writeUInt32LE(0x02014b50, 0);
+    central.writeUInt16LE(20, 4);
+    central.writeUInt16LE(20, 6);
+    central.writeUInt16LE(method, 10);
+    central.writeUInt32LE(compressed.byteLength, 20);
+    central.writeUInt32LE(input.byteLength, 24);
+    central.writeUInt16LE(nameBytes.byteLength, 28);
+    central.writeUInt32LE(localOffset, 42);
+    centralParts.push(central, Buffer.from(nameBytes));
+    localOffset += 30 + nameBytes.byteLength + compressed.byteLength;
+  }
+
+  const central = Buffer.concat(centralParts);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(central.byteLength, 12);
+  eocd.writeUInt32LE(localOffset, 16);
+  return Buffer.concat([...localParts, central, eocd]);
+}
+
+const storedZip = makeZip([
+  { name: "mesh.ply", data: new Uint8Array([1, 2, 3]), method: 0 },
+  {
+    name: "capture/gaussian_splatting_point_cloud.ply",
+    data: plyBytes,
+    method: 0,
+  },
+]);
+const storedExtracted = await extractGaussianPlyFromZip(
+  storedZip.buffer.slice(
+    storedZip.byteOffset,
+    storedZip.byteOffset + storedZip.byteLength
+  )
+);
+assert.equal(
+  storedExtracted.name,
+  "capture/gaussian_splatting_point_cloud.ply"
+);
+assert.equal(parseGaussianSplatBuffer(storedExtracted.buffer).count, 1);
+
+const deflatedZip = makeZip([
+  { name: "point_cloud.ply", data: plyBytes, method: 8 },
+]);
+const deflatedExtracted = await extractGaussianPlyFromZip(
+  deflatedZip.buffer.slice(
+    deflatedZip.byteOffset,
+    deflatedZip.byteOffset + deflatedZip.byteLength
+  )
+);
+assert.equal(deflatedExtracted.name, "point_cloud.ply");
+assert.equal(parseGaussianSplatBuffer(deflatedExtracted.buffer).count, 1);
 
 const lumaHeader = [
   "ply",
