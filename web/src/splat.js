@@ -810,6 +810,7 @@ export async function createGaussianSplatSystem(device, activeCameraBuffer) {
   let accumulationWidth = 0;
   let accumulationHeight = 0;
   let sourceUrl = "";
+  let loadGeneration = 0;
   let sourceBoundsMin = [0, 0, 0];
   let sourceBoundsMax = [0, 0, 0];
   let voxelDirty = false;
@@ -1076,8 +1077,10 @@ export async function createGaussianSplatSystem(device, activeCameraBuffer) {
   }
 
   async function loadUrl(url) {
+    const generation = ++loadGeneration;
     const trimmed = String(url ?? "").trim();
     if (!trimmed) {
+      if (generation !== loadGeneration) return count;
       sourceUrl = "";
       count = 0;
       syncVoxelSourceFlag();
@@ -1101,7 +1104,6 @@ export async function createGaussianSplatSystem(device, activeCameraBuffer) {
       throw new Error("splat source " + response.status + ": " + fetchUrl);
     }
 
-    sourceUrl = trimmed;
     let label = luma?.label ?? "remote splat";
     if (!luma) {
       try {
@@ -1115,6 +1117,12 @@ export async function createGaussianSplatSystem(device, activeCameraBuffer) {
       buffer = extracted.buffer;
       label += " / " + extracted.name;
     }
+
+    // A newer request may have started while metadata/network/ZIP work awaited.
+    // Stale loads must never commit buffers, bounds, or source identity.
+    if (generation !== loadGeneration) return count;
+
+    sourceUrl = trimmed;
     return loadArrayBuffer(
       buffer,
       label,
@@ -1123,7 +1131,7 @@ export async function createGaussianSplatSystem(device, activeCameraBuffer) {
   }
 
   async function loadFile(file) {
-    sourceUrl = file.name;
+    const generation = ++loadGeneration;
     let buffer = await file.arrayBuffer();
     let label = file.name;
     if (/\.zip$/i.test(file.name) || isZipArchive(buffer)) {
@@ -1131,6 +1139,8 @@ export async function createGaussianSplatSystem(device, activeCameraBuffer) {
       buffer = extracted.buffer;
       label += " / " + extracted.name;
     }
+    if (generation !== loadGeneration) return count;
+    sourceUrl = file.name;
     return loadArrayBuffer(buffer, label);
   }
 
