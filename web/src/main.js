@@ -1,12 +1,12 @@
 import { CONFIG, CONFIG_BYTES, createDefaultState, packConfig } from "./config.js?v=20261013-22";
 import { createVoxelSystem } from "./voxel.js?v=20261013-40";
 import { createNavigationSystem } from "./navigation.js";
-import { createGaussianSplatSystem } from "./splat.js?v=20261013-55";
-import { createParticleSystem } from "./particles.js?v=20261013-69";
+import { createGaussianSplatSystem } from "./splat.js?v=20261013-56";
+import { createParticleSystem } from "./particles.js?v=20261013-71";
 import { createFluidSystem } from "./fluid.js?v=20261012-51";
 
-const CONFIG_SCHEMA_VERSION = 39;
-const FOX_BUILD_VERSION = 99;
+const CONFIG_SCHEMA_VERSION = 42;
+const FOX_BUILD_VERSION = 113;
 
 const canvas = document.querySelector("#view");
 const hud = document.querySelector("#hud");
@@ -128,7 +128,7 @@ const [
   refineSelectWGSL,
   refineSelectSubgroupWGSL,
 ] = await Promise.all([
-  fetch("./src/shaders/field.wgsl?v=20261013-80").then((r) => {
+  fetch("./src/shaders/field.wgsl?v=20261013-84").then((r) => {
     if (!r.ok) throw new Error("field.wgsl: " + r.status);
     return r.text();
   }),
@@ -589,8 +589,10 @@ const cpuInput = {
   diagnosticReverseEnabled: false,
   telemetryUiEnabled: true,
   cameraStatusEnabled: false,
+  cameraOrbitEnabled: false,
   demoModeEnabled: false,
-  demoDurationSeconds: 8,
+  demoModeOnReload: false,
+  demoDurationSeconds: 24,
   kernelsUiEnabled: false,
   adaptiveFpsEnabled: false,
   adaptiveFpsTarget: 60,
@@ -611,6 +613,7 @@ const cpuInput = {
   voxelAdaptiveCellWireframeEnabled: false,
   voxelAdaptiveWireframeXray: true,
   encoderStreaming: false,
+  encoderBlitOnLoad: false,
   sculptEnabled: false,
   sculptAdd: true,
   sculptRadius: 0.05,
@@ -621,7 +624,7 @@ const cpuInput = {
   splatVoxelizeEnabled: false,
   splatDepthOcclusionEnabled: true,
   splatCullToEncodingEnabled: true,
-  splatSourceUrl: "",
+  splatSourceUrl: "https://lumalabs.ai/capture/73a71b51-0851-4a8f-90e4-6bf619a942c7",
   splatOpacity: 1,
   splatRenderScale: 0.6,
   splatSortHz: 30,
@@ -780,6 +783,9 @@ const CONFIG_GROUPS = [
     fields: [
       field("flip x", "flipX", null, { cpuOnly: true, boolean: true }),
       field("flip y", "flipY", null, { cpuOnly: true, boolean: true }),
+      field("orbit camera", "cameraOrbitEnabled", null, {
+        cpuOnly: true, boolean: true,
+      }),
     ],
   },
   {
@@ -1971,6 +1977,9 @@ function restructureConfigGroups() {
       field("streaming", "encoderStreaming", null, {
         cpuOnly: true, boolean: true,
       }),
+      field("blit on load", "encoderBlitOnLoad", null, {
+        cpuOnly: true, boolean: true,
+      }),
       nestedConfigGroup(encoder)
     );
   }
@@ -1991,6 +2000,9 @@ function restructureConfigGroups() {
       subgroup("preset demo", [
         actionField("start", "startPresetDemo", "Start preset demo"),
         field("active", "demoModeEnabled", null, {
+          cpuOnly: true, boolean: true,
+        }),
+        field("on reload", "demoModeOnReload", null, {
           cpuOnly: true, boolean: true,
         }),
         field(
@@ -2031,36 +2043,78 @@ function getSpecValue(spec) {
   return spec.index == null ? value : value[spec.index];
 }
 
-function splatModelScale() {
-  const scale = Math.min(
-    Math.max(Number(cpuInput.splatScale) || 0.1, 0.0001),
-    100
-  );
-  return [scale, cpuInput.splatFlipY ? -scale : scale, scale];
+const SPLAT_DEFAULT_SCALE = 0.1;
+let splatSourceNormalization = 1;
+
+function rotateSplatEulerPoint(point, rotation) {
+  const cx = Math.cos(rotation[0]), sx = Math.sin(rotation[0]);
+  const cy = Math.cos(rotation[1]), sy = Math.sin(rotation[1]);
+  const cz = Math.cos(rotation[2]), sz = Math.sin(rotation[2]);
+  const px = [point[0], cx * point[1] - sx * point[2], sx * point[1] + cx * point[2]];
+  const py = [cy * px[0] + sy * px[2], px[1], -sy * px[0] + cy * px[2]];
+  return [cz * py[0] - sz * py[1], sz * py[0] + cz * py[1], py[2]];
+}
+
+function splatScaleVector(normalization = splatSourceNormalization) {
+  const userScale = Math.min(Math.max(Number(cpuInput.splatScale) || SPLAT_DEFAULT_SCALE, 0.0001), 100);
+  const effective = Math.min(Math.max(userScale * Math.max(normalization, 1e-8), 0.0001), 100);
+  return [effective, cpuInput.splatFlipY ? -effective : effective, effective];
+}
+
+function splatModelScale() { return splatScaleVector(); }
+
+function splatFitNormalization() {
+  if (!splatSystem.count) return 1;
+  const source = splatSystem.sourceBounds;
+  const sourceExtent = source.max.map((value, axis) => Math.max(value - source.min[axis], 1e-9));
+  const targetMin = voxelSystem.volumeMin;
+  const targetMax = voxelSystem.volumeMax;
+  const targetExtent = targetMax.map((value, axis) => Math.max(value - targetMin[axis], 1e-9));
+  const fittedWorldScale = Math.min(Math.max(Math.min(...targetExtent) * 0.90 / Math.max(...sourceExtent), 0.0001), 100);
+  return fittedWorldScale / SPLAT_DEFAULT_SCALE;
+}
+
+function applySplatSourceNormalization(scaleSpace = "normalized") {
+  if (!splatSystem.count) { splatSourceNormalization = 1; return; }
+  const nextNormalization = splatFitNormalization();
+  const source = splatSystem.sourceBounds;
+  const sourceCenter = source.min.map((value, axis) => (value + source.max[axis]) * 0.5);
+
+  if (scaleSpace === "absolute-vector") {
+    const absoluteWorldScale = Math.min(Math.max(Number(cpuInput.splatScale) || SPLAT_DEFAULT_SCALE, 0.0001), 100);
+    splatSourceNormalization = nextNormalization;
+    cpuInput.splatScale = Math.min(Math.max(absoluteWorldScale / Math.max(nextNormalization, 1e-8), 0.0001), 100);
+    return;
+  }
+
+  if (scaleSpace === "legacy-absolute-scalar") {
+    const absoluteWorldScale = Math.min(Math.max(Number(cpuInput.splatScale) || SPLAT_DEFAULT_SCALE, 0.0001), 100);
+    const legacyScale = splatScaleVector(1);
+    const legacyOffset = rotateSplatEulerPoint(sourceCenter.map((value, axis) => value * legacyScale[axis]), cpuInput.splatRotation);
+    const worldCenter = legacyOffset.map((value, axis) => value + cpuInput.splatTranslation[axis]);
+    splatSourceNormalization = nextNormalization;
+    cpuInput.splatScale = Math.min(Math.max(absoluteWorldScale / Math.max(nextNormalization, 1e-8), 0.0001), 100);
+    const normalizedScale = splatModelScale();
+    const normalizedOffset = rotateSplatEulerPoint(sourceCenter.map((value, axis) => value * normalizedScale[axis]), cpuInput.splatRotation);
+    for (let axis = 0; axis < 3; axis++) cpuInput.splatTranslation[axis] = worldCenter[axis] - normalizedOffset[axis];
+    return;
+  }
+  splatSourceNormalization = nextNormalization;
 }
 
 function initializeSplatTransform() {
   if (!splatSystem.count) return;
+  applySplatSourceNormalization("normalized");
   const source = splatSystem.sourceBounds;
-  const sourceCenter = source.min.map(
-    (value, axis) => (value + source.max[axis]) * 0.5
-  );
+  const sourceCenter = source.min.map((value, axis) => (value + source.max[axis]) * 0.5);
   const targetMin = voxelSystem.volumeMin;
   const targetMax = voxelSystem.volumeMax;
-  const targetCenter = targetMin.map(
-    (value, axis) => (value + targetMax[axis]) * 0.5
-  );
-
-  cpuInput.splatScale = 0.1;
+  const targetCenter = targetMin.map((value, axis) => (value + targetMax[axis]) * 0.5);
+  cpuInput.splatScale = SPLAT_DEFAULT_SCALE;
   cpuInput.splatFlipY = false;
-  cpuInput.splatRotation[0] = 0;
-  cpuInput.splatRotation[1] = 0;
-  cpuInput.splatRotation[2] = 0;
+  cpuInput.splatRotation[0] = 0; cpuInput.splatRotation[1] = 0; cpuInput.splatRotation[2] = 0;
   const scale = splatModelScale();
-  for (let axis = 0; axis < 3; axis++) {
-    cpuInput.splatTranslation[axis] =
-      targetCenter[axis] - sourceCenter[axis] * scale[axis];
-  }
+  for (let axis = 0; axis < 3; axis++) cpuInput.splatTranslation[axis] = targetCenter[axis] - sourceCenter[axis] * scale[axis];
 }
 
 function completeInteractiveSplatLoad(count, sourceLabel, sourceKind) {
@@ -2088,6 +2142,7 @@ function splatLoadError(error, sourceKind) {
 }
 
 async function loadSplatUrlFromControls() {
+  splatConfigLoadGeneration++;
   const url = String(cpuInput.splatSourceUrl ?? "").trim();
   if (!url) {
     cpuInput.splatStatus = "enter a .ply/.splat URL first";
@@ -2107,6 +2162,7 @@ async function loadSplatUrlFromControls() {
 
 async function loadLocalSplatFile(file) {
   if (!file) return;
+  splatConfigLoadGeneration++;
   const name = file.name.toLowerCase();
   if (!name.endsWith(".splat") && !name.endsWith(".ply") && !name.endsWith(".zip")) {
     cpuInput.splatStatus = "unsupported file: " + file.name;
@@ -2255,8 +2311,10 @@ function loadDemoPreset(id) {
 
   const panelLayout = panelGeometrySnapshot();
   const durationSeconds = cpuInput.demoDurationSeconds;
+  const demoOnReload = cpuInput.demoModeOnReload;
   const loaded = loadPreset(id, { recordHistory: false });
   cpuInput.demoModeEnabled = true;
+  cpuInput.demoModeOnReload = demoOnReload;
   cpuInput.demoDurationSeconds = durationSeconds;
   applyPanelGeometry(panelLayout);
   refreshControls();
@@ -2286,7 +2344,7 @@ function startDemoMode(now) {
   loadDemoPreset(demoPresetIds[demoPresetIndex]);
   demoPresetIndex = (demoPresetIndex + 1) % demoPresetIds.length;
   demoNextAt =
-    now + Math.max(Number(cpuInput.demoDurationSeconds) || 8, 1) * 1000;
+    now + Math.max(Number(cpuInput.demoDurationSeconds) || 24, 1) * 1000;
 }
 
 function stopDemoMode() {
@@ -2314,7 +2372,7 @@ function updateDemoMode(now) {
   loadDemoPreset(demoPresetIds[demoPresetIndex]);
   demoPresetIndex = (demoPresetIndex + 1) % demoPresetIds.length;
   demoNextAt =
-    now + Math.max(Number(cpuInput.demoDurationSeconds) || 8, 1) * 1000;
+    now + Math.max(Number(cpuInput.demoDurationSeconds) || 24, 1) * 1000;
 }
 
 stopDemoButton.addEventListener("click", () => {
@@ -2373,7 +2431,7 @@ function recordConfigHistory(token = "", coalesce = false) {
 function applyConfigHistory(snapshot, label) {
   configHistoryApplying = true;
   try {
-    applyConfig(snapshot, { reloadSplat: false });
+    applyConfig(snapshot, { reloadSplat: false, consumeBlitOnLoad: false });
     setConfigStatus(label);
   } finally {
     configHistoryApplying = false;
@@ -2418,6 +2476,10 @@ function setSpecValue(spec, next) {
       hud.style.display = next ? "" : "none";
     }
     if (spec.key === "cameraStatusEnabled") {
+      refreshCameraStatus();
+    }
+    if (spec.key === "cameraOrbitEnabled") {
+      setOrbitMode(next, { requestPointerLock: next });
       refreshCameraStatus();
     }
     if (spec.key === "kernelsUiEnabled") {
@@ -3162,11 +3224,12 @@ function configSnapshot() {
       collisionEnabled: cpuInput.collisionEnabled,
       encoding: {
         streaming: cpuInput.encoderStreaming,
+        blitOnLoad: cpuInput.encoderBlitOnLoad,
       },
       sources: {
         fieldRender: cpuInput.fieldRenderEnabled,
         fieldVoxelize:
-          cpuInput.encoderStreaming &&
+          (cpuInput.encoderStreaming || cpuInput.encoderBlitOnLoad) &&
           cpuInput.fieldVoxelizeEnabled,
       },
       motion: {
@@ -3301,7 +3364,7 @@ function configSnapshot() {
         sourceUrl: cpuInput.splatSourceUrl,
         enabled: cpuInput.splatEnabled,
         voxelize:
-          cpuInput.encoderStreaming &&
+          (cpuInput.encoderStreaming || cpuInput.encoderBlitOnLoad) &&
           cpuInput.splatVoxelizeEnabled,
         depthOcclusion: cpuInput.splatDepthOcclusionEnabled,
         cullToEncoding: cpuInput.splatCullToEncodingEnabled,
@@ -3314,11 +3377,13 @@ function configSnapshot() {
         rotation: [...cpuInput.splatRotation],
         scale: cpuInput.splatScale,
         flipYAxis: cpuInput.splatFlipY,
+        scaleSpace: "normalized",
       },
       telemetryUi: cpuInput.telemetryUiEnabled,
       cameraStatus: cpuInput.cameraStatusEnabled,
       kernelsUi: cpuInput.kernelsUiEnabled,
       demo: {
+        onReload: cpuInput.demoModeOnReload,
         durationSeconds: cpuInput.demoDurationSeconds,
       },
       adaptiveFps: {
@@ -4163,6 +4228,70 @@ function migrateV38ToV39(document) {
   };
 }
 
+function migrateV39ToV40(document) {
+  const cpu = document.cpu ?? {};
+  const splat = cpu.splat ?? {};
+  return {
+    ...document,
+    version: 40,
+    cpu: {
+      ...cpu,
+      splat: {
+        ...splat,
+        scaleSpace: Array.isArray(splat.scale)
+          ? "absolute-vector"
+          : "legacy-absolute-scalar",
+      },
+    },
+  };
+}
+
+function migrateV40ToV41(document) {
+  const cpu = document.cpu ?? {};
+  const splat = cpu.splat ?? {};
+  const normalizedScale = Number(splat.scale);
+  const likelyPrematureNormalization =
+    splat.scaleSpace === "normalized" &&
+    Number.isFinite(normalizedScale) &&
+    normalizedScale >= 0.999;
+  return {
+    ...document,
+    version: 41,
+    cpu: {
+      ...cpu,
+      splat: {
+        ...splat,
+        scaleSpace: likelyPrematureNormalization
+          ? "legacy-absolute-scalar"
+          : (splat.scaleSpace ?? "normalized"),
+      },
+    },
+  };
+}
+
+function migrateV41ToV42(document) {
+  const cpu = document.cpu ?? {};
+  const splat = cpu.splat ?? {};
+  const normalizedScale = Number(splat.scale);
+  const likelyPrematureNormalization =
+    splat.scaleSpace === "normalized" &&
+    Number.isFinite(normalizedScale) &&
+    normalizedScale >= 0.999;
+  return {
+    ...document,
+    version: 42,
+    cpu: {
+      ...cpu,
+      splat: {
+        ...splat,
+        scaleSpace: likelyPrematureNormalization
+          ? "legacy-absolute-scalar"
+          : (splat.scaleSpace ?? "normalized"),
+      },
+    },
+  };
+}
+
 function migrateConfig(document) {
   if (!document || typeof document !== "object") {
     throw new Error("saved configuration is not an object");
@@ -4344,6 +4473,18 @@ function migrateConfig(document) {
     current = migrateV38ToV39(current);
     version = current.version;
   }
+  if (version === 39) {
+    current = migrateV39ToV40(current);
+    version = current.version;
+  }
+  if (version === 40) {
+    current = migrateV40ToV41(current);
+    version = current.version;
+  }
+  if (version === 41) {
+    current = migrateV41ToV42(current);
+    version = current.version;
+  }
   if (version !== CONFIG_SCHEMA_VERSION) {
     throw new Error("no migration path for configuration schema v" + version);
   }
@@ -4358,7 +4499,20 @@ function assignVector(target, source) {
   }
 }
 
-function applyConfig(document, { reloadSplat = true } = {}) {
+let splatConfigLoadGeneration = 0;
+
+async function settleSplatBeforeVoxelBlit() {
+  await device.queue.onSubmittedWorkDone();
+  await new Promise((resolve) => {
+    requestAnimationFrame(() => requestAnimationFrame(resolve));
+  });
+}
+
+function applyConfig(
+  document,
+  { reloadSplat = true, consumeBlitOnLoad = true } = {}
+) {
+  const splatApplyGeneration = ++splatConfigLoadGeneration;
   const previousSplatSourceUrl = cpuInput.splatSourceUrl;
   const saved = migrateConfig(document);
   const gpu = saved.gpu ?? {};
@@ -4523,12 +4677,17 @@ function applyConfig(document, { reloadSplat = true } = {}) {
   if (typeof encoding.streaming === "boolean") {
     cpuInput.encoderStreaming = encoding.streaming;
   }
+  const blitOnLoadRequested = encoding.blitOnLoad === true;
+  cpuInput.encoderBlitOnLoad =
+    blitOnLoadRequested && !consumeBlitOnLoad;
+  const restoreEncodingSources =
+    cpuInput.encoderStreaming || blitOnLoadRequested;
   if (typeof sources.fieldRender === "boolean") {
     cpuInput.fieldRenderEnabled = sources.fieldRender;
   }
   if (typeof sources.fieldVoxelize === "boolean") {
     cpuInput.fieldVoxelizeEnabled =
-      cpuInput.encoderStreaming &&
+      restoreEncodingSources &&
       sources.fieldVoxelize;
   }
   if (Number.isFinite(motion.acceleration)) cpuInput.motionAcceleration = Math.max(motion.acceleration, 0.01);
@@ -4559,6 +4718,9 @@ function applyConfig(document, { reloadSplat = true } = {}) {
     cpuInput.cameraStatusEnabled = cpu.cameraStatus;
   }
   const savedDemo = cpu.demo ?? {};
+  if (typeof savedDemo.onReload === "boolean") {
+    cpuInput.demoModeOnReload = savedDemo.onReload;
+  }
   if (Number.isFinite(savedDemo.durationSeconds)) {
     cpuInput.demoDurationSeconds = Math.min(
       Math.max(savedDemo.durationSeconds, 1),
@@ -4706,84 +4868,98 @@ function applyConfig(document, { reloadSplat = true } = {}) {
   fluidSystem.requestReset();
 
   const splat = cpu.splat ?? {};
+  const splatScaleSpace = splat.scaleSpace ?? "normalized";
   if (typeof splat.sourceUrl === "string") cpuInput.splatSourceUrl = splat.sourceUrl;
   if (typeof splat.enabled === "boolean") cpuInput.splatEnabled = splat.enabled;
+  const requestedSplatVoxelize =
+    typeof splat.voxelize === "boolean"
+      ? restoreEncodingSources && splat.voxelize
+      : cpuInput.splatVoxelizeEnabled;
   if (typeof splat.voxelize === "boolean") {
-    cpuInput.splatVoxelizeEnabled =
-      cpuInput.encoderStreaming &&
-      splat.voxelize;
+    cpuInput.splatVoxelizeEnabled = requestedSplatVoxelize;
   }
-  if (typeof splat.depthOcclusion === "boolean") {
-    cpuInput.splatDepthOcclusionEnabled = splat.depthOcclusion;
-  }
-  if (typeof splat.cullToEncoding === "boolean") {
-    cpuInput.splatCullToEncodingEnabled = splat.cullToEncoding;
-  }
+  if (typeof splat.depthOcclusion === "boolean") cpuInput.splatDepthOcclusionEnabled = splat.depthOcclusion;
+  if (typeof splat.cullToEncoding === "boolean") cpuInput.splatCullToEncodingEnabled = splat.cullToEncoding;
   if (Number.isFinite(splat.opacity)) cpuInput.splatOpacity = Math.max(splat.opacity, 0);
-  if (Number.isFinite(splat.renderScale)) {
-    cpuInput.splatRenderScale = Math.min(Math.max(splat.renderScale, 0.25), 1);
-  }
-  if (Number.isFinite(splat.sortHz)) {
-    cpuInput.splatSortHz = Math.min(Math.max(Math.round(splat.sortHz), 1), 120);
-  }
-  if (Number.isFinite(splat.nearFadeDistance)) {
-    cpuInput.splatNearFadeDistance = Math.min(
-      Math.max(splat.nearFadeDistance, 0),
-      1
-    );
-  }
-  if (Number.isFinite(splat.voxelIsoAlpha)) {
-    cpuInput.splatVoxelIsoAlpha = Math.min(Math.max(splat.voxelIsoAlpha, 0.01), 0.95);
-  }
+  if (Number.isFinite(splat.renderScale)) cpuInput.splatRenderScale = Math.min(Math.max(splat.renderScale, 0.25), 1);
+  if (Number.isFinite(splat.sortHz)) cpuInput.splatSortHz = Math.min(Math.max(Math.round(splat.sortHz), 1), 120);
+  if (Number.isFinite(splat.nearFadeDistance)) cpuInput.splatNearFadeDistance = Math.min(Math.max(splat.nearFadeDistance, 0), 1);
+  if (Number.isFinite(splat.voxelIsoAlpha)) cpuInput.splatVoxelIsoAlpha = Math.min(Math.max(splat.voxelIsoAlpha, 0.01), 0.95);
   if (Number.isFinite(splat.scale)) {
-    cpuInput.splatScale = Math.min(
-      Math.max(Math.abs(splat.scale), 0.0001),
-      100
-    );
+    cpuInput.splatScale = Math.min(Math.max(Math.abs(splat.scale), 0.0001), 100);
   } else if (Array.isArray(splat.scale)) {
     const legacyScale = Number(splat.scale[0]);
-    if (Number.isFinite(legacyScale)) {
-      cpuInput.splatScale = Math.min(
-        Math.max(Math.abs(legacyScale), 0.0001),
-        100
-      );
-    }
-    if (typeof splat.flipYAxis !== "boolean") {
-      cpuInput.splatFlipY = Number(splat.scale[1]) < 0;
-    }
+    if (Number.isFinite(legacyScale)) cpuInput.splatScale = Math.min(Math.max(Math.abs(legacyScale), 0.0001), 100);
+    if (typeof splat.flipYAxis !== "boolean") cpuInput.splatFlipY = Number(splat.scale[1]) < 0;
   }
-  if (typeof splat.flipYAxis === "boolean") {
-    cpuInput.splatFlipY = splat.flipYAxis;
-  }
+  if (typeof splat.flipYAxis === "boolean") cpuInput.splatFlipY = splat.flipYAxis;
   if (Array.isArray(splat.translation)) assignVector(cpuInput.splatTranslation, splat.translation);
   if (Array.isArray(splat.rotation)) assignVector(cpuInput.splatRotation, splat.rotation);
-  splatSystem.setVoxelizeEnabled(cpuInput.splatVoxelizeEnabled);
-  if (encodingSourceSelected()) {
-    voxelSystem.requestRebuild();
-  }
-  const splatSourceLoadable =
-    /^(https?:\/\/|\/|\.\.?\/)/.test(cpuInput.splatSourceUrl);
-  const splatSourceChanged =
-    cpuInput.splatSourceUrl !== previousSplatSourceUrl;
-  if (
+
+  const splatSourceLoadable = /^(https?:\/\/|\/|\.\.?\/)/.test(cpuInput.splatSourceUrl);
+  const splatSourceChanged = cpuInput.splatSourceUrl !== previousSplatSourceUrl;
+  const splatNeedsLoad =
     splatSourceLoadable &&
-    (reloadSplat || splatSourceChanged || !splatSystem.count)
-  ) {
+    (reloadSplat || splatSourceChanged || !splatSystem.count);
+  const deferSplatBlitUntilLoad =
+    blitOnLoadRequested &&
+    requestedSplatVoxelize &&
+    splatNeedsLoad;
+  const requestedSplatUrl = cpuInput.splatSourceUrl;
+
+  if (splatSystem.count && !splatSourceChanged) {
+    applySplatSourceNormalization(splatScaleSpace);
+  }
+  if (deferSplatBlitUntilLoad) {
+    cpuInput.splatVoxelizeEnabled = false;
+  }
+  splatSystem.setVoxelizeEnabled(cpuInput.splatVoxelizeEnabled);
+  if (encodingSourceSelected()) voxelSystem.requestRebuild();
+
+  if (splatNeedsLoad) {
     cpuInput.splatStatus = "loading...";
-    void splatSystem.loadUrl(cpuInput.splatSourceUrl).then((count) => {
+    void splatSystem.loadUrl(requestedSplatUrl).then(async (count) => {
+      if (
+        splatApplyGeneration !== splatConfigLoadGeneration ||
+        cpuInput.splatSourceUrl !== requestedSplatUrl ||
+        splatSystem.sourceUrl !== requestedSplatUrl
+      ) return;
+
       cpuInput.splatStatus = count.toLocaleString() + " splats";
-      if (cpuInput.splatVoxelizeEnabled) {
+      applySplatSourceNormalization(splatScaleSpace);
+
+      if (deferSplatBlitUntilLoad) {
+        cpuInput.splatStatus = count.toLocaleString() + " splats / preparing voxel blit";
+        refreshControls();
+        await settleSplatBeforeVoxelBlit();
+        if (
+          splatApplyGeneration !== splatConfigLoadGeneration ||
+          cpuInput.splatSourceUrl !== requestedSplatUrl ||
+          splatSystem.sourceUrl !== requestedSplatUrl
+        ) return;
+        cpuInput.splatVoxelizeEnabled = true;
+        splatSystem.setVoxelizeEnabled(true);
+        splatSystem.requestVoxelize();
+        voxelSystem.requestRebuild();
+      } else if (cpuInput.splatVoxelizeEnabled) {
         splatSystem.requestVoxelize();
         voxelSystem.requestRebuild();
       }
       refreshControls();
     }).catch((error) => {
+      if (
+        splatApplyGeneration !== splatConfigLoadGeneration ||
+        cpuInput.splatSourceUrl !== requestedSplatUrl
+      ) return;
+      if (deferSplatBlitUntilLoad) {
+        cpuInput.splatVoxelizeEnabled = false;
+        splatSystem.setVoxelizeEnabled(false, false);
+      }
       cpuInput.splatStatus = "error: " + error.message;
       refreshControls();
     });
   } else if (splatSourceLoadable) {
-    cpuInput.splatStatus =
-      splatSystem.count.toLocaleString() + " splats";
+    cpuInput.splatStatus = splatSystem.count.toLocaleString() + " splats";
     if (cpuInput.splatVoxelizeEnabled) {
       splatSystem.requestVoxelize();
       voxelSystem.requestRebuild();
@@ -4956,14 +5132,7 @@ function loadConfig({ silent = false } = {}) {
     }
 
     if (!silent) recordConfigHistory("load", false);
-    const migrated = applyConfig(JSON.parse(raw));
-
-    // Write back the migrated semantic form immediately so each old schema
-    // only needs to be interpreted once.
-    localStorage.setItem(CONFIG_STORAGE_KEY, JSON.stringify({
-      ...configSnapshot(),
-      savedAt: migrated.savedAt ?? new Date().toISOString(),
-    }));
+    applyConfig(JSON.parse(raw));
 
     setConfigStatus("loaded v" + CONFIG_SCHEMA_VERSION);
     return true;
@@ -5021,6 +5190,34 @@ function presetMeta(preset) {
   return version + " · " + date.toLocaleString();
 }
 
+let presetDragId = null;
+
+function syncDemoPresetOrder(presets) {
+  if (!demoRunning) return;
+  demoPresetIds = presets.map((preset) => preset.id);
+  if (!demoPresetIds.length) { demoPresetIndex = 0; return; }
+  const activeIndex = demoActivePresetId ? demoPresetIds.indexOf(demoActivePresetId) : -1;
+  demoPresetIndex =
+    activeIndex >= 0
+      ? (activeIndex + 1) % demoPresetIds.length
+      : Math.min(demoPresetIndex, demoPresetIds.length - 1);
+}
+
+function reorderPreset(draggedId, targetId, placeAfter = false) {
+  if (!draggedId || !targetId || draggedId === targetId) return false;
+  const presets = readPresetStore();
+  const from = presets.findIndex((preset) => preset.id === draggedId);
+  if (from < 0) return false;
+  const [dragged] = presets.splice(from, 1);
+  const target = presets.findIndex((preset) => preset.id === targetId);
+  if (target < 0) return false;
+  presets.splice(target + (placeAfter ? 1 : 0), 0, dragged);
+  writePresetStore(presets);
+  syncDemoPresetOrder(presets);
+  renderPresetList();
+  return true;
+}
+
 function renderPresetList() {
   presetList.replaceChildren();
   const presets = readPresetStore();
@@ -5036,6 +5233,36 @@ function renderPresetList() {
   for (const preset of presets) {
     const row = document.createElement("div");
     row.className = "preset-row";
+    row.draggable = true;
+    row.dataset.presetId = preset.id;
+    row.addEventListener("dragstart", (event) => {
+      presetDragId = preset.id;
+      row.classList.add("dragging");
+      event.dataTransfer?.setData("text/plain", preset.id);
+      if (event.dataTransfer) event.dataTransfer.effectAllowed = "move";
+    });
+    row.addEventListener("dragover", (event) => {
+      event.preventDefault();
+      if (!presetDragId || presetDragId === preset.id) return;
+      const rect = row.getBoundingClientRect();
+      const after = event.clientY > rect.top + rect.height * 0.5;
+      row.classList.toggle("drop-before", !after);
+      row.classList.toggle("drop-after", after);
+      if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
+    });
+    row.addEventListener("dragleave", () => row.classList.remove("drop-before", "drop-after"));
+    row.addEventListener("drop", (event) => {
+      event.preventDefault();
+      const draggedId = presetDragId || event.dataTransfer?.getData("text/plain");
+      const rect = row.getBoundingClientRect();
+      reorderPreset(draggedId, preset.id, event.clientY > rect.top + rect.height * 0.5);
+    });
+    row.addEventListener("dragend", () => {
+      presetDragId = null;
+      for (const candidate of presetList.querySelectorAll(".preset-row")) {
+        candidate.classList.remove("dragging", "drop-before", "drop-after");
+      }
+    });
 
     const button = document.createElement("button");
     button.type = "button";
@@ -5170,18 +5397,12 @@ function loadPreset(id, { recordHistory = true } = {}) {
     }
 
     if (recordHistory) recordConfigHistory("preset:" + id, false);
-    const migrated = applyConfig(preset.config);
+    const migrated = applyConfig(preset.config, { consumeBlitOnLoad: true });
     const normalized = {
       ...configSnapshot(),
       savedAt: migrated.savedAt ?? preset.config.savedAt ?? new Date().toISOString(),
     };
-
-    // A selected preset becomes the current saved configuration too, so a
-    // reload stays in the chosen state just like an ordinary Load.
     localStorage.setItem(CONFIG_STORAGE_KEY, JSON.stringify(normalized));
-    preset.config = normalized;
-    preset.updatedAt = new Date().toISOString();
-    writePresetStore(presets);
 
     setConfigStatus('preset "' + preset.name + '" loaded');
     closePresetModal();
@@ -5380,6 +5601,7 @@ const travel = {
 };
 
 loadConfig({ silent: true });
+if (cpuInput.demoModeOnReload) cpuInput.demoModeEnabled = true;
 refreshConfigHistoryButtons();
 
 function scheduleParticleStartupReset() {
@@ -5398,6 +5620,9 @@ document.addEventListener("pointerlockchange", () => {
   refreshCameraStatus();
   if (document.pointerLockElement !== canvas) {
     sculptPainting = false;
+  } else {
+    interactionPointer.inside = false;
+    interactionCrosshair.hidden = true;
   }
   syncSculptState();
 });
@@ -5405,6 +5630,46 @@ document.addEventListener("pointerlockchange", () => {
 let pickBusy = false;
 let interactionPickHit = null;
 let interactionPickLastAt = -Infinity;
+const interactionPointer = {
+  clientX: 0,
+  clientY: 0,
+  inside: false,
+};
+
+function canvasCenterPoint() {
+  const rect = canvas.getBoundingClientRect();
+  return [rect.left + rect.width * 0.5, rect.top + rect.height * 0.5];
+}
+
+function interactionClientPoint() {
+  if (document.pointerLockElement === canvas) return canvasCenterPoint();
+  if (interactionPointer.inside) return [interactionPointer.clientX, interactionPointer.clientY];
+  return canvasCenterPoint();
+}
+
+function updateInteractionPointer(event) {
+  if (document.pointerLockElement === canvas) return;
+  const rect = canvas.getBoundingClientRect();
+  const overCanvas =
+    event.clientX >= rect.left &&
+    event.clientX <= rect.right &&
+    event.clientY >= rect.top &&
+    event.clientY <= rect.bottom;
+  const overControls =
+    event.target instanceof Node && controlsPanel.contains(event.target);
+
+  interactionPointer.clientX = Math.min(Math.max(event.clientX, rect.left), rect.right);
+  interactionPointer.clientY = Math.min(Math.max(event.clientY, rect.top), rect.bottom);
+  interactionPointer.inside = overCanvas && !overControls;
+
+  if (cameraInteractionLocked() && interactionPointer.inside) {
+    interactionCrosshair.hidden = false;
+    interactionCrosshair.style.left = interactionPointer.clientX + "px";
+    interactionCrosshair.style.top = interactionPointer.clientY + "px";
+  } else {
+    interactionCrosshair.hidden = true;
+  }
+}
 
 function syncSculptState() {
   const locked = cameraInteractionLocked();
@@ -5422,7 +5687,27 @@ function syncSculptState() {
   );
 }
 
-async function sculptPickCenter() {
+function canvasUvFromClient(clientX, clientY) {
+  const rect = canvas.getBoundingClientRect();
+  return [
+    ((clientX - rect.left) / Math.max(rect.width, 1)) * 2 - 1,
+    1 - ((clientY - rect.top) / Math.max(rect.height, 1)) * 2,
+  ];
+}
+
+function cameraRayForClient(clientX, clientY) {
+  const uv = canvasUvFromClient(clientX, clientY);
+  const rect = canvas.getBoundingClientRect();
+  const aspect = rect.width / Math.max(rect.height, 1);
+  const tanHalfFov = Math.tan(state.fovY * 0.5);
+  return normalize3([
+    state.cameraForward[0] + state.cameraRight[0] * (uv[0] * aspect * tanHalfFov) + state.cameraUp[0] * (uv[1] * tanHalfFov),
+    state.cameraForward[1] + state.cameraRight[1] * (uv[0] * aspect * tanHalfFov) + state.cameraUp[1] * (uv[1] * tanHalfFov),
+    state.cameraForward[2] + state.cameraRight[2] * (uv[0] * aspect * tanHalfFov) + state.cameraUp[2] * (uv[1] * tanHalfFov),
+  ]);
+}
+
+async function sculptPickAt(clientX, clientY) {
   if (sculptPickBusy) return null;
   sculptPickBusy = true;
   try {
@@ -5431,10 +5716,11 @@ async function sculptPickCenter() {
     state.resolution[1] = renderHeight;
     packEffectiveConfig();
     device.queue.writeBuffer(configBuffer, 0, packedConfig);
+    const uv = canvasUvFromClient(clientX, clientY);
     device.queue.writeBuffer(
       pickRequestBuffer,
       0,
-      new Float32Array([0, 0, 0, 0])
+      new Float32Array([uv[0], uv[1], 0, 0])
     );
 
     const encoder = device.createCommandEncoder({
@@ -5471,8 +5757,8 @@ async function sculptPickCenter() {
   }
 }
 
-function sculptBottomPlaneFallback() {
-  const direction = normalize3(state.cameraForward.slice(0, 3));
+function sculptBottomPlaneFallback(clientX, clientY) {
+  const direction = cameraRayForClient(clientX, clientY);
   const dy = direction[1];
   if (Math.abs(dy) < 1e-6) return null;
 
@@ -5520,8 +5806,9 @@ function updateSculptCursor(now) {
     return;
   }
   sculptLastPickAt = now;
-  void sculptPickCenter().then((hit) => {
-    sculptCursor = hit?.position ?? sculptBottomPlaneFallback();
+  const [clientX, clientY] = interactionClientPoint();
+  void sculptPickAt(clientX, clientY).then((hit) => {
+    sculptCursor = hit?.position ?? sculptBottomPlaneFallback(clientX, clientY);
     syncSculptState();
     if (sculptPainting && sculptCursor) {
       stampSculpt(true);
@@ -5553,9 +5840,13 @@ function encodingCenter() {
   ];
 }
 
-function setOrbitMode(enabled) {
-  if (!enabled) {
+function setOrbitMode(enabled, { requestPointerLock = false } = {}) {
+  const orbitEnabled = !!enabled;
+  cpuInput.cameraOrbitEnabled = orbitEnabled;
+
+  if (!orbitEnabled) {
     camera.mode = "free";
+    camera.velocity.fill(0);
     return;
   }
 
@@ -5576,6 +5867,11 @@ function setOrbitMode(enabled) {
   camera.yaw = Math.atan2(direction[0], direction[2]);
   camera.pitch = Math.asin(Math.max(-1, Math.min(1, direction[1])));
   camera.velocity.fill(0);
+
+  if (requestPointerLock && document.pointerLockElement !== canvas) {
+    const request = canvas.requestPointerLock?.();
+    request?.catch?.(() => {});
+  }
 }
 
 function cameraFreeLookActive() {
@@ -5702,9 +5998,15 @@ function updateFluidPointer(event) {
   if (fluidPointer.down) moveFluidInjectionHold(event);
 }
 
+document.addEventListener("pointermove", updateInteractionPointer, { capture: true });
+canvas.addEventListener("pointerenter", updateFluidPointer);
 canvas.addEventListener("pointermove", updateFluidPointer);
+canvas.addEventListener("pointerleave", () => {
+  if (document.pointerLockElement !== canvas) fluidPointer.down = false;
+});
 canvas.addEventListener("pointerdown", (event) => {
   if (event.button !== 0) return;
+  updateInteractionPointer(event);
   if (
     cpuInput.sculptEnabled &&
     cameraInteractionLocked()
@@ -5750,6 +6052,15 @@ addEventListener("keydown", (e) => {
 
   if (e.code === "Space" && !textEditing) {
     e.preventDefault();
+    if (camera.mode === "orbit") {
+      setOrbitMode(false);
+      if (document.pointerLockElement === canvas) {
+        document.exitPointerLock?.();
+      }
+      refreshControls();
+      refreshCameraStatus();
+      return;
+    }
     if (document.pointerLockElement === canvas) {
       document.exitPointerLock?.();
     } else {
@@ -5760,7 +6071,10 @@ addEventListener("keydown", (e) => {
   if (editing) return;
   if (!e.repeat && e.code === "KeyO") {
     e.preventDefault();
-    setOrbitMode(camera.mode !== "orbit");
+    setOrbitMode(camera.mode !== "orbit", {
+      requestPointerLock: camera.mode !== "orbit",
+    });
+    refreshControls();
     refreshCameraStatus();
     return;
   }
@@ -5798,12 +6112,11 @@ addEventListener("keyup", (e) => keys.delete(e.code));
 
 canvas.addEventListener("dblclick", (e) => {
   e.preventDefault();
-  const rect = canvas.getBoundingClientRect();
-  const locked = document.pointerLockElement === canvas;
-  const x = locked ? rect.left + rect.width * 0.5 : e.clientX;
-  const y = locked ? rect.top + rect.height * 0.5 : e.clientY;
+  updateInteractionPointer(e);
+  const pointerLocked = document.pointerLockElement === canvas;
+  const [x, y] = pointerLocked ? canvasCenterPoint() : [e.clientX, e.clientY];
 
-  if (locked && interactionPickHit) {
+  if (!pointerLocked && interactionPickHit) {
     beginTravel(interactionPickHit.target, interactionPickHit.normal);
     showMoveToIndicator(x, y);
     return;
@@ -5956,13 +6269,8 @@ async function readPickAt(clientX, clientY) {
     packEffectiveConfig();
     device.queue.writeBuffer(configBuffer, 0, packedConfig);
 
-    const rect = canvas.getBoundingClientRect();
-    const uv = new Float32Array([
-      ((clientX - rect.left) / Math.max(rect.width, 1)) * 2 - 1,
-      1 - ((clientY - rect.top) / Math.max(rect.height, 1)) * 2,
-      0,
-      0,
-    ]);
+    const pointerUv = canvasUvFromClient(clientX, clientY);
+    const uv = new Float32Array([pointerUv[0], pointerUv[1], 0, 0]);
     device.queue.writeBuffer(pickRequestBuffer, 0, uv);
 
     const encoder = device.createCommandEncoder({ label: "Fox Pick" });
@@ -6007,19 +6315,21 @@ async function pickAt(clientX, clientY) {
 function updateInteractionCrosshair(now) {
   refreshCameraStatus();
   const locked = cameraInteractionLocked();
-  interactionCrosshair.hidden = !locked;
-  if (!locked) {
+  const pointerAvailable = locked && interactionPointer.inside;
+  interactionCrosshair.hidden = !pointerAvailable;
+  if (!pointerAvailable) {
     interactionPickHit = null;
     interactionCrosshair.classList.remove("hit");
     interactionCrosshair.style.setProperty("--crosshair-scale", "1");
     return;
   }
 
-  if (pickBusy || now - interactionPickLastAt < 140) return;
+  const [x, y] = interactionClientPoint();
+  interactionCrosshair.style.left = x + "px";
+  interactionCrosshair.style.top = y + "px";
+
+  if (pickBusy || now - interactionPickLastAt < 80) return;
   interactionPickLastAt = now;
-  const rect = canvas.getBoundingClientRect();
-  const x = rect.left + rect.width * 0.5;
-  const y = rect.top + rect.height * 0.5;
 
   void readPickAt(x, y).then((hit) => {
     if (hit === undefined) return;
@@ -6233,7 +6543,11 @@ function encodeFrame() {
 
   navigationSystem.encodeTelemetry(encoder, performance.now());
   device.queue.submit([encoder.finish()]);
-  if (voxelEncodedThisFrame && !cpuInput.encoderStreaming) {
+  if (
+    voxelEncodedThisFrame &&
+    !cpuInput.encoderStreaming &&
+    !cpuInput.encoderBlitOnLoad
+  ) {
     cpuInput.fieldVoxelizeEnabled = false;
     cpuInput.splatVoxelizeEnabled = false;
     splatSystem.setVoxelizeEnabled(false, false);
@@ -6251,7 +6565,11 @@ let rendering = false;
 let paused = false;
 
 function currentVoxelMode() {
-  if (!cpuInput.voxelPreviewEnabled || !voxelSystem.hasEncoding) {
+  if (
+    !cpuInput.voxelPreviewEnabled ||
+    !voxelSystem.hasEncoding ||
+    voxelSystem.rebuildRequested
+  ) {
     return 0;
   }
   return cpuInput.voxelSplitCompare ? 2 : 1;
@@ -6305,6 +6623,13 @@ function syncVoxelSourceRevision() {
     ...state.sceneRotation,
     ...state.sceneRotationVelocity,
     state.field[0],
+    cpuInput.splatSourceUrl,
+    splatSourceNormalization,
+    ...cpuInput.splatTranslation,
+    ...cpuInput.splatRotation,
+    cpuInput.splatScale,
+    cpuInput.splatFlipY ? 1 : 0,
+    cpuInput.splatVoxelIsoAlpha,
     cpuInput.fieldVoxelizeEnabled ? 1 : 0,
     cpuInput.splatVoxelizeEnabled ? 1 : 0,
   ].join("|"));
@@ -6339,6 +6664,7 @@ function frame(now) {
   state.sourceControl[0] = cpuInput.fieldRenderEnabled ? 1 : 0;
   state.sourceControl[1] = cpuInput.fieldVoxelizeEnabled ? 1 : 0;
 
+  syncVoxelSourceRevision();
   writeCurrentVoxelConfig();
 
   if (cpuInput.encoderStreaming && encodingSourceSelected()) {

@@ -4772,16 +4772,16 @@ fn voxelFieldMain(
       mode == 1u ||
       (mode == 2u && id.x >= config.resolution.x / 2u);
 
+    var analyticHit = TraceHit(
+      0u, 0u, 0u, 0u,
+      config.farPlane,
+      1e6,
+      cameraPosition + direction * config.farPlane
+    );
     if (config.sourceControl.x != 0u) {
-      hit = traceRay(cameraPosition, direction);
-    } else {
-      hit = TraceHit(
-        0u, 0u, 0u, 0u,
-        config.farPlane,
-        1e6,
-        cameraPosition + direction * config.farPlane
-      );
+      analyticHit = traceRay(cameraPosition, direction);
     }
+    hit = analyticHit;
     if (useVoxel) {
       hit = traceVoxel(cameraPosition, direction);
       atomicAdd(&voxelWorkRays, 1u);
@@ -4840,8 +4840,8 @@ fn voxelFieldMain(
     let rayForward = max(dot(direction, config.cameraForward.xyz), 1e-6);
     let depth = select(
       config.farPlane,
-      hit.distance * rayForward,
-      hit.hit != 0u
+      analyticHit.distance * rayForward,
+      analyticHit.hit != 0u
     );
     textureStore(
       fieldDepthTexture,
@@ -5141,6 +5141,16 @@ fn particleRenderSmoothMain(@builtin(global_invocation_id) id: vec3<u32>) {
   let previous = particleRenderPositions[index];
   let coefficient = clamp(particleConfig.shapeTime.w, 0.0, 0.985);
   let generationChanged = abs(previous.w - state.velocityLife.w) > 0.5;
+  if (generationChanged) {
+    let neighborBase = index * PARTICLE_NEIGHBOR_SLOTS;
+    for (
+      var neighborSlot = 0u;
+      neighborSlot < PARTICLE_NEIGHBOR_SLOTS;
+      neighborSlot = neighborSlot + 1u
+    ) {
+      particleNeighbors[neighborBase + neighborSlot] = PARTICLE_EMPTY;
+    }
+  }
   let smoothed = select(
     mix(current, previous.xyz, coefficient),
     current,
@@ -5621,12 +5631,20 @@ fn particleSimulateMain(@builtin(global_invocation_id) id: vec3<u32>) {
     let seed = particleHash(index * 1664525u + generationIndex * 1013904223u);
     let randomX = particleRandom01(seed + 17u);
     let randomZ = particleRandom01(seed + 43u);
+    let rainSpanXZ = max(
+      maxBound.xz - minBound.xz,
+      vec2<f32>(1e-6)
+    );
+    let rainInsetXZ = rainSpanXZ * 0.04;
+    let rainMinXZ = minBound.xz + rainInsetXZ;
+    let rainMaxXZ = maxBound.xz - rainInsetXZ;
     position = vec3<f32>(
-      mix(minBound.x, maxBound.x, randomX),
+      mix(rainMinXZ.x, rainMaxXZ.x, randomX),
       rainStartingY,
-      mix(minBound.z, maxBound.z, randomZ)
+      mix(rainMinXZ.y, rainMaxXZ.y, randomZ)
     );
     velocity = vec3<f32>(0.0);
+    particleSteering[index] = vec4<f32>(0.0);
   } else {
     for (var axis = 0u; axis < 3u; axis = axis + 1u) {
       if (position[axis] < minBound[axis]) {
