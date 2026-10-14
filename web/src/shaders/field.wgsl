@@ -4756,6 +4756,9 @@ fn voxelFieldMain(
   var hit = TraceHit(
     0u, 0u, 0u, 0u, 0.0, 0.0, vec3<f32>(0.0)
   );
+  var analyticHit = TraceHit(
+    0u, 0u, 0u, 0u, 0.0, 0.0, vec3<f32>(0.0)
+  );
   var color = vec3<f32>(0.0);
 
   if (inBounds) {
@@ -4772,14 +4775,15 @@ fn voxelFieldMain(
       mode == 1u ||
       (mode == 2u && id.x >= config.resolution.x / 2u);
 
-    var analyticHit = TraceHit(
-      0u, 0u, 0u, 0u,
-      config.farPlane,
-      1e6,
-      cameraPosition + direction * config.farPlane
-    );
     if (config.sourceControl.x != 0u) {
       analyticHit = traceRay(cameraPosition, direction);
+    } else {
+      analyticHit = TraceHit(
+        0u, 0u, 0u, 0u,
+        config.farPlane,
+        1e6,
+        cameraPosition + direction * config.farPlane
+      );
     }
     hit = analyticHit;
     if (useVoxel) {
@@ -4838,6 +4842,8 @@ fn voxelFieldMain(
       vec4<f32>(color, 1.0)
     );
     let rayForward = max(dot(direction, config.cameraForward.xyz), 1e-6);
+    // Shared compositor depth is always the live analytic distance field,
+    // never whichever voxel/debug preview happens to be visible.
     let depth = select(
       config.farPlane,
       analyticHit.distance * rayForward,
@@ -5631,6 +5637,10 @@ fn particleSimulateMain(@builtin(global_invocation_id) id: vec3<u32>) {
     let seed = particleHash(index * 1664525u + generationIndex * 1013904223u);
     let randomX = particleRandom01(seed + 17u);
     let randomZ = particleRandom01(seed + 43u);
+
+    // Keep rain emission slightly inside the XZ walls. Particle radius already
+    // provides the hard collision margin; this extra inset prevents freshly
+    // re-emitted rain from immediately entering wall-resolution paths.
     let rainSpanXZ = max(
       maxBound.xz - minBound.xz,
       vec2<f32>(1e-6)
@@ -5643,6 +5653,9 @@ fn particleSimulateMain(@builtin(global_invocation_id) id: vec3<u32>) {
       rainStartingY,
       mix(rainMinXZ.y, rainMaxXZ.y, randomZ)
     );
+
+    // Re-emission is a new particle generation: no previous motion, flocking,
+    // or diagnostic neighbor graph should leak into the new drop.
     velocity = vec3<f32>(0.0);
     particleSteering[index] = vec4<f32>(0.0);
   } else {
