@@ -99,14 +99,20 @@ PLY decoding currently uses the DC spherical-harmonic color term; higher-order
 SH coefficients are retained in the source file but are not yet evaluated by
 Fox.
 
-The voxel bridge is a 128^3 density-derived signed-distance source. Every
-relevant Gaussian contributes optical depth over its transformed anisotropic
-support, including individually faint splats that only become solid through
-overlap. Optical depths add atomically, convert to combined occupancy, and a
-configurable iso-alpha defines the surface. A second compute pass estimates the
-occupancy gradient and reconstructs a local signed distance with F/|grad F|,
-then stores it with Fox's order-preserving float encoding for trilinear sampling
-by the adaptive voxel hierarchy.
+The Gaussian voxel bridge defaults to a 256^3 source grid. Use `?encoding=128`
+for the smaller reference grid, or the source-grid control and restart action
+in the Gaussian panel. Restart preserves control settings in a one-shot session
+snapshot; locally loaded files must be selected again. It does not overwrite Save.
+
+Each Gaussian is rasterized cooperatively by a 64-thread workgroup. Optical-depth
+addition saturates instead of wrapping. Conservative support tiles are compacted
+on the GPU and drive indirect reconstruction dispatches. Subvoxel iso crossings
+in optical-depth space seed 24 signed Eikonal relaxation sweeps over an eight-cell
+band. The optical-depth allocation becomes ping-pong scratch after seeding, so
+re-distancing does not allocate another full grid. The resulting distances remain
+approximations; they are never promoted to a conservative traversal lower bound.
+The source grid plus scratch uses about 128 MiB at 256^3 and 16 MiB at 128^3.
+Support metadata is small, but backing storage is still dense.
 
 
 ## Voxel Prototype
@@ -402,3 +408,49 @@ older Unity Fox tensor demo while keeping the browser implementation compact.
 The particle system is disabled by default. Source-data controls expose
 simulation/collision/dynamics/neighborhood settings; rendering controls expose
 point sprites and neighbor edges.
+
+
+## October 2026 encoding and simulation upgrades
+
+- Page classification uses conservative Gaussian support regions. An unsupported
+  page center no longer proves the whole page empty.
+- Fluids sample the adaptive hierarchy into a cached obstacle distance/normal
+  field. Rebuilds, sculpting, collision options, source edits, and animated source
+  transforms invalidate the cache.
+- Vorticity computes curl into a separate buffer before applying confinement,
+  eliminating in-place neighbor read/write races.
+- Mouse injection is cell-parallel and retains the discrete ray brush weights.
+- Fluid/acoustic simulation uses a 60 Hz fixed tick, up to four ticks per frame.
+  Excess accumulated time is bounded to avoid an unbounded catch-up loop. This is
+  a visual simulator; it deliberately does not catch up arbitrarily long stalls.
+- Optional **multigrid pressure** uses geometric V-cycles. Pressure effort maps to
+  one cycle per eight requested iterations (rounded up); the existing Jacobi
+  solver remains the default comparison. This solves the existing cell-centered
+  Poisson equation, not a new MAC-grid/cut-cell boundary formulation.
+- Particle locality uses count/scan/scatter and contiguous cell ranges. Existing
+  bounded neighbor-search budgets remain; dense neighborhoods are approximate
+  and scatter order is not guaranteed deterministic.
+- Statistics reduce within each workgroup and read back at most four times per
+  second. Zero-strength coupling and vorticity passes are omitted.
+- **Display → kernels** includes sampled per-pass GPU timings when timestamp
+  queries are available. Readbacks are asynchronous. Existing field-pass timing
+  remains separate because that pass already owns timestamp queries.
+
+Validation:
+
+```sh
+node --test web/tests/*.mjs
+```
+
+Open `/tests/gpu-upgrades.html` on the local server for numerical GPU tests of
+Gaussian reconstruction at 32/64/128/256 cubed, multigrid residual reduction,
+compact particle ranges, conservative Gaussian page classification, finite fluid
+state, and fixed-timestep frame grouping. These run actual WGSL on the selected
+adapter and report validation errors.
+
+The sparse support worklist reduces reconstruction work, but does not remove the
+256^3 source-resolution ceiling. Direct Gaussian evaluation into arbitrarily fine
+resident bricks, packed f16/quantized brick payloads, and surface-regularized asset
+retraining remain separate architecture upgrades. The current tests quantify
+synthetic geometry and solver behavior; they do not establish an FPS improvement
+for every capture or GPU.

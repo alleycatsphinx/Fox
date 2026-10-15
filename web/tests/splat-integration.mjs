@@ -16,7 +16,7 @@ assert.match(splatHost, /loadUrl/);
 assert.match(splatHost, /loadFile/);
 assert.match(splatHost, /encodeRender/);
 assert.match(splatHost, /encodeVoxelize/);
-assert.match(splatHost, /VOXEL_DIM = 128/);
+assert.match(splatHost, /VOXEL_DIM = GAUSSIAN_ENCODING_DIM/);
 assert.match(splatHost, /parseGaussianSplatBuffer/);
 assert.match(splatHost, /Sorted Alpha/);
 assert.match(splatHost, /PROJECTED_RECORD_BYTES = 4 \* 16/);
@@ -52,18 +52,22 @@ assert.match(
   splatHost,
   /label: "Splat \/ Projection Bind Group"[\s\S]*binding: 3, resource: \{ buffer: orderBuffer \}/
 );
-const renderBindGroupStart = splatHost.indexOf('label: "Splat / Render Bind Group"');
+const renderBindGroupStart = splatHost.indexOf("const renderEntries = fieldDepthView");
 const renderBindGroupEnd = splatHost.indexOf("clearBindGroup =", renderBindGroupStart);
 assert.ok(renderBindGroupStart >= 0 && renderBindGroupEnd > renderBindGroupStart);
 const renderBindGroupSection = splatHost.slice(renderBindGroupStart, renderBindGroupEnd);
 assert.doesNotMatch(renderBindGroupSection, /binding: 3/);
+assert.match(
+  renderBindGroupSection,
+  /binding: 8, resource: \{ buffer: activeCameraBuffer \}/
+);
 assert.match(splatHost, /projectPass\.dispatchWorkgroups\(Math\.ceil\(visibleCount \/ 64\)\)/);
 assert.match(splatHost, /splat-sort-worker\.js/);
 assert.match(splatShader, /orderedFloatEncode/);
-assert.match(splatShader, /atomicAdd\(&splatOpticalDepth\[index\], fixed\)/);
+assert.match(splatShader, /atomicCompareExchangeWeak\(&splatOpticalDepth\[index\], old, next\)/);
 assert.match(splatShader, /fn opticalOccupancy/);
 assert.match(splatShader, /fn voxelFinalizeMain/);
-assert.match(splatShader, /implicit \/ max\(length\(gradient\), fallbackSlope\)/);
+assert.match(splatShader, /fn voxelRedistanceAB/);
 assert.match(fieldShader, /orderedFloatDecode/);
 
 
@@ -294,6 +298,18 @@ assert.doesNotMatch(vertexSection, /rotateQuaternion\(/);
 assert.match(vertexSection, /projectedRead\[instanceIndex\]/);
 assert.doesNotMatch(vertexSection, /splatOrder\[instanceIndex\]/);
 assert.match(splatShader, /worldToGaussianNormalized/);
+assert.match(mainHost, /const SPLAT_DEFAULT_SCALE = 0\.1/);
+assert.match(mainHost, /let splatSourceNormalization = 1/);
+assert.match(mainHost, /function splatFitNormalization\(\)/);
+assert.match(mainHost, /Math\.min\(\.\.\.targetExtent\) \* 0\.90 \/ Math\.max\(\.\.\.sourceExtent\)/);
+assert.match(mainHost, /return fittedWorldScale \/ SPLAT_DEFAULT_SCALE/);
+assert.match(mainHost, /function applySplatSourceNormalization\(/);
+assert.match(mainHost, /scaleSpace: \"normalized\"/);
+assert.match(mainHost, /function migrateV39ToV40\(/);
+assert.match(mainHost, /\? \"absolute-vector\"/);
+assert.match(mainHost, /: \"legacy-absolute-scalar\"/);
+assert.match(mainHost, /applySplatSourceNormalization\(splatScaleSpace\)/);
+assert.match(mainHost, /splatSourceNormalization,[\s\S]*cpuInput\.splatSourceUrl/);
 assert.match(splatShader, /outputResolutionVoxel/);
 assert.match(splatShader, /const VOXEL_DIM: u32 = 128u/);
 assert.match(fieldShader, /const SPLAT_VOXEL_DIM: u32 = 128u/);
@@ -334,6 +350,11 @@ assert.match(splatShader, /contributionCutoff = 0\.0015/);
 assert.match(splatShader, /let supportRadius = clamp/);
 assert.match(fieldShader, /@group\(0\) @binding\(34\) var fieldDepthTexture/);
 assert.match(fieldShader, /textureStore\(\s*fieldDepthTexture/);
+assert.match(fieldShader, /var analyticHit = TraceHit/);
+assert.match(fieldShader, /hit = analyticHit;/);
+assert.match(fieldShader, /Shared compositor depth must match the actually visible field/);
+assert.match(fieldShader, /hit\.distance \* rayForward/);
+assert.match(fieldShader, /hit\.hit != 0u/);
 
 assert.match(fieldShader, /@group\(0\) @binding\(33\) var<storage, read> splatVoxelSource/);
 assert.match(fieldShader, /fn splatVoxelDistance/);
@@ -344,7 +365,11 @@ assert.match(fieldShader, /splatVoxelEnabled\(\)/);
 assert.match(fieldShader, /!fieldEnabled && !gaussianEnabled/);
 assert.match(fieldShader, /if \(!fieldEnabled\) \{/);
 assert.match(fieldShader, /config\.sourceControl\.x != 0u/);
+assert.match(fieldShader, /fn conventionalVoxelSourceSample/);
 assert.match(fieldShader, /fn voxelSourceSample/);
+assert.match(fieldShader, /let xyz = xyzStandaloneSample\(p\)/);
+assert.match(fieldShader, /return opUnion\(conventional, xyz\)/);
+assert.match(fieldShader, /fn adaptiveVoxelSourceSample/);
 assert.match(fieldShader, /return sampleMake\(1e6, 1e6, 1e6, 0u\)/);
 assert.match(fieldShader, /if \(fieldEnabled && !gaussianEnabled\) \{\s*return mapScene\(p\);/);
 assert.doesNotMatch(fieldShader, /return opUnion\(mapScene\(p\), splatSample\)/);
@@ -368,8 +393,8 @@ assert.doesNotMatch(
   dualSourceBlock,
   /if \(gaussian\.support > 1e-6\) \{\s*return splatSample;/
 );
-assert.match(fieldShader, /voxelSourceSample\(childCenter\)/);
-assert.match(fieldShader, /voxelSourceSample\(grandchildCenter\)/);
+assert.match(fieldShader, /adaptiveVoxelSourceSample\(childCenter\)/);
+assert.match(fieldShader, /adaptiveVoxelSourceSample\(grandchildCenter\)/);
 
 assert.match(voxelHost, /splatVoxelSourceBuffer/);
 assert.match(voxelHost, /binding: 33/);
@@ -403,7 +428,8 @@ assert.match(mainHost, /fieldRenderEnabled/);
 assert.match(mainHost, /fieldVoxelizeEnabled/);
 assert.match(mainHost, /spec\.key === "fieldVoxelizeEnabled"/);
 assert.match(mainHost, /spec\.key === "splatVoxelizeEnabled"/);
-assert.match(mainHost, /splatSystem\.voxelDirty &&[\s\S]*splatSystem\.voxelSourceEnabled &&[\s\S]*!splatVoxelStagePending/);
+assert.match(mainHost, /splatSystem\.voxelDirty &&[\s\S]*splatSystem\.voxelSourceEnabled[\s\S]*!splatVoxelStagePending/);
+assert.doesNotMatch(mainHost,/xyzRestorePending/);
 assert.match(mainHost, /let splatVoxelizedThisFrame = false/);
 assert.match(mainHost, /let splatVoxelStagePending = false/);
 assert.match(mainHost, /splatVoxelStagePending = true/);
@@ -423,7 +449,7 @@ assert.match(mainHost, /migrateV27ToV28/);
 assert.match(mainHost, /splatVoxelIsoAlpha/);
 assert.match(mainHost, /migrateV26ToV27/);
 assert.match(mainHost, /function initializeSplatTransform\(\)/);
-assert.match(mainHost, /cpuInput\.splatScale = 0\.1/);
+assert.match(mainHost, /cpuInput\.splatScale = SPLAT_DEFAULT_SCALE/);
 assert.match(mainHost, /function splatModelScale\(\)/);
 assert.match(mainHost, /splatFlipY/);
 assert.match(mainHost, /field\("scale", "splatScale", null/);
@@ -454,3 +480,73 @@ assert.match(splatHost, /get coverageView\(\) \{ return accumulationView; \}/);
 assert.ok(mainHost.includes("particleSystem.setSplatCoverageView("));
 assert.match(mainHost, /cpuInput\.splatEnabled && splatSystem\.count > 0/);
 assert.match(mainHost, /splatSystem\.coverageView/);
+
+
+assert.match(mainHost, /let splatConfigLoadGeneration = 0/);
+assert.match(mainHost, /const splatApplyGeneration = \+\+splatConfigLoadGeneration/);
+assert.match(mainHost, /const deferSplatBlitUntilLoad =/);
+assert.match(
+  mainHost,
+  /blitOnLoadRequested &&[\s\S]*requestedSplatVoxelize &&[\s\S]*splatNeedsLoad/
+);
+assert.match(
+  mainHost,
+  /if \(deferSplatBlitUntilLoad\) \{[\s\S]*cpuInput\.splatVoxelizeEnabled = false/
+);
+assert.match(
+  mainHost,
+  /splatApplyGeneration !== splatConfigLoadGeneration/
+);
+assert.match(mainHost, /splatSystem\.sourceUrl !== requestedSplatUrl/);
+assert.match(
+  mainHost,
+  /if \(deferSplatBlitUntilLoad\) \{[\s\S]*cpuInput\.splatVoxelizeEnabled = true;[\s\S]*splatSystem\.setVoxelizeEnabled\(true\);[\s\S]*splatSystem\.requestVoxelize\(\);[\s\S]*voxelSystem\.requestRebuild\(\)/
+);
+assert.match(splatHost, /let loadGeneration = 0/);
+assert.match(splatHost, /const generation = \+\+loadGeneration/);
+assert.match(
+  splatHost,
+  /if \(generation !== loadGeneration\) return count/
+);
+assert.match(
+  splatHost,
+  /sourceUrl = trimmed;[\s\S]*return loadArrayBuffer\(/
+);
+
+
+assert.match(mainHost, /async function settleSplatBeforeVoxelBlit\(\)/);
+assert.match(mainHost, /await device\.queue\.onSubmittedWorkDone\(\)/);
+assert.match(
+  mainHost,
+  /requestAnimationFrame\(\(\) => requestAnimationFrame\(resolve\)\)/
+);
+assert.match(mainHost, /\.then\(async \(count\) =>/);
+assert.match(
+  mainHost,
+  /await settleSplatBeforeVoxelBlit\(\);[\s\S]*splatApplyGeneration !== splatConfigLoadGeneration/
+);
+assert.match(mainHost, /splats \/ preparing voxel blit/);
+
+
+assert.match(mainHost, /diagnosticPosition: cpuInput\.diagnosticPositionEnabled/);
+assert.match(splatHost, /diagnosticPosition = false/);
+assert.match(splatHost, /diagnosticPosition \? 1 : 0/);
+assert.match(splatShader, /fn fragmentWorldPosition/);
+assert.match(splatShader, /activeCamera\.positionClearance\.xyz/);
+assert.match(
+  splatShader,
+  /world \+ vec3<f32>\(0\.5\)/
+);
+assert.match(
+  splatShader,
+  /splatUniforms\.cameraPosition\.w > 0\.5/
+);
+assert.match(
+  splatShader,
+  /fragmentWorldPosition\([\s\S]*in\.position\.xy,[\s\S]*fragmentViewDepth/
+);
+assert.match(
+  fieldShader,
+  /hit\.position \+ vec3<f32>\(0\.5\)/
+);
+assert.doesNotMatch(fieldShader, /return fract\(hit\.position\)/);

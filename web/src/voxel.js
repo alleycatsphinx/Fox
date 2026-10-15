@@ -7,14 +7,16 @@ export const VOXEL_MAX_BRICKS = VOXEL_PAGE_COUNT;
 const VOXEL_CONFIG_BYTES = 64;
 const VOXEL_SCULPT_BYTES = 32;
 const VOXEL_CHILD_COUNT = VOXEL_PAGE_COUNT * 8;
-const VOXEL_MAX_REFINED_CHILDREN = 8192;
+const VOXEL_MAX_REFINED_CHILDREN = VOXEL_CHILD_COUNT;
 const VOXEL_MAX_REFINEMENT_DEPTH = 5;
 const VOXEL_DEEP_LEVEL_COUNT = VOXEL_MAX_REFINEMENT_DEPTH - 1;
 const VOXEL_DEEP_LEVEL_CAPACITY = 8192;
 const VOXEL_DEEP_SLOT_COUNT =
   VOXEL_DEEP_LEVEL_COUNT * VOXEL_DEEP_LEVEL_CAPACITY;
+// L2 must consider descendants of every possible L1 slot. The selected
+// deep-brick pool remains budgeted separately by VOXEL_DEEP_LEVEL_CAPACITY.
 const VOXEL_GRANDCHILD_CANDIDATE_COUNT =
-  VOXEL_DEEP_LEVEL_CAPACITY * 8;
+  VOXEL_MAX_REFINED_CHILDREN * 8;
 const VOXEL_MAX_REFINED_GRANDCHILDREN = VOXEL_DEEP_LEVEL_CAPACITY;
 const REFINED_LOOKUP_BYTES = VOXEL_CHILD_COUNT * 4;
 const REFINED_NODE_COUNT =
@@ -43,7 +45,8 @@ const GRANDCHILD_SCAN_GROUP_COUNT =
   Math.ceil(VOXEL_GRANDCHILD_CANDIDATE_COUNT / REFINE_SCAN_WORKGROUP_SIZE);
 const REFINE_PREFIX_BYTES = VOXEL_CHILD_COUNT * 8;
 const GRANDCHILD_PREFIX_BYTES = VOXEL_GRANDCHILD_CANDIDATE_COUNT * 8;
-const REFINE_GROUP_SCAN_BYTES = REFINE_SCAN_WORKGROUP_SIZE * 8;
+const REFINE_GROUP_SCAN_BYTES =
+  Math.max(REFINE_SCAN_GROUP_COUNT, GRANDCHILD_SCAN_GROUP_COUNT) * 8;
 const REFINE_SELECTION_CONFIG_BYTES = 16;
 const REFINE_INDIRECT_ARGS_BYTES = 24;
 const PAGE_TABLE_BYTES = VOXEL_PAGE_COUNT * 4;
@@ -61,8 +64,11 @@ const STATS_GRANDCHILD_WORKLIST_OFFSET =
   STATS_GRANDCHILD_LOOKUP_OFFSET + GRANDCHILD_LOOKUP_BYTES;
 const STATS_GRANDCHILD_META_OFFSET =
   STATS_GRANDCHILD_WORKLIST_OFFSET + GRANDCHILD_WORKLIST_BYTES;
-const STATS_READBACK_BYTES =
+const STATS_PAGE_TABLE_OFFSET =
   STATS_GRANDCHILD_META_OFFSET + REFINE_SELECTION_META_BYTES;
+const STATS_XYZ_PAGE_OFFSET = STATS_PAGE_TABLE_OFFSET + PAGE_TABLE_BYTES;
+const STATS_XYZ_DISPATCH_OFFSET = STATS_XYZ_PAGE_OFFSET + PAGE_TABLE_BYTES;
+const STATS_READBACK_BYTES = STATS_XYZ_DISPATCH_OFFSET + 16;
 const VOXEL_MACRO_DIM = 4;
 const VOXEL_MACRO_COUNT = VOXEL_MACRO_DIM ** 3;
 const VOXEL_MACRO_BYTES = VOXEL_MACRO_COUNT * 4;
@@ -87,10 +93,21 @@ export async function createVoxelSystem(
   fieldWGSL,
   selector = {}
 ) {
+  const deepRefinementSupported =
+    selector.deepRefinementSupported ?? true;
   const splatVoxelSourceBuffer = selector.splatVoxelSourceBuffer;
   if (!splatVoxelSourceBuffer) {
     throw new Error("Voxel system requires splat voxel source buffer");
   }
+  // XYZ captures have independent source-page ownership. Create an empty
+  // read-only-compatible fallback if XYZ initialization was unavailable.
+  const xyzDimension = selector.xyzDimension || 128;
+  const xyzCellCount = xyzDimension ** 3;
+  const independentXYZBuffer = selector.xyzSurfaceBuffer || device.createBuffer({
+    label: "Voxel / Empty Independent XYZ Pages",
+    size: (xyzCellCount + 1 + 4096) * 4,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
+  });
   const voxelConfigBuffer = device.createBuffer({
     label: "Voxel / Config",
     size: VOXEL_CONFIG_BYTES,
@@ -108,7 +125,7 @@ export async function createVoxelSystem(
   const pageTableBuffer = device.createBuffer({
     label: "Voxel / Virtual Pages",
     size: PAGE_TABLE_BYTES,
-    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
   });
 
   const brickCounterBuffer = device.createBuffer({
@@ -357,15 +374,50 @@ export async function createVoxelSystem(
   let benchmarkTimingResolveBuffer = null;
   let benchmarkTimingReadbackBuffer = null;
 
+  // WebGPU forbids inserting a bind-group layout obtained from an
+  // auto-layout pipeline into a new pipeline layout. Both materializers
+  // intentionally use one explicit resource contract so their bindings
+  // remain compatible, even if WGSL optimization removes unused branches.
+  const materializeBindGroupLayout = device.createBindGroupLayout({
+    label: "Voxel / Shared Materialization Resource Layout",
+    entries: [
+      { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
+      { binding: 6, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
+      { binding: 7, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
+      { binding: 8, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
+      { binding: 9, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
+      { binding: 33, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+      { binding: 56, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+    ],
+  });
+  const materializePipelineLayout = device.createPipelineLayout({
+    label: "Voxel / Shared Materialization Pipeline Layout",
+    bindGroupLayouts: [materializeBindGroupLayout],
+  });
   const voxelizePipeline = device.createComputePipeline({
     label: "Voxel / Materialize",
-    layout: "auto",
+    layout: materializePipelineLayout,
     compute: { module: fieldModule, entryPoint: "voxelizeMain" },
+  });
+  const xyzVoxelizePipeline = device.createComputePipeline({
+    label: "Voxel / Materialize Independent XYZ",
+    layout: materializePipelineLayout,
+    compute: { module: fieldModule, entryPoint: "xyzVoxelizeMain" },
   });
   const sculptWritePipeline = device.createComputePipeline({
     label: "Voxel / Sculpt Write",
     layout: "auto",
     compute: { module: fieldModule, entryPoint: "voxelSculptWriteMain" },
+  });
+  const sculptRefinedPipeline = device.createComputePipeline({
+    label: "Voxel / Sculpt Adaptive L1",
+    layout: "auto",
+    compute: { module: fieldModule, entryPoint: "voxelSculptRefinedMain" },
+  });
+  const sculptDeepPipeline = device.createComputePipeline({
+    label: "Voxel / Sculpt Adaptive L2-L5",
+    layout: "auto",
+    compute: { module: fieldModule, entryPoint: "voxelSculptDeepMain" },
   });
 
   const hierarchyPipeline = device.createComputePipeline({
@@ -408,18 +460,24 @@ export async function createVoxelSystem(
     label: "Voxel / Adaptive Grandchild Tree", layout: "auto",
     compute: { module: fieldModule, entryPoint: "voxelBuildGrandchildTreeMain" },
   });
-  const deepClassifyPipeline = device.createComputePipeline({
-    label: "Voxel / Classify Deep Frontier", layout: "auto",
-    compute: { module: fieldModule, entryPoint: "voxelClassifyDeepMain" },
-  });
-  const deepBuildPipeline = device.createComputePipeline({
-    label: "Voxel / Materialize Deep Frontier", layout: "auto",
-    compute: { module: fieldModule, entryPoint: "voxelBuildDeepMain" },
-  });
-  const deepTreePipeline = device.createComputePipeline({
-    label: "Voxel / Build Deep Frontier Tree", layout: "auto",
-    compute: { module: fieldModule, entryPoint: "voxelBuildDeepTreeMain" },
-  });
+  const deepClassifyPipeline = deepRefinementSupported
+    ? device.createComputePipeline({
+        label: "Voxel / Classify Deep Frontier", layout: "auto",
+        compute: { module: fieldModule, entryPoint: "voxelClassifyDeepMain" },
+      })
+    : null;
+  const deepBuildPipeline = deepRefinementSupported
+    ? device.createComputePipeline({
+        label: "Voxel / Materialize Deep Frontier", layout: "auto",
+        compute: { module: fieldModule, entryPoint: "voxelBuildDeepMain" },
+      })
+    : null;
+  const deepTreePipeline = deepRefinementSupported
+    ? device.createComputePipeline({
+        label: "Voxel / Build Deep Frontier Tree", layout: "auto",
+        compute: { module: fieldModule, entryPoint: "voxelBuildDeepTreeMain" },
+      })
+    : null;
 
   const refineCutoffPipeline = device.createComputePipeline({
     label: "Voxel / Select Cutoff",
@@ -502,17 +560,24 @@ export async function createVoxelSystem(
   let errorReadbackBuffer = null;
   let benchmarkResidencyReadback = null;
 
+  const materializeEntries = [
+    { binding: 0, resource: { buffer: configBuffer } },
+    { binding: 6, resource: { buffer: voxelConfigBuffer } },
+    { binding: 7, resource: { buffer: pageTableBuffer } },
+    { binding: 8, resource: { buffer: brickCounterBuffer } },
+    { binding: 9, resource: { buffer: brickDistanceBuffer } },
+    { binding: 33, resource: { buffer: splatVoxelSourceBuffer } },
+    { binding: 56, resource: { buffer: independentXYZBuffer } },
+  ];
   const voxelizeBindGroup = device.createBindGroup({
     label: "Voxel / Materialize Bind Group",
-    layout: voxelizePipeline.getBindGroupLayout(0),
-    entries: [
-      { binding: 0, resource: { buffer: configBuffer } },
-      { binding: 6, resource: { buffer: voxelConfigBuffer } },
-      { binding: 7, resource: { buffer: pageTableBuffer } },
-      { binding: 8, resource: { buffer: brickCounterBuffer } },
-      { binding: 9, resource: { buffer: brickDistanceBuffer } },
-      { binding: 33, resource: { buffer: splatVoxelSourceBuffer } },
-    ],
+    layout: materializeBindGroupLayout,
+    entries: materializeEntries,
+  });
+  const xyzVoxelizeBindGroup = device.createBindGroup({
+    label: "Voxel / Independent XYZ Materialize Bind Group",
+    layout: materializeBindGroupLayout,
+    entries: materializeEntries,
   });
 
   const sculptWriteBindGroup = device.createBindGroup({
@@ -523,6 +588,26 @@ export async function createVoxelSystem(
       { binding: 7, resource: { buffer: pageTableBuffer } },
       { binding: 8, resource: { buffer: brickCounterBuffer } },
       { binding: 9, resource: { buffer: brickDistanceBuffer } },
+      { binding: 55, resource: { buffer: sculptConfigBuffer } },
+    ],
+  });
+  const sculptRefinedBindGroup = device.createBindGroup({
+    label: "Voxel / Sculpt Adaptive L1 Bind Group",
+    layout: sculptRefinedPipeline.getBindGroupLayout(0),
+    entries: [
+      { binding: 6, resource: { buffer: voxelConfigBuffer } },
+      { binding: 15, resource: { buffer: refinedDistanceBuffer } },
+      { binding: 21, resource: { buffer: refinedWorklistBuffer } },
+      { binding: 55, resource: { buffer: sculptConfigBuffer } },
+    ],
+  });
+  const sculptDeepBindGroup = device.createBindGroup({
+    label: "Voxel / Sculpt Adaptive L2-L5 Bind Group",
+    layout: sculptDeepPipeline.getBindGroupLayout(0),
+    entries: [
+      { binding: 6, resource: { buffer: voxelConfigBuffer } },
+      { binding: 25, resource: { buffer: grandchildDistanceBuffer } },
+      { binding: 31, resource: { buffer: deepDescriptorBuffer } },
       { binding: 55, resource: { buffer: sculptConfigBuffer } },
     ],
   });
@@ -550,6 +635,7 @@ export async function createVoxelSystem(
       { binding: 18, resource: { buffer: refineScoreBuffer } },
       { binding: 19, resource: { buffer: refineHistogramBuffer } },
       { binding: 33, resource: { buffer: splatVoxelSourceBuffer } },
+      { binding: 56, resource: { buffer: independentXYZBuffer } },
     ],
   });
   const refineCutoffBindGroup = device.createBindGroup({
@@ -618,6 +704,7 @@ export async function createVoxelSystem(
       { binding: 15, resource: { buffer: refinedDistanceBuffer } },
       { binding: 21, resource: { buffer: refinedWorklistBuffer } },
       { binding: 33, resource: { buffer: splatVoxelSourceBuffer } },
+      { binding: 56, resource: { buffer: independentXYZBuffer } },
     ],
   });
 
@@ -653,6 +740,7 @@ export async function createVoxelSystem(
       { binding: 26, resource: { buffer: grandchildScoreBuffer } },
       { binding: 27, resource: { buffer: grandchildHistogramBuffer } },
       { binding: 33, resource: { buffer: splatVoxelSourceBuffer } },
+      { binding: 56, resource: { buffer: independentXYZBuffer } },
     ],
   });
   const grandchildCutoffBindGroup = device.createBindGroup({
@@ -731,6 +819,7 @@ export async function createVoxelSystem(
       { binding: 25, resource: { buffer: grandchildDistanceBuffer } },
       { binding: 29, resource: { buffer: grandchildWorklistBuffer } },
       { binding: 33, resource: { buffer: splatVoxelSourceBuffer } },
+      { binding: 56, resource: { buffer: independentXYZBuffer } },
     ],
   });
   const grandchildTreeBindGroup = device.createBindGroup({
@@ -745,7 +834,8 @@ export async function createVoxelSystem(
   });
 
 
-  const deepClassifyBindGroups = deepBuildConfigBuffers.map(
+  const deepClassifyBindGroups = deepRefinementSupported
+    ? deepBuildConfigBuffers.map(
     (deepBuildConfigBuffer, levelIndex) => device.createBindGroup({
       label: `Voxel / Deep Classify L${levelIndex + 2}`,
       layout: deepClassifyPipeline.getBindGroupLayout(0),
@@ -761,10 +851,13 @@ export async function createVoxelSystem(
         { binding: 31, resource: { buffer: deepDescriptorBuffer } },
         { binding: 32, resource: { buffer: deepBuildConfigBuffer } },
         { binding: 33, resource: { buffer: splatVoxelSourceBuffer } },
+        { binding: 56, resource: { buffer: independentXYZBuffer } },
       ],
     })
-  );
-  const deepBuildBindGroups = deepBuildConfigBuffers.map(
+  )
+    : [];
+  const deepBuildBindGroups = deepRefinementSupported
+    ? deepBuildConfigBuffers.map(
     (deepBuildConfigBuffer, levelIndex) => device.createBindGroup({
       label: `Voxel / Deep Materialize L${levelIndex + 2}`,
       layout: deepBuildPipeline.getBindGroupLayout(0),
@@ -778,10 +871,13 @@ export async function createVoxelSystem(
         { binding: 31, resource: { buffer: deepDescriptorBuffer } },
         { binding: 32, resource: { buffer: deepBuildConfigBuffer } },
         { binding: 33, resource: { buffer: splatVoxelSourceBuffer } },
+        { binding: 56, resource: { buffer: independentXYZBuffer } },
       ],
     })
-  );
-  const deepTreeBindGroups = deepBuildConfigBuffers.map(
+  )
+    : [];
+  const deepTreeBindGroups = deepRefinementSupported
+    ? deepBuildConfigBuffers.map(
     (deepBuildConfigBuffer, levelIndex) => device.createBindGroup({
       label: `Voxel / Deep Tree L${levelIndex + 2}`,
       layout: deepTreePipeline.getBindGroupLayout(0),
@@ -794,7 +890,8 @@ export async function createVoxelSystem(
         { binding: 32, resource: { buffer: deepBuildConfigBuffer } },
       ],
     })
-  );
+  )
+    : [];
 
   const directionalBindGroup = device.createBindGroup({
     label: "Voxel / Six-Direction Skip Bind Group",
@@ -809,6 +906,8 @@ export async function createVoxelSystem(
   let renderBindGroup = null;
   let rebuildRequested = true;
   let hasEncoding = false;
+  let xyzOnlyRequested = false;
+  let lastBuildSource = "not encoded";
   let sourceRevision = "";
   let statsPending = false;
   let statsBusy = false;
@@ -817,6 +916,13 @@ export async function createVoxelSystem(
   let statsSnapshotNeeded = false;
   let statsCurrent = false;
   let brickCount = 0;
+  let allocatedPages = 0;
+  let xyzMaskPages = 0;
+  let allocatedOutsideXYZ = 0;
+  let unallocatedXYZ = 0;
+  let xyzKernelVisited = 0;
+  let xyzKernelAccepted = 0;
+  let xyzKernelRejected = 0;
   let traversalStatsPending = false;
   let traversalStatsBusy = false;
   let traversalStatsLastCopy = -Infinity;
@@ -875,9 +981,11 @@ export async function createVoxelSystem(
     adaptiveCellWireframes = false,
     adaptiveWireframeXray = true,
     refineDepth = 2,
+    minimumSurfaceDepth = 0,
     encodeField = true,
     encodeSplat = false,
-    allowRebuild = true
+    allowRebuild = true,
+    xyzOnly = false
   ) {
     if (traversalMode !== lastTraversalMode) {
       lastTraversalMode = traversalMode;
@@ -892,23 +1000,38 @@ export async function createVoxelSystem(
       Math.max(Math.floor(refineGrandchildBudget), 0),
       VOXEL_MAX_REFINED_GRANDCHILDREN
     );
+    const maxSupportedRefinementDepth =
+      deepRefinementSupported ? VOXEL_MAX_REFINEMENT_DEPTH : 1;
+    const minSurfaceDepth = Math.min(
+      Math.max(Math.floor(minimumSurfaceDepth), 0),
+      maxSupportedRefinementDepth
+    );
     const depth = Math.min(
-      Math.max(Math.floor(refineDepth), 1),
-      VOXEL_MAX_REFINEMENT_DEPTH
+      Math.max(Math.floor(refineDepth), minSurfaceDepth, 1),
+      maxSupportedRefinementDepth
     );
     const threshold = Math.max(refineThreshold, 0);
+    const effectiveRefinementEnabled = !!refineEnabled || minSurfaceDepth > 0;
     const nextKey =
-      [!!refineEnabled, threshold, budget, deepBudget, depth].join("|");
+      [
+        effectiveRefinementEnabled,
+        threshold,
+        budget,
+        deepBudget,
+        depth,
+        minSurfaceDepth,
+      ].join("|");
     if (nextKey !== refinementKey) {
       refinementKey = nextKey;
       if (allowRebuild) rebuildRequested = true;
     }
-    refinementEnabled = !!refineEnabled;
+    refinementEnabled = effectiveRefinementEnabled;
     refinementBudget = budget;
     refinementDepth = refinementEnabled ? depth : 1;
     grandchildBudget =
       refinementEnabled && refinementDepth > 1 ? deepBudget : 0;
 
+    xyzOnlyRequested = !!xyzOnly;
     const data = new ArrayBuffer(VOXEL_CONFIG_BYTES);
     const f32 = new Float32Array(data);
     const u32 = new Uint32Array(data);
@@ -927,11 +1050,13 @@ export async function createVoxelSystem(
       (wireframes ? 4 : 0) |
       (cellWireframes ? 8 : 0) |
       ((traversalMode & 3) << 4) |
-      (refineEnabled ? 64 : 0) |
+      (effectiveRefinementEnabled ? 64 : 0) |
       (parentWireframes ? 128 : 0) |
       (childWireframes ? 256 : 0) |
       (adaptiveWireframeXray ? 512 : 0) |
-      (adaptiveCellWireframes ? 1024 : 0);
+      (adaptiveCellWireframes ? 1024 : 0) |
+      (xyzOnly ? 65536 : 0) |
+      ((minSurfaceDepth & 7) << 17);
     f32[8] = tint[0] ?? 1;
     f32[9] = tint[1] ?? 1;
     f32[10] = tint[2] ?? 1;
@@ -1069,9 +1194,15 @@ export async function createVoxelSystem(
     encoder.clearBuffer(grandchildHistogramBuffer);
     encoder.clearBuffer(grandchildSelectionMetaBuffer);
     encoder.clearBuffer(deepDescriptorBuffer);
-    const pass = encoder.beginComputePass({ label: "voxelize" });
-    pass.setPipeline(voxelizePipeline);
-    pass.setBindGroup(0, voxelizeBindGroup);
+    const pass = encoder.beginComputePass({
+      label: xyzOnlyRequested ? "voxelize independent XYZ" : "voxelize conventional",
+    });
+    pass.setPipeline(xyzOnlyRequested ? xyzVoxelizePipeline : voxelizePipeline);
+    lastBuildSource = xyzOnlyRequested
+      ? "independent XYZ only" : "XYZ + conventional sources";
+    pass.setBindGroup(
+      0, xyzOnlyRequested ? xyzVoxelizeBindGroup : voxelizeBindGroup
+    );
     pass.dispatchWorkgroups(
       VOXEL_GRID_SIZE,
       VOXEL_GRID_SIZE,
@@ -1182,8 +1313,12 @@ export async function createVoxelSystem(
           deepTreePass.setBindGroup(
             0, deepTreeBindGroups[levelIndex]
           );
+          const treeParentCapacity =
+            depth === 2
+              ? VOXEL_MAX_REFINED_CHILDREN
+              : VOXEL_DEEP_LEVEL_CAPACITY;
           deepTreePass.dispatchWorkgroups(
-            Math.ceil(VOXEL_DEEP_LEVEL_CAPACITY / 64)
+            Math.ceil(treeParentCapacity / 64)
           );
           deepTreePass.end();
 
@@ -1217,6 +1352,19 @@ export async function createVoxelSystem(
     if (!statsSnapshotNeeded || statsBusy || statsPending) {
       return false;
     }
+    // Audit the *actual* page table alongside the brick counter.
+    encoder.copyBufferToBuffer(
+      pageTableBuffer, 0, statsReadbackBuffer,
+      STATS_PAGE_TABLE_OFFSET, PAGE_TABLE_BYTES
+    );
+    encoder.copyBufferToBuffer(
+      independentXYZBuffer, (xyzCellCount + 1) * 4, statsReadbackBuffer,
+      STATS_XYZ_PAGE_OFFSET, PAGE_TABLE_BYTES
+    );
+    encoder.copyBufferToBuffer(
+      brickCounterBuffer, 0, statsReadbackBuffer,
+      STATS_XYZ_DISPATCH_OFFSET, 16
+    );
     encoder.copyBufferToBuffer(
       brickCounterBuffer, 0,
       statsReadbackBuffer, 0,
@@ -1934,6 +2082,24 @@ export async function createVoxelSystem(
 
       if (capturedGeneration === statsGeneration) {
         brickCount = Math.min(values[0], VOXEL_MAX_BRICKS);
+        allocatedPages = 0;
+        xyzMaskPages = 0;
+        allocatedOutsideXYZ = 0;
+        unallocatedXYZ = 0;
+        const dispatchStart = STATS_XYZ_DISPATCH_OFFSET / 4;
+        xyzKernelVisited = values[dispatchStart + 1];
+        xyzKernelAccepted = values[dispatchStart + 2];
+        xyzKernelRejected = values[dispatchStart + 3];
+        const pageStart = STATS_PAGE_TABLE_OFFSET / 4;
+        const xyzStart = STATS_XYZ_PAGE_OFFSET / 4;
+        for (let i = 0; i < VOXEL_PAGE_COUNT; i++) {
+          const allocated = values[pageStart + i] !== 0;
+          const supported = values[xyzStart + i] !== 0;
+          if (allocated) allocatedPages++;
+          if (supported) xyzMaskPages++;
+          if (allocated && !supported) allocatedOutsideXYZ++;
+          if (!allocated && supported) unallocatedXYZ++;
+        }
         refinedCandidates = values[1];
         grandchildCandidates = values[2];
 
@@ -2080,9 +2246,13 @@ export async function createVoxelSystem(
 
         let gcParentCount = 0;
         let gcNodeMismatches = 0;
+        const auditedParentCapacity =
+          auditedDepth === 2
+            ? VOXEL_MAX_REFINED_CHILDREN
+            : VOXEL_DEEP_LEVEL_CAPACITY;
         for (
           let parentSlot = 0;
-          parentSlot < VOXEL_MAX_REFINED_CHILDREN;
+          parentSlot < auditedParentCapacity;
           parentSlot++
         ) {
           const nodeIndex =
@@ -2205,6 +2375,13 @@ export async function createVoxelSystem(
     statsSnapshotNeeded = false;
     statsCurrent = true;
     brickCount = 0;
+    allocatedPages = 0;
+    xyzMaskPages = 0;
+    allocatedOutsideXYZ = 0;
+    unallocatedXYZ = 0;
+    xyzKernelVisited = 0;
+    xyzKernelAccepted = 0;
+    xyzKernelRejected = 0;
     refinedChildren = 0;
     refinedParents = 0;
     refinedCandidates = 0;
@@ -2259,16 +2436,28 @@ export async function createVoxelSystem(
     );
     pass.end();
 
-    // Sculpt edits are now authoritative in the coarse distance pool.
-    // Remove adaptive caches so stale fine samples cannot override them.
-    encoder.clearBuffer(refinedChildBuffer);
-    encoder.clearBuffer(refinedNodeBuffer);
-    encoder.clearBuffer(refinedWorklistBuffer);
-    encoder.clearBuffer(refinedCounterBuffer);
-    encoder.clearBuffer(grandchildLookupBuffer);
-    encoder.clearBuffer(grandchildWorklistBuffer);
-    encoder.clearBuffer(grandchildCounterBuffer);
-    encoder.clearBuffer(deepDescriptorBuffer);
+    // Apply the same CSG stroke to every resident adaptive sample. Topology
+    // stays intact, so sculpting no longer collapses a high-resolution field
+    // back to the coarse base bricks.
+    if (refinementEnabled) {
+      const finePass = encoder.beginComputePass({
+        label: "voxel sculpt adaptive L1",
+      });
+      finePass.setPipeline(sculptRefinedPipeline);
+      finePass.setBindGroup(0, sculptRefinedBindGroup);
+      finePass.dispatchWorkgroupsIndirect(refineDispatchArgsBuffer, 0);
+      finePass.end();
+
+      if (refinementDepth > 1 && grandchildBudget > 0) {
+        const deepPass = encoder.beginComputePass({
+          label: "voxel sculpt adaptive L2-L5",
+        });
+        deepPass.setPipeline(sculptDeepPipeline);
+        deepPass.setBindGroup(0, sculptDeepBindGroup);
+        deepPass.dispatchWorkgroups(VOXEL_DEEP_SLOT_COUNT);
+        deepPass.end();
+      }
+    }
 
     encoder.clearBuffer(macroOccupancyBuffer);
     encoder.clearBuffer(directionalSkipBuffer);
@@ -2291,10 +2480,6 @@ export async function createVoxelSystem(
 
     device.queue.submit([encoder.finish()]);
 
-    refinedChildren = 0;
-    refinedParents = 0;
-    refinedGrandchildren = 0;
-    grandchildParents = 0;
     statsGeneration++;
     statsSnapshotNeeded = true;
     statsCurrent = false;
@@ -2311,6 +2496,14 @@ export async function createVoxelSystem(
     get statsSnapshotNeeded() { return statsSnapshotNeeded; },
     get statsCurrent() { return statsCurrent; },
     get brickCount() { return brickCount; },
+    get allocatedPages() { return allocatedPages; },
+    get xyzMaskPages() { return xyzMaskPages; },
+    get allocatedOutsideXYZ() { return allocatedOutsideXYZ; },
+    get unallocatedXYZ() { return unallocatedXYZ; },
+    get xyzKernelVisited() { return xyzKernelVisited; },
+    get xyzKernelAccepted() { return xyzKernelAccepted; },
+    get xyzKernelRejected() { return xyzKernelRejected; },
+    get lastBuildSource() { return lastBuildSource; },
     get refinedChildren() { return refinedChildren; },
     get refinedParents() { return refinedParents; },
     get refinedCandidates() { return refinedCandidates; },

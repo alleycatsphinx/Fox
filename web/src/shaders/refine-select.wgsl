@@ -125,18 +125,15 @@ fn refineScanLocalMain(
   }
 }
 
-@compute @workgroup_size(256, 1, 1)
-fn refineScanGroupsMain(
-  @builtin(local_invocation_index) localIndex: u32
-) {
-  let value = select(
-    vec2<u32>(0u),
-    groupSums[localIndex],
-    localIndex < selection.groupCount
-  );
-  let prefix = scanExclusive256(localIndex, value);
-  if (localIndex < selection.groupCount) {
-    groupPrefix[localIndex] = prefix;
+// Group count can exceed one workgroup once L2 considers every L1 parent.
+// This is at most ~1K entries, so a single serial storage scan is cheaper and
+// much simpler than a second hierarchical prefix level.
+@compute @workgroup_size(1, 1, 1)
+fn refineScanGroupsMain() {
+  var running = vec2<u32>(0u);
+  for (var i = 0u; i < selection.groupCount; i = i + 1u) {
+    groupPrefix[i] = running;
+    running = running + groupSums[i];
   }
 }
 

@@ -108,6 +108,18 @@ fn worldToGaussianNormalized(s: Splat, world: vec3<f32>) -> vec3<f32> {
   return gaussianLocal / max(s.scalePad.xyz, vec3<f32>(1e-8));
 }
 
+fn worldVectorToGaussianNormalized(
+  s: Splat,
+  worldVector: vec3<f32>
+) -> vec3<f32> {
+  let modelLocal = inverseRotateEuler(
+    worldVector,
+    splatUniforms.rotation.xyz
+  ) / splatUniforms.modelScale.xyz;
+  let gaussianLocal = rotateQuaternionInverse(modelLocal, s.rotation);
+  return gaussianLocal / max(s.scalePad.xyz, vec3<f32>(1e-8));
+}
+
 fn insideBounds(p: vec3<f32>) -> bool {
   return all(p >= splatUniforms.boundsMin.xyz) &&
          all(p <= splatUniforms.boundsMax.xyz);
@@ -130,6 +142,7 @@ struct VertexOut {
   @location(1) colorOpacity: vec4<f32>,
   @location(2) viewDepth: f32,
   @location(3) depthCoefficients: vec2<f32>,
+  @location(4) @interpolate(flat) splatIndex: u32,
 };
 
 fn hiddenProjected() -> ProjectedSplat {
@@ -308,7 +321,7 @@ fn projectMain(@builtin(global_invocation_id) id: vec3<u32>) {
     vec4<f32>(centerPixel, viewCenter.z, supportRadius),
     vec4<f32>(basis0, basis1),
     vec4<f32>(s.color.rgb, peakAlpha),
-    vec4<f32>(depthCoefficients, 0.0, 0.0)
+    vec4<f32>(depthCoefficients, bitcast<f32>(splatIndex), 0.0)
   );
 }
 
@@ -326,6 +339,7 @@ fn vertexMain(
     out.colorOpacity = vec4<f32>(0.0);
     out.viewDepth = -1.0;
     out.depthCoefficients = vec2<f32>(0.0);
+    out.splatIndex = 0u;
     return out;
   }
 
@@ -357,11 +371,108 @@ fn vertexMain(
   out.colorOpacity = projected.colorOpacity;
   out.viewDepth = projected.centerDepthVisible.z;
   out.depthCoefficients = projected.depthModel.xy;
+  out.splatIndex = bitcast<u32>(projected.depthModel.z);
   return out;
 }
 
-@fragment
-fn fragmentMain(in: VertexOut) -> @location(0) vec4<f32> {
+fn fragmentWorldPosition(
+  pixel: vec2<f32>,
+  viewDepth: f32
+) -> vec3<f32> {
+  let resolution = max(
+    splatUniforms.resolutionFovOpacity.xy,
+    vec2<f32>(1.0)
+  );
+  let focalY =
+    0.5 * resolution.y /
+    max(tan(splatUniforms.resolutionFovOpacity.z * 0.5), 1e-6);
+  let focalX = focalY;
+  let viewX =
+    (pixel.x - resolution.x * 0.5) *
+    viewDepth / max(focalX, 1e-6);
+  let viewY =
+    (resolution.y * 0.5 - pixel.y) *
+    viewDepth / max(focalY, 1e-6);
+
+  return
+    activeCamera.positionClearance.xyz +
+    splatUniforms.cameraRight.xyz * viewX +
+    splatUniforms.cameraUp.xyz * viewY +
+    splatUniforms.cameraForward.xyz * viewDepth;
+}
+
+fn exactGaussianSurfaceDepth(in: VertexOut) -> f32 {
+  let s = splats[in.splatIndex];
+  let threshold = max(splatUniforms.boundsMax.w, 1.0 / 255.0);
+  let peakAlpha = max(in.colorOpacity.a, 1e-8);
+  if (peakAlpha < threshold) {
+    return -1.0;
+  }
+
+  // Treat the capture threshold as a 3D Gaussian iso-density surface:
+  // peak * exp(-0.5 * ||q||^2) = threshold.
+  let isoRadiusSquared = max(
+    -2.0 * log(max(threshold / peakAlpha, 1e-8)),
+    0.0
+  );
+
+  let resolution = max(
+    splatUniforms.resolutionFovOpacity.xy,
+    vec2<f32>(1.0)
+  );
+  let focalY =
+    0.5 * resolution.y /
+    max(tan(splatUniforms.resolutionFovOpacity.z * 0.5), 1e-6);
+  let focalX = focalY;
+  let viewPerDepth = vec2<f32>(
+    (in.position.x - resolution.x * 0.5) / max(focalX, 1e-6),
+    (resolution.y * 0.5 - in.position.y) / max(focalY, 1e-6)
+  );
+  let worldPerDepth =
+    splatUniforms.cameraRight.xyz * viewPerDepth.x +
+    splatUniforms.cameraUp.xyz * viewPerDepth.y +
+    splatUniforms.cameraForward.xyz;
+
+  let q0 = worldToGaussianNormalized(
+    s,
+    activeCamera.positionClearance.xyz
+  );
+  let qd = worldVectorToGaussianNormalized(s, worldPerDepth);
+  let qa = dot(qd, qd);
+  let qb = 2.0 * dot(q0, qd);
+  let qc = dot(q0, q0) - isoRadiusSquared;
+  if (qa <= 1e-12) {
+    return -1.0;
+  }
+
+  let discriminant = qb * qb - 4.0 * qa * qc;
+  if (discriminant < 0.0) {
+    return -1.0;
+  }
+
+  let root = sqrt(max(discriminant, 0.0));
+  let inverseTwoA = 0.5 / qa;
+  let nearDepth = (-qb - root) * inverseTwoA;
+  let farDepth = (-qb + root) * inverseTwoA;
+  let minimumDepth = 1e-5;
+  if (nearDepth > minimumDepth) {
+    return nearDepth;
+  }
+  if (farDepth > minimumDepth) {
+    return farDepth;
+  }
+  return -1.0;
+}
+
+fn worldPositionDiagnosticColor(world: vec3<f32>) -> vec3<f32> {
+  return clamp(
+    world + vec3<f32>(0.5),
+    vec3<f32>(0.0),
+    vec3<f32>(1.0)
+  );
+}
+
+fn visibleSplatColor(in: VertexOut) -> vec4<f32> {
   let fragmentViewDepth =
     in.viewDepth + dot(in.depthCoefficients, in.local);
   if (fragmentViewDepth <= 0.0) { discard; }
@@ -391,11 +502,57 @@ fn fragmentMain(in: VertexOut) -> @location(0) vec4<f32> {
   if (r2 > 9.0) { discard; }
   let alpha = in.colorOpacity.a * exp(-0.5 * r2);
   if (alpha < 1.0 / 255.0) { discard; }
-  return vec4<f32>(in.colorOpacity.rgb, alpha);
+
+  var world = vec3<f32>(0.0);
+  if (splatUniforms.cameraPosition.w > 0.5) {
+    world = fragmentWorldPosition(in.position.xy, fragmentViewDepth);
+  }
+  let color = select(
+    in.colorOpacity.rgb,
+    worldPositionDiagnosticColor(world),
+    splatUniforms.cameraPosition.w > 0.5
+  );
+  return vec4<f32>(color, alpha);
+}
+
+// Hidden TSDF capture deliberately does not call visibleSplatColor(): that
+// function references fieldDepthTexture for scene occlusion, which would make
+// binding 5 part of this entry point's WebGPU layout even though capture must
+// be independent of visible scene rendering.
+fn compositedSplatPosition(in: VertexOut) -> vec4<f32> {
+  let fragmentViewDepth =
+    in.viewDepth + dot(in.depthCoefficients, in.local);
+  if (fragmentViewDepth <= 0.0) { discard; }
+
+  let r2 = dot(in.local, in.local);
+  if (r2 > 9.0) { discard; }
+  let alpha = in.colorOpacity.a * exp(-0.5 * r2);
+  if (alpha < 1.0 / 255.0) { discard; }
+
+  let world = fragmentWorldPosition(in.position.xy, fragmentViewDepth);
+  // Source-over compositing of this premultiplied world position in the same
+  // sorted draw order as visible splats yields the blended perceived surface.
+  return vec4<f32>(world * alpha, alpha);
+}
+
+@fragment
+fn fragmentMain(in: VertexOut) -> @location(0) vec4<f32> {
+  return visibleSplatColor(in);
+}
+
+@fragment
+fn xyzFragmentMain(in: VertexOut) -> @location(0) vec4<f32> {
+  return compositedSplatPosition(in);
 }
 
 const VOXEL_DIM: u32 = 128u;
 const VOXEL_COUNT: u32 = VOXEL_DIM * VOXEL_DIM * VOXEL_DIM;
+fn voxelLinear(id: vec3<u32>) -> u32 { return id.x + id.y * 256u * 256u; }
+fn supportIndex(q: vec3<u32>) -> u32 {
+  let tile = min(q * 16u / (VOXEL_DIM - 1u), vec3<u32>(15u));
+  return VOXEL_COUNT + 1u + tile.x + tile.y * 16u + tile.z * 256u;
+}
+fn voxelSupported(q: vec3<u32>) -> bool { return atomicLoad(&splatVoxels[supportIndex(q)]) != 0u; }
 const OPTICAL_FIXED_SCALE: f32 = 4096.0;
 
 fn voxelIndex(coord: vec3<u32>) -> u32 {
@@ -411,17 +568,20 @@ fn opticalOccupancy(coord: vec3<u32>) -> f32 {
 }
 
 @compute @workgroup_size(256)
-fn voxelClearMain(@builtin(global_invocation_id) id: vec3<u32>) {
+fn voxelClearMain(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let id = vec3<u32>(voxelLinear(gid), 0u, 0u);
+  if (id.x < 3u) { atomicStore(&splatOpticalDepth[VOXEL_COUNT + id.x], select(1u, 0u, id.x == 0u)); }
+  if (id.x < 4096u) { atomicStore(&splatVoxels[VOXEL_COUNT + 1u + id.x], 0u); }
   if (id.x >= VOXEL_COUNT) { return; }
   atomicStore(&splatVoxels[id.x], orderedFloatEncode(1e6));
   atomicStore(&splatOpticalDepth[id.x], 0u);
 }
 
 @compute @workgroup_size(64)
-fn voxelizeMain(@builtin(global_invocation_id) id: vec3<u32>) {
-  if (id.x >= arrayLength(&splats)) { return; }
-
-  let s = splats[id.x];
+fn voxelizeMain(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
+  let splatIndex = group.x + group.y * 65535u;
+  if (splatIndex >= arrayLength(&splats)) { return; }
+  let s = splats[splatIndex];
   let sourceAlpha = clamp(s.centerOpacity.w, 0.0, 1.0);
   if (sourceAlpha <= 1e-5) { return; }
 
@@ -476,17 +636,36 @@ fn voxelizeMain(@builtin(global_invocation_id) id: vec3<u32>) {
     vec3<f32>(0.0),
     vec3<f32>(f32(VOXEL_DIM - 1u))
   );
+  // Region support includes the entire truncated Gaussian and the distance band.
+  let padding = volumeSize / f32(VOXEL_DIM - 1u) * 9.0;
+  let tileMin = vec3<u32>(clamp(floor((center - halfExtent - padding - splatUniforms.boundsMin.xyz) / volumeSize * 16.0), vec3<f32>(0), vec3<f32>(15)));
+  let tileMax = vec3<u32>(clamp(floor((center + halfExtent + padding - splatUniforms.boundsMin.xyz) / volumeSize * 16.0), vec3<f32>(0), vec3<f32>(15)));
+  let tiles = tileMax - tileMin + vec3<u32>(1u);
+  for (var i = lane; i < tiles.x * tiles.y * tiles.z; i += 64u) {
+    let tile = tileMin + vec3<u32>(i % tiles.x, (i / tiles.x) % tiles.y, i / (tiles.x * tiles.y));
+    let tileId = tile.x + tile.y * 16u + tile.z * 256u;
+    let previous = atomicExchange(&splatVoxels[VOXEL_COUNT + 1u + tileId], 1u);
+    if (previous == 0u) {
+      let slot = atomicAdd(&splatOpticalDepth[VOXEL_COUNT], 1u);
+      atomicStore(&splatOpticalDepth[VOXEL_COUNT + 3u + slot], tileId);
+    }
+  }
   let qMin = vec3<i32>(minF);
   let qMax = vec3<i32>(maxF);
 
-  for (var z = qMin.z; z <= qMax.z; z = z + 1) {
-    for (var y = qMin.y; y <= qMax.y; y = y + 1) {
-      for (var x = qMin.x; x <= qMax.x; x = x + 1) {
-        let q = vec3<i32>(x, y, z);
+  let determinant = dot(axW, cross(ayW, azW));
+  let inverseX = cross(ayW, azW) / determinant;
+  let inverseY = cross(azW, axW) / determinant;
+  let inverseZ = cross(axW, ayW) / determinant;
+  let shape = vec3<u32>(qMax - qMin + vec3<i32>(1));
+  for (var linear = lane; linear < shape.x * shape.y * shape.z; linear += 64u) {
+        let q = qMin + vec3<i32>(i32(linear % shape.x), i32((linear / shape.x) % shape.y), i32(linear / (shape.x * shape.y)));
         let world = splatUniforms.boundsMin.xyz +
           vec3<f32>(q) / f32(VOXEL_DIM - 1u) * volumeSize;
 
-        let normalized = worldToGaussianNormalized(s, world);
+        let delta = world - center;
+        var normalized = vec3<f32>(dot(inverseX, delta), dot(inverseY, delta), dot(inverseZ, delta));
+        if (abs(determinant) < 1e-30) { normalized = worldToGaussianNormalized(s, world); }
         let normalizedRadius = length(normalized);
         if (normalizedRadius > supportRadius) { continue; }
 
@@ -507,74 +686,130 @@ fn voxelizeMain(@builtin(global_invocation_id) id: vec3<u32>) {
         if (fixed == 0u) { continue; }
 
         let index = voxelIndex(vec3<u32>(q));
-        atomicAdd(&splatOpticalDepth[index], fixed);
+        var old = atomicLoad(&splatOpticalDepth[index]);
+        loop {
+          let next = min(old, 0xffffffffu - fixed) + fixed;
+          let result = atomicCompareExchangeWeak(&splatOpticalDepth[index], old, next);
+          if (result.exchanged) { break; }
+          old = result.old_value;
+        }
+  }
+}
+
+
+// The iso-surface is computed in optical-depth space, avoiding occupancy
+// saturation. Edge roots provide subvoxel seeds; re-distancing restores a
+// useful narrow band instead of extending F/|grad F| into flat regions.
+fn opticalField(q: vec3<u32>) -> f32 {
+  let iso = -log(1.0 - clamp(splatUniforms.outputResolutionVoxel.w, 0.01, 0.95));
+  return iso - f32(atomicLoad(&splatOpticalDepth[voxelIndex(q)])) / OPTICAL_FIXED_SCALE;
+}
+fn voxelCoord(index: u32) -> vec3<u32> {
+  return vec3<u32>(index % VOXEL_DIM, (index / VOXEL_DIM) % VOXEL_DIM, index / (VOXEL_DIM * VOXEL_DIM));
+}
+fn boundedVoxel(q: vec3<i32>) -> vec3<u32> {
+  return vec3<u32>(clamp(q, vec3<i32>(0), vec3<i32>(i32(VOXEL_DIM) - 1)));
+}
+fn sourceCell() -> vec3<f32> {
+  return max(splatUniforms.boundsMax.xyz - splatUniforms.boundsMin.xyz, vec3<f32>(1e-8)) / f32(VOXEL_DIM - 1u);
+}
+fn finalizeDistance(index: u32) {
+  let id = vec3<u32>(index, 0u, 0u);
+  if (id.x >= VOXEL_COUNT) { return; }
+  let q = vec3<i32>(voxelCoord(id.x));
+  if (!voxelSupported(vec3<u32>(q))) { return; }
+  let center = opticalField(vec3<u32>(q));
+  let cell = sourceCell();
+  var inverseSquared = 0.0;
+  for (var axis = 0u; axis < 3u; axis++) {
+    var offset = vec3<i32>(0);
+    offset[axis] = 1;
+    let lo = opticalField(boundedVoxel(q - offset));
+    let hi = opticalField(boundedVoxel(q + offset));
+    var crossing = 1e6;
+    if ((lo < 0.0) != (center < 0.0)) {
+      crossing = min(crossing, cell[axis] * abs(center / (center - lo)));
+    }
+    if ((hi < 0.0) != (center < 0.0)) {
+      crossing = min(crossing, cell[axis] * abs(center / (center - hi)));
+    }
+    if (crossing < 1e5) { inverseSquared += 1.0 / max(crossing * crossing, 1e-20); }
+  }
+  let band = 8.0 * max(max(cell.x, cell.y), cell.z);
+  var magnitude = band;
+  if (inverseSquared > 0.0) { magnitude = min(band, inverseSqrt(inverseSquared)); }
+  if (center == 0.0) { magnitude = 0.0; }
+  let distance = select(magnitude, -magnitude, center < 0.0);
+  atomicStore(&splatVoxels[id.x], orderedFloatEncode(distance));
+}
+fn decodeDistance(bits: u32) -> f32 {
+  return bitcast<f32>(select(~bits, bits ^ 0x80000000u, (bits & 0x80000000u) != 0u));
+}
+fn redistanceRead(q: vec3<i32>, fromA: bool) -> f32 {
+  let coord = boundedVoxel(q);
+  if (!voxelSupported(coord)) { let h = sourceCell(); return 8.0 * max(max(h.x, h.y), h.z); }
+  let index = voxelIndex(coord);
+  if (fromA) { return decodeDistance(atomicLoad(&splatVoxels[index])); }
+  return decodeDistance(atomicLoad(&splatOpticalDepth[index]));
+}
+fn redistance(index: u32, fromA: bool) {
+  if (index >= VOXEL_COUNT) { return; }
+  let q = vec3<i32>(voxelCoord(index));
+  if (!voxelSupported(vec3<u32>(q))) { return; }
+  let center = redistanceRead(q, fromA);
+  let cell = sourceCell();
+  var values: array<f32, 3>;
+  var widths: array<f32, 3>;
+  for (var axis = 0u; axis < 3u; axis++) {
+    var offset = vec3<i32>(0); offset[axis] = 1;
+    let lo = redistanceRead(q - offset, fromA);
+    let hi = redistanceRead(q + offset, fromA);
+    // Never propagate across the signed boundary; seeds exist on both sides.
+    values[axis] = min(select(1e6, abs(lo), (lo < 0.0) == (center < 0.0)), select(1e6, abs(hi), (hi < 0.0) == (center < 0.0)));
+    widths[axis] = cell[axis];
+  }
+  for (var i = 0u; i < 2u; i++) {
+    for (var j = i + 1u; j < 3u; j++) {
+      if (values[j] < values[i]) {
+        let v = values[i]; values[i] = values[j]; values[j] = v;
+        let h = widths[i]; widths[i] = widths[j]; widths[j] = h;
       }
     }
   }
-}
-
-
-@compute @workgroup_size(256)
-fn voxelFinalizeMain(@builtin(global_invocation_id) id: vec3<u32>) {
-  if (id.x >= VOXEL_COUNT) { return; }
-
-  let plane = VOXEL_DIM * VOXEL_DIM;
-  let z = id.x / plane;
-  let rem = id.x - z * plane;
-  let y = rem / VOXEL_DIM;
-  let x = rem - y * VOXEL_DIM;
-  let q = vec3<u32>(x, y, z);
-
-  let xm = vec3<u32>(u32(max(i32(x) - 1, 0)), y, z);
-  let xp = vec3<u32>(min(x + 1u, VOXEL_DIM - 1u), y, z);
-  let ym = vec3<u32>(x, u32(max(i32(y) - 1, 0)), z);
-  let yp = vec3<u32>(x, min(y + 1u, VOXEL_DIM - 1u), z);
-  let zm = vec3<u32>(x, y, u32(max(i32(z) - 1, 0)));
-  let zp = vec3<u32>(x, y, min(z + 1u, VOXEL_DIM - 1u));
-
-  let center = opticalOccupancy(q);
-  let oxm = opticalOccupancy(xm);
-  let oxp = opticalOccupancy(xp);
-  let oym = opticalOccupancy(ym);
-  let oyp = opticalOccupancy(yp);
-  let ozm = opticalOccupancy(zm);
-  let ozp = opticalOccupancy(zp);
-
-  if (
-    center <= 1e-8 &&
-    max(max(max(oxm, oxp), max(oym, oyp)), max(ozm, ozp)) <= 1e-8
-  ) {
-    atomicStore(&splatVoxels[id.x], orderedFloatEncode(1e6));
-    return;
+  var a = 0.0; var b = 0.0; var c = -1.0;
+  var candidate = 1e6;
+  for (var axis = 0u; axis < 3u; axis++) {
+    let invH2 = 1.0 / (widths[axis] * widths[axis]);
+    a += invH2; b += values[axis] * invH2; c += values[axis] * values[axis] * invH2;
+    candidate = (b + sqrt(max(b*b - a*c, 0.0))) / a;
+    if (axis == 2u) { break; }
+    if (candidate <= values[axis + 1u]) { break; }
   }
-
-  let volumeSize = max(
-    splatUniforms.boundsMax.xyz - splatUniforms.boundsMin.xyz,
-    vec3<f32>(1e-8)
-  );
-  let cell = volumeSize / f32(VOXEL_DIM - 1u);
-
-  let dxCount = max(f32(i32(xp.x) - i32(xm.x)), 1.0);
-  let dyCount = max(f32(i32(yp.y) - i32(ym.y)), 1.0);
-  let dzCount = max(f32(i32(zp.z) - i32(zm.z)), 1.0);
-  let gradient = vec3<f32>(
-    (oxp - oxm) / (dxCount * cell.x),
-    (oyp - oym) / (dyCount * cell.y),
-    (ozp - ozm) / (dzCount * cell.z)
-  );
-
-  let isoAlpha = clamp(splatUniforms.outputResolutionVoxel.w, 0.01, 0.95);
-  let implicit = isoAlpha - center;
-  let maxCell = max(max(cell.x, cell.y), cell.z);
-
-  // First-order signed-distance reconstruction F/|grad F| near the density
-  // contour. Deep flat regions use a conservative fallback slope and clamp so
-  // the field stays numerically useful for Fox's hierarchical sampling.
-  let fallbackSlope = max(isoAlpha / max(4.0 * maxCell, 1e-8), 1e-6);
-  let distance = clamp(
-    implicit / max(length(gradient), fallbackSlope),
-    -8.0 * maxCell,
-    8.0 * maxCell
-  );
-  atomicStore(&splatVoxels[id.x], orderedFloatEncode(distance));
+  let distance = select(1.0, -1.0, center < 0.0) * min(abs(center), candidate);
+  if (fromA) { atomicStore(&splatOpticalDepth[index], orderedFloatEncode(distance)); }
+  else { atomicStore(&splatVoxels[index], orderedFloatEncode(distance)); }
 }
+// Compact support-tile worklist. Source sample positions use N-1 intervals;
+// assign disjoint integer ranges to tiles, including the last endpoint.
+fn tileRange(slot: u32) -> vec3<u32> {
+  let tile = atomicLoad(&splatOpticalDepth[VOXEL_COUNT + 3u + slot]);
+  return vec3<u32>(tile % 16u, (tile / 16u) % 16u, tile / 256u);
+}
+fn runTile(slot: u32, lane: u32, mode: u32) {
+  let tile = tileRange(slot);
+  let lo = (tile * (VOXEL_DIM - 1u) + 15u) / 16u;
+  let hi = min(((tile + vec3<u32>(1u)) * (VOXEL_DIM - 1u) + 15u) / 16u, vec3<u32>(VOXEL_DIM - 1u)) + select(vec3<u32>(0u), vec3<u32>(1u), tile == vec3<u32>(15u));
+  let shape = hi - lo;
+  for (var i = lane; i < shape.x * shape.y * shape.z; i += 256u) {
+    let q = lo + vec3<u32>(i % shape.x, (i / shape.x) % shape.y, i / (shape.x * shape.y));
+    let index = voxelIndex(q);
+    if (mode == 0u) { finalizeDistance(index); }
+    else { redistance(index, mode == 1u); }
+  }
+}
+@compute @workgroup_size(256)
+fn voxelFinalizeMain(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) { runTile(group.x, lane, 0u); }
+@compute @workgroup_size(256)
+fn voxelRedistanceAB(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) { runTile(group.x, lane, 1u); }
+@compute @workgroup_size(256)
+fn voxelRedistanceBA(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) { runTile(group.x, lane, 2u); }

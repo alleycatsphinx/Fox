@@ -1,0 +1,29 @@
+<!doctype html><meta charset="utf-8"><title>Fox XYZ GPU smoke test</title>
+<pre id="status">Running WebGPU test...</pre>
+<script type="module">
+import {createXYZOccupancyEncoder} from "../src/xyz-occupancy.js?v=20261014-128";
+const out=document.getElementById("status");
+try {
+  const adapter=await navigator.gpu?.requestAdapter();
+  if(!adapter)throw Error("WebGPU unavailable");
+  const gpu=await adapter.requestDevice();
+  const surface=gpu.createTexture({size:[32,2],format:"rgba16float",
+    usage:GPUTextureUsage.TEXTURE_BINDING|GPUTextureUsage.COPY_DST});
+  const pixels=new Uint16Array(256);
+  for(let i=0;i<64;i++)pixels[i*4+3]=0x3c00;
+  gpu.queue.writeTexture({texture:surface},pixels,
+    {bytesPerRow:256,rowsPerImage:2},{width:32,height:2});
+  const xyz=await createXYZOccupancyEncoder(gpu,128);
+  xyz.setPositionView(surface.createView());
+  xyz.request();
+  const encoder=gpu.createCommandEncoder();
+  if(!xyz.encode(encoder,{width:32,height:2,coverageThreshold:0.15,
+     boundsMin:[-0.5,-0.5,-0.5],boundsMax:[0.5,0.5,0.5]}))
+    throw Error("XYZ capture did not encode");
+  gpu.queue.submit([encoder.finish()]);
+  const result=await xyz.poll();
+  if(result.occupied!==1||result.coveredPixels!==64)
+    throw Error("Unexpected occupancy "+JSON.stringify(result));
+  out.textContent="PASS - 64 pixels at (0,0,0) => 1 XYZ cell.\n"+JSON.stringify(result);
+}catch(error){out.textContent="FAIL - "+(error.stack||error.message)}
+</script>

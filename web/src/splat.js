@@ -1,9 +1,10 @@
+import { GAUSSIAN_ENCODING_DIM } from "./encoding.js";
 const SPLAT_RECORD_BYTES = 32;
 const GPU_RECORD_FLOATS = 16;
 const GPU_RECORD_BYTES = GPU_RECORD_FLOATS * 4;
 const PROJECTED_RECORD_BYTES = 4 * 16;
 const UNIFORM_BYTES = 11 * 16;
-const VOXEL_DIM = 128;
+const VOXEL_DIM = GAUSSIAN_ENCODING_DIM;
 const VOXEL_COUNT = VOXEL_DIM ** 3;
 
 function normalizeQuaternion(q) {
@@ -625,7 +626,7 @@ function parseSplatBuffer(buffer) {
 
 export async function createGaussianSplatSystem(device, activeCameraBuffer) {
   const [shaderCode, compositeCode] = await Promise.all([
-    fetch("./src/shaders/splat.wgsl?v=20261013-30").then((response) => {
+    fetch("./src/shaders/splat.wgsl?v=20261015-39").then((response) => {
       if (!response.ok) throw new Error("splat.wgsl: " + response.status);
       return response.text();
     }),
@@ -636,7 +637,7 @@ export async function createGaussianSplatSystem(device, activeCameraBuffer) {
   ]);
   const module = device.createShaderModule({
     label: "Fox Gaussian Splats",
-    code: shaderCode,
+    code: shaderCode.replace("const VOXEL_DIM: u32 = 128u;", `const VOXEL_DIM: u32 = ${VOXEL_DIM}u;`),
   });
   const compositeModule = device.createShaderModule({
     label: "Fox Gaussian Splat Composite",
@@ -697,20 +698,21 @@ export async function createGaussianSplatSystem(device, activeCameraBuffer) {
   let lastProjectionKey = "";
 
   const voxelBuffer = device.createBuffer({
-    label: "Splat / Voxel Field 128^3",
-    size: (VOXEL_COUNT + 1) * 4,
+    label: `Splat / Voxel Field ${VOXEL_DIM}^3`,
+    size: (VOXEL_COUNT + 1 + 4096) * 4,
     usage:
       GPUBufferUsage.STORAGE |
       GPUBufferUsage.COPY_SRC |
       GPUBufferUsage.COPY_DST,
   });
   const opticalDepthBuffer = device.createBuffer({
-    label: "Splat / Optical Depth 128^3",
-    size: VOXEL_COUNT * 4,
-    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    label: `Splat / Optical Depth ${VOXEL_DIM}^3`,
+    size: (VOXEL_COUNT + 4099) * 4,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
   });
+  const voxelIndirectBuffer = device.createBuffer({ size: 12, usage: GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST });
   const sentinelBits = orderedFloatBits(1e6);
-  const initialVoxelBits = new Uint32Array(VOXEL_COUNT + 1);
+  const initialVoxelBits = new Uint32Array(VOXEL_COUNT + 1 + 4096);
   initialVoxelBits.fill(sentinelBits, 0, VOXEL_COUNT);
   initialVoxelBits[VOXEL_COUNT] = 0;
   device.queue.writeBuffer(voxelBuffer, 0, initialVoxelBits);
@@ -750,6 +752,43 @@ export async function createGaussianSplatSystem(device, activeCameraBuffer) {
       cullMode: "none",
     },
   });
+  device.pushErrorScope("validation");
+  const xyzRenderPipeline = device.createRenderPipeline({
+    label: "Splat / Composited XYZ Capture",
+    layout: "auto",
+    vertex: { module, entryPoint: "vertexMain" },
+    fragment: {
+      module,
+      entryPoint: "xyzFragmentMain",
+      targets: [{
+        format: "rgba16float",
+        // Fragment RGB is already premultiplied world position. Source-over
+        // blending therefore reproduces the visible Gaussian accumulation,
+        // but in position space instead of color space.
+        blend: {
+          color: {
+            srcFactor: "one",
+            dstFactor: "one-minus-src-alpha",
+            operation: "add",
+          },
+          alpha: {
+            srcFactor: "one",
+            dstFactor: "one-minus-src-alpha",
+            operation: "add",
+          },
+        },
+      }],
+    },
+    primitive: {
+      topology: "triangle-strip",
+      cullMode: "none",
+    },
+  });
+  const xyzPipelineValidation = await device.popErrorScope();
+  const xyzCaptureError = xyzPipelineValidation?.message || "";
+  if (xyzCaptureError) {
+    console.warn("Fox XYZ capture pipeline disabled:", xyzCaptureError);
+  }
   const compositeSampler = device.createSampler({
     label: "Splat / Composite Sampler",
     magFilter: "linear",
@@ -797,15 +836,30 @@ export async function createGaussianSplatSystem(device, activeCameraBuffer) {
     compute: { module, entryPoint: "voxelFinalizeMain" },
   });
 
+  const redistancePipelines = ["voxelRedistanceAB", "voxelRedistanceBA"].map(entryPoint => device.createComputePipeline({
+    label: "Splat / Eikonal " + entryPoint, layout: "auto", compute: { module, entryPoint },
+  }));
+  const redistanceGroups = redistancePipelines.map(pipeline => device.createBindGroup({
+    layout: pipeline.getBindGroupLayout(0),
+    entries: [
+      { binding: 0, resource: { buffer: uniformBuffer } },
+      { binding: 2, resource: { buffer: voxelBuffer } },
+      { binding: 4, resource: { buffer: opticalDepthBuffer } },
+    ],
+  }));
   let count = 0;
   let projectBindGroup = null;
   let renderBindGroup = null;
+  let xyzRenderBindGroup = null;
   let fieldDepthView = null;
   let clearBindGroup = null;
   let voxelizeBindGroup = null;
   let voxelFinalizeBindGroup = null;
   let accumulationTexture = null;
   let accumulationView = null;
+  let xyzTexture = null;
+  let xyzView = null;
+  let xyzCaptureRequested = false;
   let compositeBindGroup = null;
   let accumulationWidth = 0;
   let accumulationHeight = 0;
@@ -829,15 +883,34 @@ export async function createGaussianSplatSystem(device, activeCameraBuffer) {
         { binding: 8, resource: { buffer: activeCameraBuffer } },
       ],
     });
-    renderBindGroup = fieldDepthView
+    const renderEntries = fieldDepthView
+      ? [
+          { binding: 0, resource: { buffer: uniformBuffer } },
+          { binding: 5, resource: fieldDepthView },
+          { binding: 7, resource: { buffer: projectedBuffer } },
+          { binding: 8, resource: { buffer: activeCameraBuffer } },
+        ]
+      : null;
+    renderBindGroup = renderEntries
       ? device.createBindGroup({
           label: "Splat / Render Bind Group",
           layout: renderPipeline.getBindGroupLayout(0),
-          entries: [
-            { binding: 0, resource: { buffer: uniformBuffer } },
-            { binding: 5, resource: fieldDepthView },
-            { binding: 7, resource: { buffer: projectedBuffer } },
-          ],
+          entries: renderEntries,
+        })
+      : null;
+    // Auto-generated pipeline layouts carry distinct compatibility identities.
+    // Even when shaders reference the same resources, the normal render bind
+    // group is NOT compatible with xyzRenderPipeline's implicit layout.
+    const xyzRenderEntries = [
+      { binding: 0, resource: { buffer: uniformBuffer } },
+      { binding: 7, resource: { buffer: projectedBuffer } },
+      { binding: 8, resource: { buffer: activeCameraBuffer } },
+    ];
+    xyzRenderBindGroup = xyzRenderEntries && !xyzCaptureError
+      ? device.createBindGroup({
+          label: "Splat / XYZ Render Bind Group",
+          layout: xyzRenderPipeline.getBindGroupLayout(0),
+          entries: xyzRenderEntries,
         })
       : null;
     clearBindGroup = device.createBindGroup({
@@ -852,6 +925,7 @@ export async function createGaussianSplatSystem(device, activeCameraBuffer) {
       label: "Splat / Optical Accumulation Bind Group",
       layout: voxelizePipeline.getBindGroupLayout(0),
       entries: [
+        { binding: 2, resource: { buffer: voxelBuffer } },
         { binding: 0, resource: { buffer: uniformBuffer } },
         { binding: 1, resource: { buffer: splatBuffer } },
         { binding: 4, resource: { buffer: opticalDepthBuffer } },
@@ -881,6 +955,9 @@ export async function createGaussianSplatSystem(device, activeCameraBuffer) {
     }
 
     accumulationTexture?.destroy();
+    xyzTexture?.destroy();
+    xyzTexture = null;
+    xyzView = null;
     accumulationWidth = nextWidth;
     accumulationHeight = nextHeight;
     accumulationTexture = device.createTexture({
@@ -901,6 +978,23 @@ export async function createGaussianSplatSystem(device, activeCameraBuffer) {
         { binding: 2, resource: compositeSampler },
       ],
     });
+  }
+
+  function requestXYZCapture() {
+    if (xyzCaptureError) return false;
+    xyzCaptureRequested = true;
+    return true;
+  }
+
+  function ensureXYZTarget() {
+    if (xyzTexture) return;
+    xyzTexture = device.createTexture({
+      label: "Splat / Nearest World XYZ",
+      size: [accumulationWidth, accumulationHeight],
+      format: "rgba16float",
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+    });
+    xyzView = xyzTexture.createView();
   }
 
   function syncVoxelSourceFlag() {
@@ -1292,6 +1386,8 @@ export async function createGaussianSplatSystem(device, activeCameraBuffer) {
     sortHz = 30,
     nearFadeDistance = 0.05,
     voxelIsoAlpha = 0.2,
+    xyzCaptureThreshold = 0.15,
+    diagnosticPosition = false,
     cameraPosition,
     cameraRight,
     cameraUp,
@@ -1312,10 +1408,18 @@ export async function createGaussianSplatSystem(device, activeCameraBuffer) {
     const splatWidth = Math.max(1, Math.floor(width * clampedRenderScale));
     const splatHeight = Math.max(1, Math.floor(height * clampedRenderScale));
     ensureAccumulationTarget(splatWidth, splatHeight);
+    if (xyzCaptureRequested) ensureXYZTarget();
 
     const data = new Float32Array(UNIFORM_BYTES / 4);
     data.set([splatWidth, splatHeight, fovY, opacity], 0);
-    data.set([cameraPosition[0], cameraPosition[1], cameraPosition[2], 0], 4);
+    // cameraPosition.w is otherwise unused by the splat shader. Carry the
+    // shared world-position diagnostic flag without growing the uniform block.
+    data.set([
+      cameraPosition[0],
+      cameraPosition[1],
+      cameraPosition[2],
+      diagnosticPosition ? 1 : 0,
+    ], 4);
     data.set([cameraRight[0], cameraRight[1], cameraRight[2], 0], 8);
     data.set([cameraUp[0], cameraUp[1], cameraUp[2], 0], 12);
     data.set([cameraForward[0], cameraForward[1], cameraForward[2], 0], 16);
@@ -1333,7 +1437,10 @@ export async function createGaussianSplatSystem(device, activeCameraBuffer) {
       cullToEncoding ? 1 : 0,
     ], 28);
     data.set([boundsMin[0], boundsMin[1], boundsMin[2], 0], 32);
-    data.set([boundsMax[0], boundsMax[1], boundsMax[2], 0], 36);
+    data.set([
+      boundsMax[0], boundsMax[1], boundsMax[2],
+      Math.min(Math.max(xyzCaptureThreshold, 1 / 255), 1),
+    ], 36);
     data.set([
       width,
       height,
@@ -1342,13 +1449,14 @@ export async function createGaussianSplatSystem(device, activeCameraBuffer) {
     ], 40);
     device.queue.writeBuffer(uniformBuffer, 0, data);
 
-    // The projection buffer depends on the live GPU navigation position.
-    // Reproject every rendered frame; sorting/residency remains decoupled.
-    if (renderEnabled) {
+    // Hidden TSDF capture needs the same live projection/sort state as the
+    // visible splat renderer, even when normal Gaussian rendering is disabled.
+    const splatViewActive = renderEnabled || xyzCaptureRequested;
+    if (splatViewActive) {
       projectionDirty = true;
     }
 
-    if (renderEnabled) requestDepthSort({
+    if (splatViewActive) requestDepthSort({
       cameraPosition,
       cameraForward,
       cameraRight,
@@ -1422,6 +1530,9 @@ export async function createGaussianSplatSystem(device, activeCameraBuffer) {
       projectionDirty = false;
     }
 
+    // The visible frame always stays on the validated single-target path.
+    // XYZ capture is encoded separately after present, so a capture validation
+    // failure can never invalidate the primary "Fox Frame" command buffer.
     const accumulationPass = encoder.beginRenderPass({
       label: "Splat / Sorted Alpha",
       colorAttachments: [{
@@ -1453,14 +1564,50 @@ export async function createGaussianSplatSystem(device, activeCameraBuffer) {
     return true;
   }
 
+  function encodeXYZCapture(encoder) {
+    if (
+      xyzCaptureError || !xyzCaptureRequested || !xyzView ||
+      !xyzRenderBindGroup || !count || sortBusy
+    ) return false;
+
+    if (projectionDirty && visibleCount > 0) {
+      const projectPass = encoder.beginComputePass({
+        label: "Splat / Project Hidden XYZ Capture",
+      });
+      projectPass.setPipeline(projectPipeline);
+      projectPass.setBindGroup(0, projectBindGroup);
+      projectPass.dispatchWorkgroups(Math.ceil(visibleCount / 64));
+      projectPass.end();
+      projectionDirty = false;
+    }
+
+    const capturePass = encoder.beginRenderPass({
+      label: "Splat / Composited XYZ (Isolated Capture)",
+      colorAttachments: [{
+        view: xyzView,
+        clearValue: { r: 0, g: 0, b: 0, a: 0 },
+        loadOp: "clear",
+        storeOp: "store",
+      }],
+    });
+    capturePass.setPipeline(xyzRenderPipeline);
+    capturePass.setBindGroup(0, xyzRenderBindGroup);
+    if (visibleCount > 0) capturePass.draw(4, visibleCount);
+    capturePass.end();
+    xyzCaptureRequested = false;
+    return true;
+  }
+
   function encodeVoxelize(encoder) {
     if (!voxelDirty) return false;
+    // A removed XYZ source must not leave the Gaussian source-enabled flag set.
+    syncVoxelSourceFlag();
     const clear = encoder.beginComputePass({
       label: "Splat / Clear Voxel Field",
     });
     clear.setPipeline(clearPipeline);
     clear.setBindGroup(0, clearBindGroup);
-    clear.dispatchWorkgroups(Math.ceil(VOXEL_COUNT / 256));
+    clear.dispatchWorkgroups(Math.min(Math.ceil(VOXEL_COUNT / 256), 256), Math.ceil(VOXEL_COUNT / (256 * 256)));
     clear.end();
 
     if (voxelSourceEnabled && count > 0) {
@@ -1469,16 +1616,27 @@ export async function createGaussianSplatSystem(device, activeCameraBuffer) {
       });
       voxelize.setPipeline(voxelizePipeline);
       voxelize.setBindGroup(0, voxelizeBindGroup);
-      voxelize.dispatchWorkgroups(Math.ceil(count / 64));
+      voxelize.dispatchWorkgroups(Math.min(count, 65535), Math.ceil(count / 65535));
       voxelize.end();
 
+      encoder.copyBufferToBuffer(opticalDepthBuffer, VOXEL_COUNT * 4, voxelIndirectBuffer, 0, 12);
       const finalize = encoder.beginComputePass({
         label: "Splat / Reconstruct Signed Distance",
       });
       finalize.setPipeline(voxelFinalizePipeline);
       finalize.setBindGroup(0, voxelFinalizeBindGroup);
-      finalize.dispatchWorkgroups(Math.ceil(VOXEL_COUNT / 256));
+      finalize.dispatchWorkgroupsIndirect(voxelIndirectBuffer, 0);
       finalize.end();
+      // 24 Jacobi sweeps cover an eight-cell band, including diagonal paths.
+      // Even parity leaves the final field in voxelBuffer.
+      for (let iteration = 0; iteration < 24; iteration++) {
+        const parity = iteration % 2;
+        const pass = encoder.beginComputePass({ label: "Splat / Re-distance " + (iteration + 1) });
+        pass.setPipeline(redistancePipelines[parity]);
+        pass.setBindGroup(0, redistanceGroups[parity]);
+        pass.dispatchWorkgroupsIndirect(voxelIndirectBuffer, 0);
+        pass.end();
+      }
     }
     voxelDirty = false;
     return true;
@@ -1506,6 +1664,12 @@ export async function createGaussianSplatSystem(device, activeCameraBuffer) {
     get count() { return count; },
     get visibleCount() { return visibleCount; },
     get coverageView() { return accumulationView; },
+    get xyzView() { return xyzView; },
+    get xyzWidth() { return accumulationWidth; },
+    get xyzHeight() { return accumulationHeight; },
+    requestXYZCapture,
+    encodeXYZCapture,
+    get xyzCaptureError() { return xyzCaptureError; },
     get sourceUrl() { return sourceUrl; },
     get sourceBounds() {
       return {

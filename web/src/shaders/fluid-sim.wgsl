@@ -37,6 +37,9 @@ struct FluidConfig {
 @group(0) @binding(50) var<storage, read_write> fluidAcousticVB: array<vec2<f32>>;
 @group(0) @binding(52) var<storage, read_write> fluidStats: array<atomic<u32>>;
 
+@group(0) @binding(56) var<storage, read_write> fluidObstacles: array<vec4<f32>>;
+@group(0) @binding(57) var<storage, read_write> fluidCurls: array<vec4<f32>>;
+
 fn fluidDim() -> u32 { return max(fluidConfig.shape.x, 1u); }
 
 fn fluidIndex(p: vec3<u32>) -> u32 {
@@ -272,14 +275,7 @@ fn fluidCollisionDistance(world: vec3<f32>) -> f32 {
     distance = min(distance, mapScene(world).distance);
   }
   if ((mask & 2u) != 0u) {
-    let pageCoord = voxelPageCoord(world);
-    let entry = voxelPageEntry(pageCoord);
-    if (entry != 0u && entry != VOXEL_PAGE_OVERFLOW) {
-      distance = min(
-        distance,
-        voxelSampleBrick(entry - 1u, pageCoord, world)
-      );
-    }
+    distance = min(distance, voxelSampleWorld(world));
   }
   return distance;
 }
@@ -290,7 +286,7 @@ fn fluidAcousticSolid(coord: vec3<u32>) -> bool {
   let thickness =
     max(fluidConfig.collision.z, 0.0) *
     fluidConfig.volumeMaxCell.w;
-  return fluidCollisionDistance(world) <= thickness;
+  return fluidObstacles[fluidIndex(coord)].w <= thickness;
 }
 
 fn fluidAcousticUReflective(
@@ -331,6 +327,31 @@ fn fluidCurlAt(p: vec3<i32>) -> vec3<f32> {
     (vzp.x - vzm.x) - (vxp.z - vxm.z),
     (vxp.y - vxm.y) - (vyp.x - vym.x)
   );
+}
+
+// Geometry is sampled once when invalidated, including adaptive child bricks.
+@compute @workgroup_size(4,4,4)
+fn fluidObstacleMain(@builtin(global_invocation_id) id: vec3<u32>) {
+  if (any(id >= vec3<u32>(fluidDim()))) { return; }
+  let world = fluidWorldPosition(id);
+  let d = fluidCollisionDistance(world);
+  // Normals are only useful in the collision shell.
+  var normal = vec3<f32>(0.0, 1.0, 0.0);
+  if (d <= max(fluidConfig.collision.z, 0.0) * fluidConfig.volumeMaxCell.w) {
+    normal = fluidCollisionNormal(world);
+  }
+  fluidObstacles[fluidIndex(id)] = vec4<f32>(normal, d);
+}
+
+@compute @workgroup_size(4,4,4)
+fn fluidCurlMain(@builtin(global_invocation_id) id: vec3<u32>) {
+  if (any(id >= vec3<u32>(fluidDim()))) { return; }
+  let curl = fluidCurlAt(vec3<i32>(id));
+  fluidCurls[fluidIndex(id)] = vec4<f32>(curl, length(curl));
+}
+
+fn fluidCurlMagnitude(p: vec3<i32>) -> f32 {
+  return fluidCurls[fluidIndex(fluidBoundaryCoord(p))].w;
 }
 
 @compute @workgroup_size(4,4,4)
@@ -400,56 +421,45 @@ fn fluidRayBox(origin: vec3<f32>, direction: vec3<f32>) -> vec2<f32> {
   );
 }
 
-@compute @workgroup_size(1)
+@compute @workgroup_size(4,4,4)
 fn fluidInjectMain(@builtin(global_invocation_id) id: vec3<u32>) {
-  if (id.x != 0u || fluidConfig.control.x == 0u || fluidConfig.flags.x == 0u) { return; }
-
+  if (any(id >= vec3<u32>(fluidDim())) || fluidConfig.control.x == 0u || fluidConfig.flags.x == 0u) { return; }
   let ro = activeCameraPosition();
   let rd = cameraRay(fluidConfig.mouse.xy);
   let interval = fluidRayBox(ro, rd);
   if (interval.y < max(interval.x, 0.0)) { return; }
-
-  let n = fluidDim();
   let cell = max(fluidConfig.volumeMaxCell.w, 1e-6);
   let stepLength = cell * 0.75;
   let start = max(interval.x, 0.0);
   let span = max(interval.y - start, 0.0);
   let maxSteps = min(u32(ceil(span / stepLength)) + 1u, 256u);
   let radius = clamp(fluidConfig.injection.z, 0.25, 4.0);
-
-  for (var step = 0u; step < 256u; step = step + 1u) {
-    if (step >= maxSteps) { break; }
+  let world = fluidWorldPosition(id);
+  let cellExtent = (fluidConfig.volumeMaxCell.xyz - fluidConfig.volumeMinDt.xyz) / f32(fluidDim());
+  let reach = (radius + 1.732051) * max(max(cellExtent.x, cellExtent.y), cellExtent.z);
+  let along = dot(world - ro, rd);
+  if (length(world - (ro + rd * clamp(along, start, interval.y))) > reach) { return; }
+  let first = u32(max(floor((along - reach - start) / stepLength), 0.0));
+  let last = min(u32(max(ceil((along + reach - start) / stepLength), 0.0)), maxSteps - 1u);
+  let index = fluidIndex(id);
+  var value = fluidLatest(index);
+  let phase = normalize(vec2<f32>(rd.x + rd.z, rd.y) + vec2<f32>(1e-6,0.0));
+  for (var step = first; step <= last; step++) {
     let t = min(start + f32(step) * stepLength, interval.y);
-    let world = ro + rd * t;
-    let grid = fluidGridPosition(world);
-    let center = vec3<i32>(floor(grid));
-
-    for (var oz: i32 = -4; oz <= 4; oz = oz + 1) {
-      for (var oy: i32 = -4; oy <= 4; oy = oy + 1) {
-        for (var ox: i32 = -4; ox <= 4; ox = ox + 1) {
-          let q = center + vec3<i32>(ox,oy,oz);
-          if (!fluidInside(q)) { continue; }
-          let d = length(vec3<f32>(f32(ox), f32(oy), f32(oz)));
-          if (d > radius) { continue; }
-          let weight = exp(-(d*d) / max(radius*radius, 1e-5));
-          let coord = vec3<u32>(q);
-          let index = fluidIndex(coord);
-          var value = fluidLatest(index);
-          value = vec4<f32>(value.xyz + rd * fluidConfig.injection.x * weight, value.w);
-          value.w += fluidConfig.injection.y * weight;
-          fluidStoreLatest(index, value);
-
-          let phase = normalize(vec2<f32>(rd.x + rd.z, rd.y) + vec2<f32>(1e-6,0.0));
-          fluidAddAcousticCurrent(
-            index,
-            fluidConfig.acousticInput.x * weight * vec2<f32>(-phase.y, phase.x),
-            fluidConfig.acousticInput.y * weight * phase
-          );
-        }
-      }
-    }
+    let center = vec3<i32>(floor(fluidGridPosition(ro + rd * t)));
+    let offset = vec3<i32>(id) - center;
+    if (any(abs(offset) > vec3<i32>(4))) { continue; }
+    let d = length(vec3<f32>(offset));
+    if (d > radius) { continue; }
+    let weight = exp(-(d*d) / max(radius*radius, 1e-5));
+    value = fluidSanitizeState(vec4<f32>(value.xyz + rd * fluidConfig.injection.x * weight, value.w + fluidConfig.injection.y * weight));
+    fluidAddAcousticCurrent(index,
+      fluidConfig.acousticInput.x * weight * vec2<f32>(-phase.y, phase.x),
+      fluidConfig.acousticInput.y * weight * phase);
   }
+  fluidStoreLatest(index, value);
 }
+
 
 @compute @workgroup_size(4,4,4)
 fn fluidDivergenceMain(@builtin(global_invocation_id) id: vec3<u32>) {
@@ -540,16 +550,16 @@ fn fluidVorticityMain(@builtin(global_invocation_id) id: vec3<u32>) {
   let gain = max(fluidConfig.dynamics.w, 0.0);
   if (gain <= 0.0) { return; }
   let q = vec3<i32>(id);
-  let wxm = length(fluidCurlAt(q + vec3<i32>(-1,0,0)));
-  let wxp = length(fluidCurlAt(q + vec3<i32>( 1,0,0)));
-  let wym = length(fluidCurlAt(q + vec3<i32>(0,-1,0)));
-  let wyp = length(fluidCurlAt(q + vec3<i32>(0, 1,0)));
-  let wzm = length(fluidCurlAt(q + vec3<i32>(0,0,-1)));
-  let wzp = length(fluidCurlAt(q + vec3<i32>(0,0, 1)));
+  let wxm = fluidCurlMagnitude(q + vec3<i32>(-1,0,0));
+  let wxp = fluidCurlMagnitude(q + vec3<i32>( 1,0,0));
+  let wym = fluidCurlMagnitude(q + vec3<i32>(0,-1,0));
+  let wyp = fluidCurlMagnitude(q + vec3<i32>(0, 1,0));
+  let wzm = fluidCurlMagnitude(q + vec3<i32>(0,0,-1));
+  let wzp = fluidCurlMagnitude(q + vec3<i32>(0,0, 1));
   let grad = 0.5 * vec3<f32>(wxp-wxm, wyp-wym, wzp-wzm);
   let gm = length(grad);
   if (gm <= 1e-8) { return; }
-  let omega = fluidCurlAt(q);
+  let omega = fluidCurls[fluidIndex(id)].xyz;
   let force = gain * cross(grad / gm, omega);
   let index = fluidIndex(id);
   var value = fluidLatest(index);
@@ -695,12 +705,12 @@ fn fluidCollisionMain(@builtin(global_invocation_id) id: vec3<u32>) {
   }
 
   let world = fluidWorldPosition(id);
-  let distance = fluidCollisionDistance(world);
+  let distance = fluidObstacles[index].w;
   let thickness =
     max(fluidConfig.collision.z, 0.0) * fluidConfig.volumeMaxCell.w;
   if (distance > thickness) { return; }
 
-  let normal = fluidCollisionNormal(world);
+  let normal = fluidObstacles[index].xyz;
   let inward = dot(value.xyz, normal);
   if (inward < 0.0) {
     value = vec4<f32>(value.xyz - normal * inward * (1.0 + clamp(fluidConfig.collision.x, 0.0, 1.5)), value.w);
@@ -710,13 +720,14 @@ fn fluidCollisionMain(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 
 
+var<workgroup> fluidStatsLocal: array<vec3<u32>, 256>;
 @compute @workgroup_size(256)
-fn fluidStatsMain(@builtin(global_invocation_id) id: vec3<u32>) {
+fn fluidStatsMain(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
   let index = id.x;
   let n = fluidDim();
   let count = n * n * n;
-  if (index >= count) { return; }
-
+  var result = vec3<u32>(0u);
+  if (index < count) {
   let value = fluidLatest(index);
   let dye = clamp(max(value.w, 0.0), 0.0, 64.0);
   let speed = clamp(length(value.xyz), 0.0, 128.0);
@@ -725,7 +736,17 @@ fn fluidStatsMain(@builtin(global_invocation_id) id: vec3<u32>) {
   let v = fluidAcousticV(index, acousticFromA);
   let acoustic = clamp(sqrt(max(dot(u,u) + dot(v,v), 0.0)), 0.0, 64.0);
 
-  atomicMax(&fluidStats[0], u32(dye * 100000.0));
-  atomicMax(&fluidStats[1], u32(speed * 100000.0));
-  atomicMax(&fluidStats[2], u32(acoustic * 100000.0));
+  result = vec3<u32>(u32(dye * 100000.0), u32(speed * 100000.0), u32(acoustic * 100000.0));
+  }
+  fluidStatsLocal[lane] = result;
+  workgroupBarrier();
+  for (var stride = 128u; stride > 0u; stride = stride / 2u) {
+    if (lane < stride) { fluidStatsLocal[lane] = max(fluidStatsLocal[lane], fluidStatsLocal[lane + stride]); }
+    workgroupBarrier();
+  }
+  if (lane == 0u) {
+    atomicMax(&fluidStats[0], fluidStatsLocal[0].x);
+    atomicMax(&fluidStats[1], fluidStatsLocal[0].y);
+    atomicMax(&fluidStats[2], fluidStatsLocal[0].z);
+  }
 }

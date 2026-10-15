@@ -1,3 +1,4 @@
+import { createMultigrid } from "./multigrid.js";
 
 const DEFAULT_FLUID_DIM = 64;
 const FLUID_CONFIG_BYTES = 384;
@@ -6,7 +7,7 @@ function createStorageBuffer(device, label, bytes) {
   return device.createBuffer({
     label,
     size: bytes,
-    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
   });
 }
 
@@ -40,6 +41,7 @@ export function createFluidSystem(
   const divergence = createStorageBuffer(
     device, "Fluid / Divergence", FLUID_CELL_COUNT * 4
   );
+  const multigrid = createMultigrid(device, FLUID_DIM, pressureA, pressureB, divergence);
   const acousticUA = createStorageBuffer(
     device, "Fluid / Acoustic U A", FLUID_CELL_COUNT * 8
   );
@@ -52,11 +54,14 @@ export function createFluidSystem(
   const acousticVB = createStorageBuffer(
     device, "Fluid / Acoustic V B", FLUID_CELL_COUNT * 8
   );
+  const obstacleBuffer = createStorageBuffer(device, "Fluid / Cached Obstacles", FLUID_CELL_COUNT * 16);
+  const curlBuffer = createStorageBuffer(device, "Fluid / Curl", FLUID_CELL_COUNT * 16);
   const fluidConfigBuffer = device.createBuffer({
     label: "Fluid / Configuration",
     size: FLUID_CONFIG_BYTES,
     usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
   });
+  const stepUploadBuffer = device.createBuffer({ label: "Fluid / Fixed Step Configs", size: FLUID_CONFIG_BYTES * 4, usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST });
   const fluidStatsBuffer = device.createBuffer({
     label: "Fluid / Stats",
     size: 16,
@@ -73,6 +78,11 @@ export function createFluidSystem(
     [6, { buffer: voxelResources.voxelConfigBuffer }],
     [7, { buffer: voxelResources.pageTableBuffer }],
     [9, { buffer: voxelResources.brickDistanceBuffer }],
+    [15, { buffer: voxelResources.refinedDistanceBuffer }],
+    [20, { buffer: voxelResources.refinedNodeBuffer }],
+    [25, { buffer: voxelResources.grandchildDistanceBuffer }],
+    [56, { buffer: obstacleBuffer }],
+    [57, { buffer: curlBuffer }],
     [30, { buffer: activeCameraBuffer }],
     [41, { buffer: fluidConfigBuffer }],
     [42, { buffer: fluidA }],
@@ -108,6 +118,8 @@ export function createFluidSystem(
   // declared fourteen storage bindings and failed on adapters exposing only
   // the guaranteed minimum.
   const pipelines = {
+    obstacles: computeStage("fluidObstacleMain", "Cache Obstacles", [0, 6, 7, 9, 15, 20, 25, 41, 56]),
+    curl: computeStage("fluidCurlMain", "Curl", [41, 42, 43, 57]),
     resetState: computeStage(
       "fluidResetStateMain", "Reset State",
       [41, 42, 43, 44, 45, 46]
@@ -150,7 +162,7 @@ export function createFluidSystem(
     ),
     vorticity: computeStage(
       "fluidVorticityMain", "Vorticity",
-      [41, 42, 43]
+      [41, 42, 43, 57]
     ),
     acousticAdvectAB: computeStage(
       "fluidAcousticAdvectABMain", "Acoustic Advect A to B",
@@ -162,23 +174,23 @@ export function createFluidSystem(
     ),
     acousticStepAB: computeStage(
       "fluidAcousticStepABMain", "Acoustic Step A to B",
-      [0, 6, 7, 9, 41, 47, 48, 49, 50]
+      [41, 47, 48, 49, 50, 56]
     ),
     acousticStepBA: computeStage(
       "fluidAcousticStepBAMain", "Acoustic Step B to A",
-      [0, 6, 7, 9, 41, 47, 48, 49, 50]
+      [41, 47, 48, 49, 50, 56]
     ),
     coupleA: computeStage(
       "fluidCoupleAcousticAMain", "Acoustic Coupling A",
-      [0, 6, 7, 9, 41, 42, 43, 47, 48, 49, 50]
+      [41, 42, 43, 47, 48, 49, 50, 56]
     ),
     coupleB: computeStage(
       "fluidCoupleAcousticBMain", "Acoustic Coupling B",
-      [0, 6, 7, 9, 41, 42, 43, 47, 48, 49, 50]
+      [41, 42, 43, 47, 48, 49, 50, 56]
     ),
     collision: computeStage(
       "fluidCollisionMain", "Fox Collision",
-      [0, 6, 7, 9, 41, 42, 43]
+      [41, 42, 43, 56]
     ),
   };
 
@@ -262,6 +274,9 @@ export function createFluidSystem(
     primitive: { topology: "triangle-list" },
   });
 
+  let accumulator = 0;
+  let stepPlans = [];
+  let configUploadOffset = -1;
   let renderBindGroup = null;
   let renderEnabled = false;
   let simulateEnabled = false;
@@ -270,11 +285,18 @@ export function createFluidSystem(
   let fluidReadA = true;
   let acousticReadA = true;
   let pressureIterations = 16;
+  let useMultigrid = false;
   let acousticSubsteps = 4;
   let finalFluidA = true;
   let finalAcousticA = true;
   let statsCopyPending = false;
   let statsMapPending = false;
+  let obstaclesDirty = true;
+  let obstacleKey = "";
+  let vorticityEnabled = true;
+  let couplingEnabled = false;
+  let injectionEnabled = false;
+  let lastStatsAt = -Infinity;
   let maxDye = 0;
   let maxSpeed = 0;
   let maxAcoustic = 0;
@@ -310,7 +332,11 @@ export function createFluidSystem(
     f32[base + 3] = value?.[3] ?? fallbackW;
   }
 
-  function updateFrame(options = {}) {
+  function writeFrameConfig(options = {}) {
+    const nextObstacleKey = JSON.stringify([options.implicitCollision, options.voxelCollision, options.collisionThickness, options.volumeMin, options.volumeMax]);
+    if (nextObstacleKey !== obstacleKey) { obstaclesDirty = true; obstacleKey = nextObstacleKey; }
+    vorticityEnabled = (options.vorticity ?? 0.005) > 0;
+    couplingEnabled = (options.acousticToFluidForce ?? 0) !== 0 || (options.acousticToFluidDye ?? 0) !== 0;
     const nextSimulateEnabled = !!options.simulate;
     if (nextSimulateEnabled && !simulateEnabled) {
       // Start from a known empty state and inject one bounded center-ray plume
@@ -321,7 +347,10 @@ export function createFluidSystem(
       startupSeedRequested = true;
     }
     simulateEnabled = nextSimulateEnabled;
+    injectionEnabled = startupSeedRequested || !!(options.mouseDown && options.mouseInjection);
     renderEnabled = !!options.render || !!options.testRender;
+    useMultigrid = !!options.multigrid;
+    multigrid.configure(!!options.wrapBounds);
     pressureIterations = Math.min(
       Math.max(Math.round(options.pressureIterations ?? 16), 1),
       32
@@ -331,10 +360,11 @@ export function createFluidSystem(
       16
     );
 
-    finalFluidA = simulateEnabled ? !fluidReadA : fluidReadA;
+    const stepping = simulateEnabled && options.step !== false;
+    finalFluidA = stepping ? !fluidReadA : fluidReadA;
     let acousticParity = acousticReadA;
-    if (simulateEnabled) {
-      acousticParity = !acousticParity; // once-per-frame acoustic advection
+    if (stepping) {
+      acousticParity = !acousticParity; // once-per-tick acoustic advection
       for (let i = 0; i < acousticSubsteps; i++) {
         acousticParity = !acousticParity;
       }
@@ -345,7 +375,7 @@ export function createFluidSystem(
     const u32 = new Uint32Array(data);
     const f32 = new Float32Array(data);
 
-    u32[0] = simulateEnabled ? 1 : 0;
+    u32[0] = stepping ? 1 : 0;
     u32[1] = renderEnabled ? 1 : 0;
     u32[2] =
       (options.implicitCollision ? 1 : 0) |
@@ -452,6 +482,32 @@ export function createFluidSystem(
     writeVec4(f32, 88, options.colorVorticity ?? [0.9, 0.2, 1.0, 1], 1);
 
     device.queue.writeBuffer(fluidConfigBuffer, 0, data);
+    if (configUploadOffset >= 0) device.queue.writeBuffer(stepUploadBuffer, configUploadOffset, data);
+  }
+
+  function updateFrame(options = {}) {
+    stepPlans = [];
+    const fixedDt = 1 / 60;
+    if (!options.simulate) accumulator = 0;
+    else accumulator = Math.min(accumulator + Math.max(0, Math.min(options.dt ?? 0, 0.05)), fixedDt * 4);
+    // A newly enabled simulation gets its startup seed even at zero wall dt.
+    if (options.simulate && !simulateEnabled) accumulator = Math.max(accumulator, fixedDt);
+    const steps = options.simulate ? Math.min(4, Math.floor((accumulator + 1e-10) / fixedDt)) : 0;
+    if (steps === 0) {
+      configUploadOffset = -1;
+      writeFrameConfig({ ...options, step: false, dt: 0 });
+      return;
+    }
+    accumulator -= steps * fixedDt;
+    for (let i = 0; i < steps; i++) {
+      configUploadOffset = i * FLUID_CONFIG_BYTES;
+      writeFrameConfig({ ...options, step: true, dt: fixedDt });
+      stepPlans.push({ fluidReadA, acousticReadA, finalFluidA, finalAcousticA, injectionEnabled, startupSeedRequested });
+      fluidReadA = finalFluidA;
+      acousticReadA = finalAcousticA;
+      startupSeedRequested = false;
+    }
+    configUploadOffset = -1;
   }
 
   function dispatchVolume(pass) {
@@ -468,7 +524,8 @@ export function createFluidSystem(
   }
 
   function encodeStats(encoder) {
-    if (statsCopyPending || statsMapPending) return;
+    if (statsCopyPending || statsMapPending || performance.now() - lastStatsAt < 250) return;
+    lastStatsAt = performance.now();
     encoder.clearBuffer(fluidStatsBuffer);
     const pass = encoder.beginComputePass({ label: "fluid stats" });
     pass.setPipeline(statsPipeline);
@@ -485,34 +542,36 @@ export function createFluidSystem(
     statsCopyPending = true;
   }
 
-  function encodeSimulation(encoder) {
-    if (resetRequested) {
-      encodeVolumePass(encoder, pipelines.resetState, "reset state");
-      encodeVolumePass(encoder, pipelines.resetAcoustic, "reset acoustic");
-      resetRequested = false;
-    }
+  function encodeStep(encoder) {
     if (!simulateEnabled) {
-      encodeStats(encoder);
       return;
     }
 
+    if (obstaclesDirty) {
+      encodeVolumePass(encoder, pipelines.obstacles, "cache obstacles");
+      obstaclesDirty = false;
+    }
     encodeVolumePass(encoder, pipelines.advect, "advect");
 
-    const inject = encoder.beginComputePass({
-      label: startupSeedRequested
-        ? "fluid startup injection"
-        : "fluid mouse injection",
-    });
-    inject.setPipeline(pipelines.inject.pipeline);
-    inject.setBindGroup(0, pipelines.inject.bindGroup);
-    inject.dispatchWorkgroups(1);
-    inject.end();
+    if (injectionEnabled) {
+      const inject = encoder.beginComputePass({
+        label: startupSeedRequested
+          ? "fluid startup injection"
+          : "fluid mouse injection",
+      });
+      inject.setPipeline(pipelines.inject.pipeline);
+      inject.setBindGroup(0, pipelines.inject.bindGroup);
+      dispatchVolume(inject);
+      inject.end();
+    }
     startupSeedRequested = false;
 
     encodeVolumePass(encoder, pipelines.divergence, "divergence");
     encodeVolumePass(encoder, pipelines.pressureInit, "pressure init");
 
-    for (let i = 0; i < pressureIterations; i++) {
+    if (useMultigrid) {
+      multigrid.encode(encoder, Math.max(1, Math.ceil(pressureIterations / 8)));
+    } else for (let i = 0; i < pressureIterations; i++) {
       encodeVolumePass(
         encoder,
         i % 2 === 0 ? pipelines.pressureAB : pipelines.pressureBA,
@@ -522,10 +581,13 @@ export function createFluidSystem(
 
     encodeVolumePass(
       encoder,
-      pressureIterations % 2 === 0 ? pipelines.projectA : pipelines.projectB,
+      (useMultigrid || pressureIterations % 2 === 0) ? pipelines.projectA : pipelines.projectB,
       "projection"
     );
-    encodeVolumePass(encoder, pipelines.vorticity, "vorticity");
+    if (vorticityEnabled) {
+      encodeVolumePass(encoder, pipelines.curl, "curl");
+      encodeVolumePass(encoder, pipelines.vorticity, "vorticity");
+    }
 
     let acousticA = acousticReadA;
     encodeVolumePass(
@@ -544,7 +606,7 @@ export function createFluidSystem(
       acousticA = !acousticA;
     }
 
-    encodeVolumePass(
+    if (couplingEnabled) encodeVolumePass(
       encoder,
       acousticA ? pipelines.coupleA : pipelines.coupleB,
       "acoustic coupling"
@@ -553,6 +615,23 @@ export function createFluidSystem(
 
     fluidReadA = finalFluidA;
     acousticReadA = finalAcousticA;
+  }
+
+  function encodeSimulation(encoder) {
+    if (resetRequested) {
+      encodeVolumePass(encoder, pipelines.resetState, "reset state");
+      encodeVolumePass(encoder, pipelines.resetAcoustic, "reset acoustic");
+      resetRequested = false;
+    }
+    for (let i = 0; i < stepPlans.length; i++) {
+      const plan = stepPlans[i];
+      fluidReadA = plan.fluidReadA; acousticReadA = plan.acousticReadA;
+      finalFluidA = plan.finalFluidA; finalAcousticA = plan.finalAcousticA;
+      injectionEnabled = plan.injectionEnabled; startupSeedRequested = plan.startupSeedRequested;
+      encoder.copyBufferToBuffer(stepUploadBuffer, i * FLUID_CONFIG_BYTES, fluidConfigBuffer, 0, FLUID_CONFIG_BYTES);
+      encodeStep(encoder);
+    }
+    stepPlans = [];
     encodeStats(encoder);
   }
 
@@ -594,6 +673,7 @@ export function createFluidSystem(
   }
 
   function requestReset() {
+    accumulator = 0;
     resetRequested = true;
     startupSeedRequested = true;
     fluidReadA = true;
@@ -603,6 +683,7 @@ export function createFluidSystem(
   }
 
   function destroy() {
+    multigrid.destroy();
     try { fluidStatsReadbackBuffer.unmap(); } catch {}
     for (const buffer of [
       fluidA,
@@ -614,6 +695,9 @@ export function createFluidSystem(
       acousticUB,
       acousticVA,
       acousticVB,
+      stepUploadBuffer,
+      obstacleBuffer,
+      curlBuffer,
       fluidConfigBuffer,
       fluidStatsBuffer,
       fluidStatsReadbackBuffer,
@@ -628,6 +712,7 @@ export function createFluidSystem(
     encodeRender,
     setFieldDepthView,
     requestReset,
+    invalidateObstacles() { obstaclesDirty = true; },
     pollStats,
     destroy,
     particleResources: {

@@ -1,0 +1,41 @@
+<!doctype html><meta charset="utf-8"><title>Fox Scene Guides GPU Validation</title>
+<pre id="status">PENDING</pre>
+<script type="module">
+import { createGpuSceneGuides } from "../src/scene-guides.js";
+const target = document.querySelector("#status");
+try {
+  const adapter = await navigator.gpu?.requestAdapter();
+  if (!adapter) throw Error("WebGPU adapter unavailable");
+  const device = await adapter.requestDevice();
+  const config = device.createBuffer({size:784, usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST});
+  const camera = device.createBuffer({size:48, usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST});
+  const fieldView = device.createTexture({size:[64,64],format:"rgba8unorm",usage:GPUTextureUsage.RENDER_ATTACHMENT|GPUTextureUsage.COPY_SRC}).createView();
+  const depthView = device.createTexture({size:[64,64],format:"r32float",usage:GPUTextureUsage.TEXTURE_BINDING|GPUTextureUsage.COPY_DST}).createView();
+  const configData = new ArrayBuffer(784);
+  const u = new Uint32Array(configData), f = new Float32Array(configData);
+  u[0] = 64;u[1]=64;f[5] = 1.0471976;f[6]=0.0001;f[7]=40;
+  f.set([0,0,-1,0],8);f.set([0,0,1,0],12);f.set([1,0,0,0],16);f.set([0,1,0,0],20);
+  device.queue.writeBuffer(config,0,configData);
+  device.queue.writeBuffer(camera,0,new Float32Array([0,0,-1,999]));
+  device.pushErrorScope("validation");
+  const guides = createGpuSceneGuides(device, config, camera);
+  const compilation = await guides.module.getCompilationInfo();
+  const shaderErrors = compilation.messages.filter(message=>message.type==="error");
+  if(shaderErrors.length) throw Error("WGSL: "+shaderErrors.map(m=>m.lineNum+":"+m.message).join(";"));
+  guides.setDepthView(depthView);
+  const options = {sceneCubeEnabled:true,sceneCubeColor:[0.7,0.8,1],
+    sceneGridEnabled:true,sceneGridColor:[0.5,0.5,0.5],sceneGridResolution:16,sceneGridFade:0.5};
+  guides.update(options,[-0.5,-0.5,-0.5],[0.5,0.5,0.5]);
+  const encoder = device.createCommandEncoder();
+  const clear = encoder.beginRenderPass({colorAttachments:[{view:fieldView,clearValue:[0,0,0,1],loadOp:"clear",storeOp:"store"}]});
+  clear.end();
+  guides.encode(encoder,fieldView,options);
+  device.queue.submit([encoder.finish()]);
+  await device.queue.onSubmittedWorkDone();
+  const error=await device.popErrorScope();
+  if(error) throw Error("GPU validation: "+error.message);
+  target.textContent="PASS: shader compilation, pipeline and GPU render pass";
+} catch(error) {
+  target.textContent="FAIL: "+error.message;
+}
+</script>

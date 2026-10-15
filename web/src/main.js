@@ -1,18 +1,31 @@
-import { CONFIG, CONFIG_BYTES, createDefaultState, packConfig } from "./config.js?v=20261013-22";
-import { createVoxelSystem } from "./voxel.js?v=20261013-40";
+import { createGpuSceneGuides } from "./scene-guides.js?v=20261014-120";
+import { createXYZOccupancyEncoder } from "./xyz-occupancy.js?v=20261015-148";
+import {
+  GAUSSIAN_ENCODING_DIM,
+  XYZ_CAPTURE_DIM,
+  XYZ_CAPTURE_RESOLUTIONS,
+} from "./encoding.js?v=20261014-4";
+import { createGpuProfiler } from "./gpu-profiler.js";
+import { CONFIG, CONFIG_BYTES, createDefaultState, packConfig } from "./config.js?v=20261014-23";
+import { createVoxelSystem } from "./voxel.js?v=20261015-52";
 import { createNavigationSystem } from "./navigation.js";
-import { createGaussianSplatSystem } from "./splat.js?v=20261013-56";
+import { createGaussianSplatSystem } from "./splat.js?v=20261015-70";
 import { createParticleSystem } from "./particles.js?v=20261013-71";
 import { createFluidSystem } from "./fluid.js?v=20261012-51";
 
 const CONFIG_SCHEMA_VERSION = 42;
-const FOX_BUILD_VERSION = 114;
+const FOX_BUILD_VERSION = 152;
 const DEMO_DURATION_SECONDS = 24;
 
 const canvas = document.querySelector("#view");
+
 const hud = document.querySelector("#hud");
 const kernelHud = document.querySelector("#kernel-hud");
 const errorPanel = document.querySelector("#error");
+window.addEventListener("error", (event) => {
+  errorPanel.style.display = "grid";
+  errorPanel.textContent = event.error?.stack || event.message || "Unexpected application error";
+});
 const controlFields = document.querySelector("#control-fields");
 const saveConfigButton = document.querySelector("#save-config");
 const loadConfigButton = document.querySelector("#load-config");
@@ -26,6 +39,12 @@ const savePresetButton = document.querySelector("#save-preset");
 const presetList = document.querySelector("#preset-list");
 const configStatus = document.querySelector("#config-status");
 const cameraStatus = document.querySelector("#camera-status");
+const cameraSpeedHud = document.querySelector("#camera-speed-hud");
+const cameraSpeedValue = document.querySelector("#speed-value");
+let cameraHudLayoutKey = "";
+let cameraResetNoticeUntil = 0;
+let cameraResetNoticeTimer = null;
+const presetHeader = document.querySelector("#preset-header");
 const demoPresetStatus = document.querySelector("#demo-preset-status");
 const interactionCrosshair = document.querySelector("#interaction-crosshair");
 const stopDemoButton = document.querySelector("#stop-demo");
@@ -96,21 +115,72 @@ const subgroupIdAvailable =
 if (subgroupFeatureAvailable) {
   optionalFeatures.push("subgroups");
 }
+const DEEP_REFINEMENT_STORAGE_BUFFERS = 10;
+const deepRefinementSupported =
+  adapter.limits.maxStorageBuffersPerShaderStage >=
+  DEEP_REFINEMENT_STORAGE_BUFFERS;
+const requiredLimits = {
+  maxStorageBufferBindingSize:
+    adapter.limits.maxStorageBufferBindingSize,
+  maxBufferSize: adapter.limits.maxBufferSize,
+};
+if (deepRefinementSupported) {
+  requiredLimits.maxStorageBuffersPerShaderStage =
+    DEEP_REFINEMENT_STORAGE_BUFFERS;
+}
 const device = await adapter.requestDevice({
   requiredFeatures: optionalFeatures,
-  requiredLimits: {
-    maxStorageBufferBindingSize:
-      adapter.limits.maxStorageBufferBindingSize,
-    maxBufferSize: adapter.limits.maxBufferSize,
-  },
+  requiredLimits,
 });
 device.lost.then((info) => fail("WebGPU device lost: " + (info.message || info.reason)));
+let firstGpuError = null;
+function reportGpuError(stage, error) {
+  const message = error?.message || String(error || "unknown WebGPU error");
+  const cascading = /invalid commandbuffer|queue.*submit|previous error/i.test(message);
+  const previousCascade = firstGpuError &&
+    /invalid commandbuffer|queue.*submit|previous error/i.test(firstGpuError.message);
+  // Preserve the *earliest causal* error instead of overwriting it with the
+  // inevitable Queue.Submit invalid-command-buffer cascade.
+  if (!firstGpuError || (previousCascade && !cascading)) {
+    firstGpuError = { stage, message };
+    errorPanel.style.display = "grid";
+    errorPanel.textContent = "WebGPU first validation error (" + stage + "): " + message;
+  }
+  console.error("Fox WebGPU error [" + stage + "]:", message);
+}
 device.addEventListener("uncapturederror", (event) => {
-  const message = event.error?.message || String(event.error || "unknown WebGPU error");
-  console.error("Fox WebGPU validation error:", message);
-  errorPanel.style.display = "grid";
-  errorPanel.textContent = "WebGPU validation error: " + message;
+  reportGpuError("uncaptured GPU error", event.error);
 });
+
+function xyzSourceBytes(dimension) {
+  return (dimension ** 3 + 1 + 4096) * 4;
+}
+const xyzCaptureResolutionChoices = XYZ_CAPTURE_RESOLUTIONS
+  .filter((dimension) => {
+    const bytes = xyzSourceBytes(dimension);
+    return (
+      bytes <= device.limits.maxStorageBufferBindingSize &&
+      bytes <= device.limits.maxBufferSize
+    );
+  })
+  .map((dimension) => ({
+    value: dimension,
+    label:
+      dimension + "^3 - " +
+      Math.round(xyzSourceBytes(dimension) / (1024 * 1024)) +
+      " MiB source",
+  }));
+if (!xyzCaptureResolutionChoices.some(
+  (choice) => choice.value === XYZ_CAPTURE_DIM
+)) {
+  fail(
+    "Camera TSDF source " + XYZ_CAPTURE_DIM + "^3 requires " +
+    Math.round(xyzSourceBytes(XYZ_CAPTURE_DIM) / (1024 * 1024)) +
+    " MiB storage binding; this adapter supports " +
+    Math.round(device.limits.maxStorageBufferBindingSize / (1024 * 1024)) +
+    " MiB."
+  );
+}
 
 const context = canvas.getContext("webgpu");
 const canvasFormat = navigator.gpu.getPreferredCanvasFormat();
@@ -129,9 +199,14 @@ const [
   refineSelectWGSL,
   refineSelectSubgroupWGSL,
 ] = await Promise.all([
-  fetch("./src/shaders/field.wgsl?v=20261013-83").then((r) => {
+  fetch("./src/shaders/field.wgsl?v=20261015-98").then((r) => {
     if (!r.ok) throw new Error("field.wgsl: " + r.status);
-    return r.text();
+    return r.text().then(code => code
+      .replace("const SPLAT_VOXEL_DIM: u32 = 128u;",
+        `const SPLAT_VOXEL_DIM: u32 = ${GAUSSIAN_ENCODING_DIM}u;`)
+      .replace("const XYZ_VOXEL_DIM: u32 = 128u;",
+        `const XYZ_VOXEL_DIM: u32 = ${XYZ_CAPTURE_DIM}u;`)
+    );
   }),
   fetch("./src/shaders/present.wgsl?v=20261011-47").then((r) => {
     if (!r.ok) throw new Error("present.wgsl: " + r.status);
@@ -149,7 +224,7 @@ const [
     if (!r.ok) throw new Error("fluid-render.wgsl: " + r.status);
     return r.text();
   }),
-  fetch("./src/shaders/refine-select.wgsl?v=20261011-47").then((r) => {
+  fetch("./src/shaders/refine-select.wgsl?v=20261015-48").then((r) => {
     if (!r.ok) throw new Error("refine-select.wgsl: " + r.status);
     return r.text();
   }),
@@ -236,6 +311,23 @@ const splatSystem = await createGaussianSplatSystem(
   device,
   navigationSystem.stateBuffer
 );
+let xyzStartupError = "";
+const xyzOccupancy = await createXYZOccupancyEncoder(
+  device,
+  XYZ_CAPTURE_DIM,
+  splatSystem.voxelBuffer,
+  GAUSSIAN_ENCODING_DIM
+).catch(error => {
+  xyzStartupError = error.message;
+  console.warn("Fox XYZ capture unavailable (SDF encoder unaffected)", error);
+  return {
+    request() {}, clear() { return false; }, encode() { return false; },
+    encodeMerge() { return false; },
+    async poll() { return null; }, setPositionView() {},
+    get pending() { return false; },
+    get hasPositionView() { return false; },
+  };
+});
 const voxelSystem = await createVoxelSystem(
   device,
   fieldModule,
@@ -250,6 +342,9 @@ const voxelSystem = await createVoxelSystem(
       subgroupIdAvailable &&
       !!refineSelectSubgroupModule,
     splatVoxelSourceBuffer: splatSystem.voxelBuffer,
+    xyzSurfaceBuffer: xyzOccupancy.xyzSurfaceBuffer,
+    xyzDimension: XYZ_CAPTURE_DIM,
+    deepRefinementSupported,
   }
 );
 device.pushErrorScope("validation");
@@ -291,7 +386,7 @@ const fluidResolutionChoices = FLUID_RESOLUTION_CANDIDATES
   })
   .map((dimension) => {
     const approximateMiB = Math.round(
-      dimension ** 3 * 76 / (1024 * 1024)
+      dimension ** 3 * 108 / (1024 * 1024)
     );
     return {
       value: dimension,
@@ -424,11 +519,19 @@ const presentPipeline = device.createRenderPipeline({
   primitive: { topology: "triangle-list" },
 });
 
+const sceneGuides = createGpuSceneGuides(
+  device, configBuffer, navigationSystem.stateBuffer
+);
+
 // GPU execution is data-driven from the beginning. New Fox systems append
 // descriptors here instead of adding bespoke top-level renderer control flow.
 let voxelEncodedThisFrame = false;
 let splatVoxelizedThisFrame = false;
 let splatVoxelStagePending = false;
+let xyzMerged = false;
+let xyzMergePending = false;
+let xyzDiscardCapture = false;
+let xyzPublishedBrickCount = -1;
 
 const systems = [
   {
@@ -456,14 +559,27 @@ const systems = [
     enabled: () =>
       encodingSourceSelected() &&
       voxelSystem.rebuildRequested &&
+      !xyzMergePending &&
       !splatVoxelizedThisFrame &&
       (
         !cpuInput.splatVoxelizeEnabled ||
-        splatVoxelStagePending
+        splatVoxelStagePending ||
+        xyzMerged
       ),
     encode: (encoder) => {
       if (voxelSystem.encodeRebuild(encoder)) {
         voxelEncodedThisFrame = true;
+        if (xyzMerged) {
+          xyzPublishedBrickCount = -1;
+          // Report the GPU pipeline actually selected for this rebuild,
+          // not what the UI toggles happen to say after the encode.
+          cpuInput.xyzVoxelInputStatus = voxelSystem.lastBuildSource;
+        }
+        if (xyzMerged && cpuInput.xyzBrickStatus === "building") {
+          cpuInput.xyzStatus = "Encoded; checking residency";
+          refreshControls();
+        }
+        fluidSystem.invalidateObstacles();
         splatVoxelStagePending = false;
       }
     },
@@ -516,6 +632,12 @@ const systems = [
       Math.ceil(height / 8),
       1,
     ],
+  },
+  {
+    name: "scene-guides",
+    kind: "custom",
+    enabled: () => cpuInput.sceneCubeEnabled || cpuInput.sceneGridEnabled,
+    encode: (encoder) => sceneGuides.encode(encoder, fieldView, cpuInput),
   },
   {
     name: "splat-render",
@@ -590,7 +712,17 @@ const cpuInput = {
   diagnosticReverseEnabled: false,
   telemetryUiEnabled: true,
   cameraStatusEnabled: false,
+  cameraSpeedHudEnabled: false,
+  presetsPanelEnabled: false,
+  presetsPanelPosition: [430, 90],
+  sceneCubeEnabled: false,
+  sceneCubeColor: [0.65, 0.8, 1],
+  sceneGridEnabled: false,
+  sceneGridColor: [0.6, 0.65, 0.7],
+  sceneGridResolution: 16,
+  sceneGridFade: 0.5,
   cameraOrbitEnabled: false,
+  cameraLockedEnabled: true,
   demoModeEnabled: false,
   demoModeOnReload: false,
   demoDurationSeconds: DEMO_DURATION_SECONDS,
@@ -604,10 +736,11 @@ const cpuInput = {
   voxelCellWireframeEnabled: false,
   voxelCellSurfaceBand: 0,
   voxelTraversalMode: 0,
-  voxelRefinementEnabled: false,
+  voxelRefinementEnabled: true,
   voxelRefinementThreshold: 0.15,
-  voxelRefinementBudget: 8192,
-  voxelGrandchildBudget: 0,
+  voxelRefinementBudget: 32768,
+  voxelGrandchildBudget: 8192,
+  voxelMinimumSurfaceDepth: 2,
   voxelRefinementDepth: 2,
   voxelRefinedParentWireframeEnabled: false,
   voxelChildBrickWireframeEnabled: false,
@@ -623,6 +756,24 @@ const cpuInput = {
   fieldVoxelizeEnabled: false,
   splatEnabled: false,
   splatVoxelizeEnabled: false,
+  // Legacy occupancy/readback threshold remains separate from the new
+  // per-Gaussian surface cutoff. Old saved values as low as 0.01 must not
+  // suddenly become "surface" thresholds after the v139 semantic change.
+  xyzCoverageThreshold: 0.01,
+  xyzSurfaceAlphaThreshold: 0.18,
+  xyzTsdfTruncationCells: 3,
+  xyzCaptureResolution: XYZ_CAPTURE_DIM,
+  xyzStatus: xyzStartupError ? "XYZ unavailable: " + xyzStartupError : "Ready: capture current view",
+  xyzCapturedCount: "0",
+  xyzCoveredCount: "0",
+  xyzBrickStatus: "not encoded",
+  xyzAllocatedPages: "not measured",
+  xyzAllocationAudit: "not measured",
+  xyzKernelAudit: "not measured",
+  xyzSourcePages: "not scanned",
+  xyzCompositePages: "not scanned",
+  xyzPageBounds: "not scanned",
+  xyzVoxelInputStatus: "not encoded",
   splatDepthOcclusionEnabled: true,
   splatCullToEncodingEnabled: true,
   splatSourceUrl: "https://lumalabs.ai/capture/73a71b51-0851-4a8f-90e4-6bf619a942c7",
@@ -631,6 +782,7 @@ const cpuInput = {
   splatSortHz: 30,
   splatNearFadeDistance: 0.05,
   splatVoxelIsoAlpha: 0.2,
+  splatEncodingResolution: GAUSSIAN_ENCODING_DIM,
   splatTranslation: [0, 0, 0],
   splatRotation: [0, 0, 0],
   splatScale: 0.1,
@@ -679,6 +831,7 @@ const cpuInput = {
   fluidVoxelCollision: true,
   fluidWrapBounds: false,
   fluidLaminarEnabled: false,
+  fluidMultigridEnabled: false,
   fluidPressureIterations: 16,
   fluidAcousticSubsteps: 4,
   fluidDtScale: 1,
@@ -787,6 +940,10 @@ const CONFIG_GROUPS = [
       field("orbit camera", "cameraOrbitEnabled", null, {
         cpuOnly: true, boolean: true,
       }),
+      field("camera locked", "cameraLockedEnabled", null, {
+        cpuOnly: true, boolean: true,
+      }),
+      actionField("reset camera", "resetCamera", "Reset to origin"),
     ],
   },
   {
@@ -1358,6 +1515,13 @@ const CONFIG_GROUPS = [
         ]),
       ]),
       subgroup("gaussian splat", [
+        field("source grid (restart)", "splatEncodingResolution", null, {
+          cpuOnly: true, integer: true, choices: [
+            { value: 128, label: "128³ · 16 MiB" },
+            { value: 256, label: "256³ · 128 MiB" },
+          ],
+        }),
+        actionField("apply grid size", "restartEncoding", "Restart — reload local files"),
         field("source url", "splatSourceUrl", null, {
           cpuOnly: true, text: true,
         }),
@@ -1520,6 +1684,7 @@ const CONFIG_GROUPS = [
           }),
         ]),
         subgroup("fluid", [
+          field("multigrid pressure", "fluidMultigridEnabled", null, { cpuOnly: true, boolean: true }),
           field("pressure iterations", "fluidPressureIterations", null, {
             cpuOnly: true, min: 1, max: 32, step: 1, integer: true,
           }),
@@ -1616,6 +1781,37 @@ const CONFIG_GROUPS = [
   {
     name: "encoder",
     fields: [
+      subgroup("camera TSDF capture", [
+        field("source grid (restart)", "xyzCaptureResolution", null, {
+          cpuOnly: true,
+          integer: true,
+          choices: xyzCaptureResolutionChoices,
+        }),
+        actionField(
+          "apply source grid",
+          "restartXYZEncoding",
+          "Restart - preserve controls"
+        ),
+        actionField("capture current view", "captureXYZ", "Capture camera TSDF"),
+        actionField("clear TSDF", "clearXYZ", "Clear camera TSDF"),
+        field("surface alpha threshold", "xyzSurfaceAlphaThreshold", null, {
+          cpuOnly: true, min: 0.05, max: 0.95, step: 0.01,
+        }),
+        field("TSDF truncation (cells)", "xyzTsdfTruncationCells", null, {
+          cpuOnly: true, min: 1, max: 8, step: 0.25,
+        }),
+        field("status", "xyzStatus", null, {cpuOnly:true, text:true, readOnly:true}),
+        field("captured surface cells", "xyzCapturedCount", null, {cpuOnly:true, text:true, readOnly:true}),
+        field("covered pixels", "xyzCoveredCount", null, {cpuOnly:true, text:true, readOnly:true}),
+        field("resident bricks", "xyzBrickStatus", null, {cpuOnly:true, text:true, readOnly:true}),
+        field("allocated pages", "xyzAllocatedPages", null, {cpuOnly:true, text:true, readOnly:true}),
+        field("allocation audit", "xyzAllocationAudit", null, {cpuOnly:true, text:true, readOnly:true}),
+        field("XYZ kernel dispatch", "xyzKernelAudit", null, {cpuOnly:true, text:true, readOnly:true}),
+        field("XYZ source pages", "xyzSourcePages", null, {cpuOnly:true, text:true, readOnly:true}),
+        field("conventional pages", "xyzCompositePages", null, {cpuOnly:true, text:true, readOnly:true}),
+        field("XYZ page bounds", "xyzPageBounds", null, {cpuOnly:true, text:true, readOnly:true}),
+        field("brick sample source", "xyzVoxelInputStatus", null, {cpuOnly:true, text:true, readOnly:true}),
+      ]),
       subgroup("adaptive subdivision", [
         field("enable child bricks", "voxelRefinementEnabled", null, {
           cpuOnly: true, boolean: true,
@@ -1624,10 +1820,22 @@ const CONFIG_GROUPS = [
           cpuOnly: true, min: 0, max: 16, step: 0.05,
         }),
         field("child brick budget", "voxelRefinementBudget", null, {
-          cpuOnly: true, min: 0, max: 8192, step: 1, integer: true,
+          cpuOnly: true, min: 0, max: 32768, step: 1, integer: true,
         }),
         field("deep brick budget (per level)", "voxelGrandchildBudget", null, {
           cpuOnly: true, min: 0, max: 8192, step: 1, integer: true,
+        }),
+        field("minimum surface detail", "voxelMinimumSurfaceDepth", null, {
+          cpuOnly: true,
+          integer: true,
+          choices: [
+            { value: 0, label: "error driven only" },
+            { value: 1, label: "L1 (~256 class)" },
+            { value: 2, label: "L2 (~512 class)" },
+            { value: 3, label: "L3 (~1024 class)" },
+            { value: 4, label: "L4 (~2048 class)" },
+            { value: 5, label: "L5 (~4096 class)" },
+          ],
         }),
         field("max adaptive depth", "voxelRefinementDepth", null, {
           cpuOnly: true, min: 1, max: 5, step: 1, integer: true,
@@ -1664,6 +1872,16 @@ const CONFIG_GROUPS = [
       field("camera status", "cameraStatusEnabled", null, {
         cpuOnly: true, boolean: true,
       }),
+      field("camera speed HUD", "cameraSpeedHudEnabled", null, {cpuOnly:true,boolean:true}),
+      field("presets panel", "presetsPanelEnabled", null, {cpuOnly:true,boolean:true}),
+      subgroup("scene", [
+        field("bounding cube", "sceneCubeEnabled", null, {cpuOnly:true,boolean:true}),
+        field("cube color", "sceneCubeColor", null, {cpuOnly:true,color:true}),
+        field("XZ grid", "sceneGridEnabled", null, {cpuOnly:true,boolean:true}),
+        field("grid color", "sceneGridColor", null, {cpuOnly:true,color:true}),
+        field("grid resolution", "sceneGridResolution", null, {cpuOnly:true,min:1,max:128,step:1}),
+        field("grid fade", "sceneGridFade", null, {cpuOnly:true,min:0.01,max:3,step:0.01}),
+      ]),
     ],
   },
   {
@@ -2280,7 +2498,8 @@ splatFilePicker.addEventListener("change", () => {
 function encodingSourceSelected() {
   return (
     cpuInput.fieldVoxelizeEnabled ||
-    cpuInput.splatVoxelizeEnabled
+    cpuInput.splatVoxelizeEnabled ||
+    xyzMerged
   );
 }
 
@@ -2293,16 +2512,105 @@ function requestEncodingBlit() {
 }
 
 function clearEncoding() {
+  xyzDiscardCapture = true;
+  xyzMergePending = false;
+  xyzMerged = false;
+  cpuInput.xyzVoxelInputStatus = "cleared";
+  // Clear is a terminal operation, not a request to restore the old source.
+  // A stale restore can leave splatVoxelStagePending set and consume the
+  // NEXT user's first Encode click without updating its source data.
+  xyzOccupancy.clear();
+  splatSystem.requestVoxelize();
   cpuInput.fieldVoxelizeEnabled = false;
   cpuInput.splatVoxelizeEnabled = false;
   splatSystem.setVoxelizeEnabled(false, false);
   splatVoxelStagePending = false;
   splatVoxelizedThisFrame = false;
   voxelSystem.clearEncoding();
+  fluidSystem.invalidateObstacles();
   refreshControls();
 }
 
 function runControlAction(action) {
+  if (action === "resetCamera") {
+    resetCameraPosition();
+    refreshControls();
+    return;
+  }
+  if (action === "captureXYZ") {
+    if (xyzStartupError || splatSystem.xyzCaptureError) {
+      cpuInput.xyzStatus = "XYZ unavailable: " + (xyzStartupError || splatSystem.xyzCaptureError);
+    } else if (!splatSystem.count) {
+      cpuInput.xyzStatus = "Load a Gaussian splat first";
+    } else if (xyzOccupancy.pending || xyzMergePending) {
+      cpuInput.xyzStatus = "XYZ capture busy or publishing";
+    } else {
+      xyzDiscardCapture = false;
+      splatSystem.requestXYZCapture();
+      xyzOccupancy.request();
+      cpuInput.xyzStatus = "Capturing current view...";
+      cpuInput.xyzBrickStatus = "waiting for capture";
+      cpuInput.xyzSourcePages = "waiting";
+      cpuInput.xyzCompositePages = "waiting";
+      cpuInput.xyzPageBounds = "waiting";
+      cpuInput.xyzVoxelInputStatus = "capture pending";
+      cpuInput.xyzKernelAudit = "capture pending";
+    }
+    refreshControls();
+    return;
+  }
+  if (action === "clearXYZ") {
+    const cleared = xyzOccupancy.clear();
+    if (cleared) {
+      xyzDiscardCapture = true;
+      xyzMergePending = false;
+      if (xyzMerged) {
+        xyzMerged = false;
+        if (cpuInput.fieldVoxelizeEnabled || cpuInput.splatVoxelizeEnabled) {
+          voxelSystem.requestRebuild();
+        } else {
+          voxelSystem.clearEncoding();
+        }
+        fluidSystem.invalidateObstacles();
+      }
+    }
+    cpuInput.xyzStatus = cleared ? "XYZ cleared" : "Capture busy";
+    if (cleared) {
+      cpuInput.xyzCapturedCount = "0";
+      cpuInput.xyzCoveredCount = "0";
+      cpuInput.xyzBrickStatus = "cleared";
+      cpuInput.xyzSourcePages = "cleared";
+      cpuInput.xyzCompositePages = "cleared";
+      cpuInput.xyzPageBounds = "cleared";
+      cpuInput.xyzVoxelInputStatus = "cleared";
+      cpuInput.xyzKernelAudit = "cleared";
+    }
+    refreshControls();
+    return;
+  }
+  if (action === "restartXYZEncoding") {
+    if (cpuInput.xyzCaptureResolution === XYZ_CAPTURE_DIM) return;
+    const snapshot = configSnapshot();
+    sessionStorage.setItem("fox.encodingRestart", JSON.stringify(snapshot));
+    const target = new URL(location.href);
+    target.searchParams.set(
+      "xyz",
+      String(cpuInput.xyzCaptureResolution)
+    );
+    location.assign(target.href);
+    return;
+  }
+  if (action === "restartEncoding") {
+    if (cpuInput.splatEncodingResolution === GAUSSIAN_ENCODING_DIM) return;
+    const snapshot = configSnapshot();
+    // A one-shot restart snapshot preserves unsaved controls without replacing
+    // the user's explicit Save. Local File objects cannot survive navigation.
+    sessionStorage.setItem("fox.encodingRestart", JSON.stringify(snapshot));
+    const target = new URL(location.href);
+    target.searchParams.set("encoding", String(cpuInput.splatEncodingResolution));
+    location.assign(target.href);
+    return;
+  }
   if (action === "loadSplatUrl") {
     void loadSplatUrlFromControls();
     return;
@@ -2561,18 +2869,41 @@ function setSpecValue(spec, next) {
     if (spec.key === "telemetryUiEnabled") {
       hud.style.display = next ? "" : "none";
     }
-    if (spec.key === "cameraStatusEnabled") {
+    if (spec.key === "cameraStatusEnabled" || spec.key === "cameraSpeedHudEnabled") {
       refreshCameraStatus();
     }
+    if (spec.key === "presetsPanelEnabled") {
+      presetModal.hidden = !next;
+      if (next) renderPresetList();
+    }
     if (spec.key === "cameraOrbitEnabled") {
-      setOrbitMode(next, { requestPointerLock: next });
+      setOrbitMode(next, { requestPointerLock: true });
       refreshCameraStatus();
+    }
+    if (spec.key === "cameraLockedEnabled") {
+      setCameraLocked(next);
     }
     if (spec.key === "kernelsUiEnabled") {
       kernelHud.hidden = !next;
     }
     if (spec.key === "adaptiveFpsEnabled") {
       adaptiveRenderScale = null;
+    }
+    if (spec.key === "voxelMinimumSurfaceDepth") {
+      const minimumDepth = Math.min(Math.max(Math.round(next), 0), 5);
+      cpuInput.voxelMinimumSurfaceDepth = minimumDepth;
+      if (minimumDepth > 0) {
+        cpuInput.voxelRefinementEnabled = true;
+        cpuInput.voxelRefinementDepth = Math.max(
+          cpuInput.voxelRefinementDepth,
+          minimumDepth
+        );
+        if (minimumDepth >= 2 && cpuInput.voxelGrandchildBudget === 0) {
+          cpuInput.voxelGrandchildBudget = 8192;
+        }
+      }
+      voxelSystem.requestRebuild();
+      refreshControls();
     }
     if (
       spec.key === "uiFontSize" ||
@@ -2999,6 +3330,14 @@ function buildControls() {
 }
 
 function refreshControls() {
+  const position = cpuInput.presetsPanelPosition;
+  const maxX = Math.max(8, innerWidth - Math.min(420, innerWidth - 24) - 8);
+  presetModal.style.left = Math.max(8, Math.min(maxX, position[0])) + "px";
+  presetModal.style.top = Math.max(8, Math.min(innerHeight - 40, position[1])) + "px";
+  if (presetModal.hidden === cpuInput.presetsPanelEnabled) {
+    presetModal.hidden = !cpuInput.presetsPanelEnabled;
+    if (cpuInput.presetsPanelEnabled) renderPresetList();
+  }
   for (const record of controlInputs) {
     const { spec, input, kind } = record;
     if (kind === "boolean") {
@@ -3351,6 +3690,7 @@ function configSnapshot() {
         refinementThreshold: cpuInput.voxelRefinementThreshold,
         refinementBudget: cpuInput.voxelRefinementBudget,
         grandchildBudget: cpuInput.voxelGrandchildBudget,
+        minimumSurfaceDepth: cpuInput.voxelMinimumSurfaceDepth,
         refinementDepth: cpuInput.voxelRefinementDepth,
         refinedParentWireframes: cpuInput.voxelRefinedParentWireframeEnabled,
         childBrickWireframes: cpuInput.voxelChildBrickWireframeEnabled,
@@ -3408,6 +3748,7 @@ function configSnapshot() {
         voxelCollision: cpuInput.fluidVoxelCollision,
         wrapBounds: cpuInput.fluidWrapBounds,
         laminarEnabled: cpuInput.fluidLaminarEnabled,
+        multigrid: cpuInput.fluidMultigridEnabled,
         pressureIterations: cpuInput.fluidPressureIterations,
         acousticSubsteps: cpuInput.fluidAcousticSubsteps,
         dtScale: cpuInput.fluidDtScale,
@@ -3467,6 +3808,16 @@ function configSnapshot() {
       },
       telemetryUi: cpuInput.telemetryUiEnabled,
       cameraStatus: cpuInput.cameraStatusEnabled,
+      cameraSpeedHud: cpuInput.cameraSpeedHudEnabled,
+      presetsPanel: cpuInput.presetsPanelEnabled,
+      presetsPanelPosition: [...cpuInput.presetsPanelPosition],
+      sceneGuides: Object.fromEntries(["sceneCubeEnabled","sceneCubeColor","sceneGridEnabled","sceneGridColor","sceneGridResolution","sceneGridFade"].map(key => [key, cpuInput[key]])),
+      xyzCapture: {
+        resolution: cpuInput.xyzCaptureResolution,
+        coverageThreshold: cpuInput.xyzCoverageThreshold,
+        surfaceAlphaThreshold: cpuInput.xyzSurfaceAlphaThreshold,
+        tsdfTruncationCells: cpuInput.xyzTsdfTruncationCells,
+      },
       kernelsUi: cpuInput.kernelsUiEnabled,
       demo: {
         onReload: cpuInput.demoModeOnReload,
@@ -4807,6 +5158,37 @@ function applyConfig(
   if (typeof cpu.telemetryUi === "boolean") {
     cpuInput.telemetryUiEnabled = cpu.telemetryUi;
   }
+  if (
+    Number.isFinite(cpu.xyzCapture?.resolution) &&
+    xyzCaptureResolutionChoices.some(
+      (choice) => choice.value === cpu.xyzCapture.resolution
+    )
+  ) {
+    cpuInput.xyzCaptureResolution = cpu.xyzCapture.resolution;
+  }
+  if (Number.isFinite(cpu.xyzCapture?.coverageThreshold)) {
+    cpuInput.xyzCoverageThreshold = Math.min(
+      Math.max(cpu.xyzCapture.coverageThreshold, 0.001), 1
+    );
+  }
+  if (Number.isFinite(cpu.xyzCapture?.surfaceAlphaThreshold)) {
+    cpuInput.xyzSurfaceAlphaThreshold = Math.min(
+      Math.max(cpu.xyzCapture.surfaceAlphaThreshold, 0.05), 0.95
+    );
+  }
+  if (Number.isFinite(cpu.xyzCapture?.tsdfTruncationCells)) {
+    cpuInput.xyzTsdfTruncationCells = Math.min(
+      Math.max(cpu.xyzCapture.tsdfTruncationCells, 1), 8
+    );
+  }
+  if (typeof cpu.cameraSpeedHud === "boolean") cpuInput.cameraSpeedHudEnabled = cpu.cameraSpeedHud;
+  if (typeof cpu.presetsPanel === "boolean") cpuInput.presetsPanelEnabled = cpu.presetsPanel;
+  if (Array.isArray(cpu.presetsPanelPosition) && cpu.presetsPanelPosition.length === 2 && cpu.presetsPanelPosition.every(Number.isFinite)) cpuInput.presetsPanelPosition = [...cpu.presetsPanelPosition];
+  const savedGuides = cpu.sceneGuides ?? {};
+  for (const key of ["sceneCubeEnabled","sceneGridEnabled","sceneCubeColor","sceneGridColor","sceneGridResolution","sceneGridFade"]) {
+    const value = savedGuides[key];
+    if (typeof value === "boolean" || Number.isFinite(value) || (Array.isArray(value) && value.length === 3 && value.every(Number.isFinite))) cpuInput[key] = value;
+  }
   if (typeof cpu.cameraStatus === "boolean") {
     cpuInput.cameraStatusEnabled = cpu.cameraStatus;
   }
@@ -4885,6 +5267,7 @@ function applyConfig(
 
   const fluid = cpu.fluid ?? {};
   const fluidBooleans = [
+    ["multigrid", "fluidMultigridEnabled"],
     ["simulate", "fluidSimEnabled"],
     ["render", "fluidRenderEnabled"],
     ["testRender", "fluidTestRenderEnabled"],
@@ -5126,9 +5509,34 @@ function applyConfig(
   if (Number.isFinite(voxel.cellSurfaceBand)) cpuInput.voxelCellSurfaceBand = Math.min(Math.max(voxel.cellSurfaceBand, 0), 4);
   if (Number.isFinite(voxel.traversalMode)) cpuInput.voxelTraversalMode = Math.min(Math.max(Math.round(voxel.traversalMode), 0), 2);
   if (Number.isFinite(voxel.refinementThreshold)) cpuInput.voxelRefinementThreshold = Math.min(Math.max(voxel.refinementThreshold, 0), 16);
-  if (Number.isFinite(voxel.refinementBudget)) cpuInput.voxelRefinementBudget = Math.min(Math.max(Math.round(voxel.refinementBudget), 0), 8192);
+  if (Number.isFinite(voxel.refinementBudget)) {
+    const savedBudget = Math.max(Math.round(voxel.refinementBudget), 0);
+    // 8192 was the old hard maximum. A saved value at that ceiling meant
+    // "as much L1 detail as possible", so preserve that intent under the
+    // expanded full-child pool.
+    cpuInput.voxelRefinementBudget =
+      savedBudget >= 8192 ? 32768 : Math.min(savedBudget, 32768);
+  }
   if (Number.isFinite(voxel.grandchildBudget)) cpuInput.voxelGrandchildBudget = Math.min(Math.max(Math.round(voxel.grandchildBudget), 0), 8192);
+  if (Number.isFinite(voxel.minimumSurfaceDepth)) {
+    cpuInput.voxelMinimumSurfaceDepth = Math.min(
+      Math.max(Math.round(voxel.minimumSurfaceDepth), 0), 5
+    );
+  }
   if (Number.isFinite(voxel.refinementDepth)) cpuInput.voxelRefinementDepth = Math.min(Math.max(Math.round(voxel.refinementDepth), 1), 5);
+  if (cpuInput.voxelMinimumSurfaceDepth > 0) {
+    cpuInput.voxelRefinementEnabled = true;
+    cpuInput.voxelRefinementDepth = Math.max(
+      cpuInput.voxelRefinementDepth,
+      cpuInput.voxelMinimumSurfaceDepth
+    );
+    if (
+      cpuInput.voxelMinimumSurfaceDepth >= 2 &&
+      cpuInput.voxelGrandchildBudget === 0
+    ) {
+      cpuInput.voxelGrandchildBudget = 8192;
+    }
+  }
   if (Array.isArray(voxel.tint)) {
     for (let i = 0; i < 3; i++) if (Number.isFinite(voxel.tint[i])) cpuInput.voxelWireframeTint[i] = Math.min(Math.max(voxel.tint[i], 0), 1);
   }
@@ -5451,12 +5859,14 @@ function renderPresetList() {
 }
 
 function openPresetModal() {
+  cpuInput.presetsPanelEnabled = true;
   renderPresetList();
   presetModal.hidden = false;
   presetCloseButton.focus();
 }
 
 function closePresetModal() {
+  cpuInput.presetsPanelEnabled = false;
   presetModal.hidden = true;
   presetsConfigButton.focus();
 }
@@ -5557,9 +5967,13 @@ function loadPreset(id, { recordHistory = true } = {}) {
     }
 
     if (recordHistory) recordConfigHistory("preset:" + id, false);
+    const keepPresetPanel = cpuInput.presetsPanelEnabled;
+    const keepPresetPosition = [...cpuInput.presetsPanelPosition];
     const migrated = applyConfig(preset.config, {
       consumeBlitOnLoad: true,
     });
+    cpuInput.presetsPanelEnabled = keepPresetPanel;
+    cpuInput.presetsPanelPosition = keepPresetPosition;
     const normalized = {
       ...configSnapshot(),
       savedAt: migrated.savedAt ?? preset.config.savedAt ?? new Date().toISOString(),
@@ -5571,7 +5985,7 @@ function loadPreset(id, { recordHistory = true } = {}) {
     localStorage.setItem(CONFIG_STORAGE_KEY, JSON.stringify(normalized));
 
     setConfigStatus('preset "' + preset.name + '" loaded');
-    closePresetModal();
+    renderPresetList();
     return true;
   } catch (error) {
     setConfigStatus("preset load failed");
@@ -5698,6 +6112,7 @@ function rebuildTargets() {
   fieldDepthView = fieldDepthTexture.createView();
 
   voxelSystem.createRenderBindGroup(fieldView, fieldDepthView);
+  sceneGuides.setDepthView(fieldDepthView);
   splatSystem.setFieldDepthView(fieldDepthView);
   particleSystem.setRenderSize(renderWidth, renderHeight);
   particleSystem.setFieldDepthView(fieldDepthView);
@@ -5766,7 +6181,15 @@ const travel = {
   hasTarget: false,
 };
 
-loadConfig({ silent: true });
+let encodingRestartSnapshot = null;
+try {
+  encodingRestartSnapshot = sessionStorage.getItem("fox.encodingRestart");
+  sessionStorage.removeItem("fox.encodingRestart");
+} catch { /* Saved configuration still works when session storage is unavailable. */ }
+if (encodingRestartSnapshot) {
+  try { applyConfig(JSON.parse(encodingRestartSnapshot)); }
+  catch (error) { console.warn("Encoding restart configuration failed", error); loadConfig({ silent: true }); }
+} else { loadConfig({ silent: true }); }
 if (cpuInput.demoModeOnReload) {
   cpuInput.demoModeEnabled = true;
 }
@@ -5785,6 +6208,8 @@ if (document.readyState === "complete") {
 
 refreshCameraStatus();
 document.addEventListener("pointerlockchange", () => {
+  cpuInput.cameraLockedEnabled = document.pointerLockElement !== canvas;
+  refreshControls();
   refreshCameraStatus();
   if (document.pointerLockElement !== canvas) {
     sculptPainting = false;
@@ -6019,6 +6444,7 @@ function stampSculpt(continuous = false) {
   }
   syncSculptState();
   voxelSystem.applySculptStroke();
+  fluidSystem.invalidateObstacles();
   if (!continuous) sculptLastPickAt = -Infinity;
   return true;
 }
@@ -6038,10 +6464,18 @@ function setOrbitMode(enabled, { requestPointerLock = false } = {}) {
   if (!orbitEnabled) {
     camera.mode = "free";
     camera.velocity.fill(0);
+    camera.orbitTarget = [0, 0, 0];
+    travel.mode = "idle";
+    travel.hasTarget = false;
+    // Do not release pointer lock: orbit -> free must stay free-look.
+    if (requestPointerLock && document.pointerLockElement !== canvas) {
+      canvas.requestPointerLock?.()?.catch?.(() => {});
+    }
     return;
   }
 
   travel.mode = "idle";
+  keys.clear();
   camera.mode = "orbit";
   camera.orbitTarget = travel.hasTarget ? [...travel.target] : encodingCenter();
 
@@ -6050,13 +6484,16 @@ function setOrbitMode(enabled, { requestPointerLock = false } = {}) {
     camera.orbitTarget[1] - state.cameraPosition[1],
     camera.orbitTarget[2] - state.cameraPosition[2],
   ];
+  const targetDistance = Math.hypot(...towardTarget);
   camera.orbitRadius = Math.max(
-    Math.hypot(...towardTarget),
-    Math.max(state.reserved[0] * 4, 1e-4)
+    targetDistance,
+    Math.max(state.reserved[0] * 4, 0.15)
   );
-  const direction = normalize3(towardTarget);
-  camera.yaw = Math.atan2(direction[0], direction[2]);
-  camera.pitch = Math.asin(Math.max(-1, Math.min(1, direction[1])));
+  if (targetDistance > 1e-5) {
+    const direction = normalize3(towardTarget);
+    camera.yaw = Math.atan2(direction[0], direction[2]);
+    camera.pitch = Math.asin(Math.max(-1, Math.min(1, direction[1])));
+  }
   camera.velocity.fill(0);
 
   if (
@@ -6084,6 +6521,28 @@ function cameraInteractionLocked() {
   );
 }
 
+function setCameraLocked(locked) {
+  if (camera.mode === "orbit") {
+    // Orbit may transition to free, never directly into locked.
+    setOrbitMode(false, { requestPointerLock: true });
+    cpuInput.cameraLockedEnabled = false;
+    refreshControls();
+    refreshCameraStatus();
+    return;
+  }
+  if (locked) {
+    document.exitPointerLock?.();
+  } else if (document.pointerLockElement !== canvas) {
+    canvas.requestPointerLock?.()?.catch?.((error) => {
+      console.warn("Fox camera free-look unavailable:", error);
+      cpuInput.cameraLockedEnabled = document.pointerLockElement !== canvas;
+      refreshControls();
+      refreshCameraStatus();
+    });
+  }
+  refreshCameraStatus();
+}
+
 function currentCameraMode() {
   if (travel.mode !== "idle") return "move to";
   if (camera.mode === "orbit") return "orbit";
@@ -6097,19 +6556,84 @@ function currentCameraActivity() {
   return cameraFreeLookActive() ? "camera free" : "camera locked";
 }
 
+function adjustCameraSpeed(direction) {
+  cpuInput.cameraSpeed = direction > 0 ? Math.min(cpuInput.cameraSpeed * 1.5, 100) : Math.max(cpuInput.cameraSpeed / 1.5, 0.00001);
+  refreshControls();
+  refreshCameraStatus();
+}
+document.querySelector("#speed-minus").addEventListener("click", () => adjustCameraSpeed(-1));
+document.querySelector("#speed-plus").addEventListener("click", () => adjustCameraSpeed(1));
+let presetPanelDrag = null;
+presetHeader.addEventListener("pointerdown", (event) => {
+  if (event.target.closest("button")) return;
+  const rect = presetModal.getBoundingClientRect();
+  presetPanelDrag = [event.clientX - rect.left, event.clientY - rect.top];
+  presetHeader.setPointerCapture(event.pointerId);
+});
+presetHeader.addEventListener("pointermove", (event) => {
+  if (!presetPanelDrag) return;
+  const maxX = Math.max(8, innerWidth - Math.min(420, innerWidth - 24) - 8);
+  cpuInput.presetsPanelPosition = [Math.max(8, Math.min(maxX, event.clientX - presetPanelDrag[0])), Math.max(8, Math.min(innerHeight - 40, event.clientY - presetPanelDrag[1]))];
+  presetModal.style.left = cpuInput.presetsPanelPosition[0] + "px";
+  presetModal.style.top = cpuInput.presetsPanelPosition[1] + "px";
+});
+presetHeader.addEventListener("pointerup", () => { presetPanelDrag = null; });
+presetHeader.addEventListener("pointercancel", () => { presetPanelDrag = null; });
 function formatInputSpeed() {
   return cpuInput.cameraSpeed < 0.01
     ? cpuInput.cameraSpeed.toExponential(2)
     : cpuInput.cameraSpeed.toFixed(3);
 }
 
+function resetCameraPosition() {
+  const position = [0, 0, -1];
+  // Positive Z points from the reset position to the world origin.
+  travel.mode = "idle";
+  travel.hasTarget = false;
+  camera.velocity.fill(0);
+  camera.yaw = 0;
+  camera.pitch = 0;
+  camera.orbitTarget = [0, 0, 0];
+  camera.orbitRadius = 1;
+  keys.clear();
+
+  state.cameraPosition[0] = position[0];
+  state.cameraPosition[1] = position[1];
+  state.cameraPosition[2] = position[2];
+  state.cameraForward = [0, 0, 1, 0];
+  state.cameraRight = [1, 0, 0, 0];
+  state.cameraUp = [0, 1, 0, 0];
+  navigationSystem.setPosition(position);
+
+  cameraResetNoticeUntil = performance.now() + 1400;
+  if (cameraResetNoticeTimer !== null) window.clearTimeout(cameraResetNoticeTimer);
+  cameraResetNoticeTimer = window.setTimeout(() => {
+    cameraResetNoticeTimer = null;
+    refreshCameraStatus();
+  }, 1450);
+  refreshCameraStatus();
+}
+
 function refreshCameraStatus() {
   const mode = currentCameraMode();
-  cameraStatus.hidden = !cpuInput.cameraStatusEnabled;
-  cameraStatus.textContent =
-    "CAMERA · " + mode.toUpperCase();
+  const resetNotice = performance.now() < cameraResetNoticeUntil;
+  const stateLabel = resetNotice
+    ? "CAMERA : RESET"
+    : "CAMERA " + String.fromCharCode(183) + " " + mode.toUpperCase();
+  const speedLabel = formatInputSpeed();
+  cameraStatus.hidden = !cpuInput.cameraStatusEnabled && !resetNotice;
+  cameraSpeedHud.hidden = !cpuInput.cameraSpeedHudEnabled;
+  if (cameraStatus.textContent !== stateLabel) cameraStatus.textContent = stateLabel;
+  if (cameraSpeedValue.textContent !== speedLabel) cameraSpeedValue.textContent = speedLabel;
+  const key = [stateLabel, cameraStatus.hidden, cameraSpeedHud.hidden, speedLabel, innerWidth].join("|");
+  if (cameraHudLayoutKey !== key && !cameraSpeedHud.hidden) {
+    const desired = cameraStatus.hidden ? innerWidth / 2 + 70 : cameraStatus.getBoundingClientRect().right + 8;
+    cameraSpeedHud.style.left = Math.max(8, Math.min(innerWidth - cameraSpeedHud.offsetWidth - 8, desired)) + "px";
+  }
+  cameraHudLayoutKey = key;
   interactionCrosshair.hidden = mode !== "locked";
 }
+window.addEventListener("resize", () => { cameraHudLayoutKey = ""; refreshCameraStatus(); });
 
 const fluidPointer = {
   x: 0,
@@ -6197,13 +6721,32 @@ document.addEventListener("pointermove", updateInteractionPointer, {
 });
 canvas.addEventListener("pointerenter", updateFluidPointer);
 canvas.addEventListener("pointermove", updateFluidPointer);
+canvas.addEventListener("pointermove", (event) => {
+  if (!orbitDragPointer || event.pointerId !== orbitDragPointer.id ||
+      document.pointerLockElement === canvas || camera.mode !== "orbit") return;
+  const dx = event.clientX - orbitDragPointer.x;
+  const dy = event.clientY - orbitDragPointer.y;
+  orbitDragPointer.x = event.clientX;
+  orbitDragPointer.y = event.clientY;
+  camera.yaw += (cpuInput.flipX ? 1 : -1) * dx * 0.002;
+  camera.pitch = Math.max(-1.54, Math.min(1.54,
+    camera.pitch + (cpuInput.flipY ? 1 : -1) * dy * 0.002));
+});
 canvas.addEventListener("pointerleave", () => {
   if (document.pointerLockElement !== canvas) {
     fluidPointer.down = false;
   }
 });
+let orbitDragPointer = null;
 canvas.addEventListener("pointerdown", (event) => {
   if (event.button !== 0) return;
+  if (camera.mode === "orbit" && document.pointerLockElement !== canvas) {
+    // Pointer-lock may be released by Escape; dragging must still orbit.
+    orbitDragPointer = {id: event.pointerId, x: event.clientX, y: event.clientY};
+    canvas.setPointerCapture?.(event.pointerId);
+    event.preventDefault();
+    return;
+  }
   updateInteractionPointer(event);
   if (
     cpuInput.sculptEnabled &&
@@ -6220,6 +6763,10 @@ canvas.addEventListener("pointerdown", (event) => {
   showFluidInjectionHold(event);
 });
 addEventListener("pointerup", (event) => {
+  if (orbitDragPointer && orbitDragPointer.id === event.pointerId) {
+    orbitDragPointer = null;
+    canvas.releasePointerCapture?.(event.pointerId);
+  }
   if (event.button === 0) {
     fluidPointer.down = false;
     sculptPainting = false;
@@ -6227,6 +6774,7 @@ addEventListener("pointerup", (event) => {
   }
 });
 addEventListener("blur", () => {
+  orbitDragPointer = null;
   fluidPointer.down = false;
   sculptPainting = false;
   releaseFluidInjectionHold();
@@ -6238,44 +6786,40 @@ addEventListener("keydown", (e) => {
   const editing =
     target instanceof HTMLElement &&
     (target.matches("input,select,textarea,button") || target.isContentEditable);
-  const textEditing =
-    target instanceof HTMLElement &&
-    (target.matches("input,select,textarea") || target.isContentEditable);
-
   if (!e.repeat && e.code === "KeyP" && !editing) {
     e.preventDefault();
     togglePause();
     return;
   }
 
-  if (e.code === "Space" && !textEditing) {
+  if (e.code === "Space" && !editing) {
     e.preventDefault();
-
-    // Space always returns ORBIT to the interaction-locked camera state.
-    // Otherwise it toggles the intended LOCKED <-> FREE pointer-lock states.
+    if (e.repeat) return;
     if (camera.mode === "orbit") {
-      setOrbitMode(false);
-      if (document.pointerLockElement === canvas) {
-        document.exitPointerLock?.();
-      }
-      refreshControls();
-      refreshCameraStatus();
-      return;
-    }
-
-    if (document.pointerLockElement === canvas) {
+      // Orbit always exits into free-look, not the interaction-locked mode.
+      setOrbitMode(false, { requestPointerLock: true });
+    } else if (document.pointerLockElement === canvas) {
       document.exitPointerLock?.();
     } else {
-      canvas.requestPointerLock?.();
+      canvas.requestPointerLock?.()?.catch?.(() => {});
     }
+    refreshControls();
+    refreshCameraStatus();
     return;
   }
   if (editing) return;
+  if (
+    !e.repeat &&
+    e.code === "KeyZ" &&
+    !e.metaKey && !e.ctrlKey && !e.altKey
+  ) {
+    e.preventDefault();
+    resetCameraPosition();
+    return;
+  }
   if (!e.repeat && e.code === "KeyO") {
     e.preventDefault();
-    setOrbitMode(camera.mode !== "orbit", {
-      requestPointerLock: camera.mode !== "orbit",
-    });
+    setOrbitMode(camera.mode !== "orbit", { requestPointerLock: true });
     refreshControls();
     refreshCameraStatus();
     return;
@@ -6293,13 +6837,11 @@ addEventListener("keydown", (e) => {
     return;
   }
   if (!e.repeat && e.code === "KeyC") {
-    cpuInput.cameraSpeed = Math.min(cpuInput.cameraSpeed * 1.5, 100);
-    refreshControls();
+    adjustCameraSpeed(1);
     return;
   }
   if (!e.repeat && e.code === "KeyX") {
-    cpuInput.cameraSpeed = Math.max(cpuInput.cameraSpeed / 1.5, 0.00001);
-    refreshControls();
+    adjustCameraSpeed(-1);
     return;
   }
   if (
@@ -6575,7 +7117,8 @@ function updateCamera(dt, suppressMovement = false) {
 
   if (camera.mode === "orbit" && !suppressMovement) {
     const boost = keys.has("ShiftLeft") || keys.has("ShiftRight") ? 4 : 1;
-    const orbitStep = Math.max(cpuInput.cameraSpeed * boost * dt, 1e-7);
+    // Orbit navigation is independent of free-camera movement speed.
+    const orbitStep = Math.max(camera.orbitRadius, 0.15) * 0.9 * boost * dt;
 
     if (keys.has("KeyW")) camera.orbitRadius -= orbitStep;
     if (keys.has("KeyS")) camera.orbitRadius += orbitStep;
@@ -6695,16 +7238,17 @@ function updateKernelHud(kernels) {
     (kernel.kind === "compute" ? "C" : "R") + "  " +
     kernel.label
   );
-  const text = "GPU KERNELS\n" + (lines.length ? lines.join("\n") : "idle");
+  const text = "GPU PASS TIMES\n" + gpuProfiler.summary + "\n\nGPU KERNELS\n" + (lines.length ? lines.join("\n") : "idle");
   if (text === lastKernelHudText) return;
   lastKernelHudText = text;
   kernelHud.textContent = text;
 }
 
+const gpuProfiler = createGpuProfiler(device);
 function encodeFrame() {
   voxelEncodedThisFrame = false;
   splatVoxelizedThisFrame = false;
-  const rawEncoder = device.createCommandEncoder({ label: "Fox Frame" });
+  const rawEncoder = gpuProfiler.wrap(device.createCommandEncoder({ label: "Fox Frame" }));
   const kernels = cpuInput.kernelsUiEnabled ? [] : null;
   const encoder = kernels
     ? trackedFrameEncoder(rawEncoder, kernels)
@@ -6746,7 +7290,87 @@ function encodeFrame() {
   }
 
   navigationSystem.encodeTelemetry(encoder, performance.now());
+  gpuProfiler.resolve(encoder);
   device.queue.submit([encoder.finish()]);
+  void gpuProfiler.poll();
+
+  // Publish after the ordinary frame, then rebuild sparse bricks NEXT frame.
+  // Keep this experimental conversion out of the validated Fox Frame command.
+  if (xyzMergePending && !splatVoxelizedThisFrame) {
+    device.pushErrorScope("validation");
+    try {
+      const mergeEncoder = device.createCommandEncoder({label: "Fox XYZ Encoded Merge"});
+      if (xyzOccupancy.encodeMerge(mergeEncoder)) {
+        device.queue.submit([mergeEncoder.finish()]);
+        xyzMergePending = false;
+        xyzMerged = true;
+        voxelSystem.requestRebuild();
+        cpuInput.voxelPreviewEnabled = true;
+        cpuInput.voxelSplitCompare = false;
+        cpuInput.xyzStatus = "Publishing to encoded bricks...";
+        cpuInput.xyzBrickStatus = "building";
+        cpuInput.xyzKernelAudit = "GPU dispatch pending";
+        cpuInput.xyzSourcePages = "auditing GPU source";
+        cpuInput.xyzCompositePages = "auditing GPU composition";
+        cpuInput.xyzPageBounds = "auditing";
+        fluidSystem.invalidateObstacles();
+        refreshControls();
+      }
+    } catch (error) {
+      reportGpuError("XYZ encoded merge", error);
+      xyzMergePending = false;
+      cpuInput.xyzStatus = "XYZ voxel merge failed: " + error.message;
+      refreshControls();
+    }
+    void device.popErrorScope().then(error => {
+      if (!error) return;
+      reportGpuError("XYZ encoded merge", error);
+      xyzMergePending = false;
+      xyzMerged = false;
+      cpuInput.xyzStatus = "XYZ voxel merge validation: " + error.message;
+      refreshControls();
+    }).catch(error => reportGpuError("XYZ encoded merge scope", error));
+  }
+
+  // Capture uses its own command buffer and validation scope. An invalid
+  // experimental XYZ pass must not poison the normal Fox Frame submission.
+  if (xyzOccupancy.pending && xyzOccupancy.hasPositionView &&
+      splatSystem.count > 0) {
+    device.pushErrorScope("validation");
+    let captureEncoded = false;
+    try {
+      const xyzEncoder = device.createCommandEncoder({ label: "Fox XYZ Capture" });
+      const rendered = splatSystem.encodeXYZCapture(xyzEncoder);
+      if (rendered) {
+        captureEncoded = xyzOccupancy.encode(xyzEncoder, {
+          width: splatSystem.xyzWidth,
+          height: splatSystem.xyzHeight,
+          boundsMin: voxelSystem.volumeMin,
+          boundsMax: voxelSystem.volumeMax,
+          // Surface alpha threshold now applies to the final composited
+          // Gaussian coverage, never to an individual splat.
+          coverageThreshold: cpuInput.xyzSurfaceAlphaThreshold,
+          truncationCells: cpuInput.xyzTsdfTruncationCells,
+          cameraPosition: state.cameraPosition,
+          cameraForward: state.cameraForward,
+          cameraRight: state.cameraRight,
+          cameraUp: state.cameraUp,
+          fovY: state.fovY,
+        });
+      }
+      if (captureEncoded) device.queue.submit([xyzEncoder.finish()]);
+    } catch (error) {
+      reportGpuError("XYZ capture encoder", error);
+      cpuInput.xyzStatus = "XYZ capture validation failed: " + error.message;
+      refreshControls();
+    }
+    void device.popErrorScope().then(error => {
+      if (!error) return;
+      reportGpuError("XYZ capture", error);
+      cpuInput.xyzStatus = "XYZ GPU validation: " + error.message;
+      refreshControls();
+    }).catch(error => reportGpuError("XYZ error scope", error));
+  }
   if (
     voxelEncodedThisFrame &&
     !cpuInput.encoderStreaming &&
@@ -6780,6 +7404,12 @@ function currentVoxelMode() {
 }
 
 function writeCurrentVoxelConfig() {
+  const xyzOnly = xyzMerged &&
+    !cpuInput.fieldVoxelizeEnabled &&
+    !cpuInput.splatVoxelizeEnabled;
+  // Camera TSDF and analytic SDF share exactly one refinement policy.
+  // TSDF source resolution is independent; adaptive detail is controlled only by
+  // the common adaptive-subdivision controls below.
   voxelSystem.writeConfig(
     currentVoxelMode(),
     cpuInput.voxelWireframeEnabled,
@@ -6796,9 +7426,11 @@ function writeCurrentVoxelConfig() {
     cpuInput.voxelAdaptiveCellWireframeEnabled,
     cpuInput.voxelAdaptiveWireframeXray,
     cpuInput.voxelRefinementDepth,
+    cpuInput.voxelMinimumSurfaceDepth,
     cpuInput.fieldVoxelizeEnabled,
     cpuInput.splatVoxelizeEnabled,
-    cpuInput.encoderStreaming || encodingSourceSelected()
+    cpuInput.encoderStreaming || encodingSourceSelected(),
+    xyzOnly
   );
 }
 
@@ -6836,6 +7468,7 @@ function syncVoxelSourceRevision() {
     cpuInput.splatSourceUrl,
   ].join("|"));
 }
+let lastObstacleSourceKey = "";
 function frame(now) {
   if (!rendering) {
     animationFrameId = 0;
@@ -6849,6 +7482,7 @@ function frame(now) {
 
   const travelIntent = updateTravel(dt);
   const movement = updateCamera(dt, travelIntent.active);
+
   updateInteractionCrosshair(now);
   updateSculptCursor(now);
   navigationSystem.writeIntent({
@@ -6865,6 +7499,9 @@ function frame(now) {
   state.resolution[1] = renderHeight;
   state.sourceControl[0] = cpuInput.fieldRenderEnabled ? 1 : 0;
   state.sourceControl[1] = cpuInput.fieldVoxelizeEnabled ? 1 : 0;
+  // Distinguish an explicitly selected Gaussian source from a published XYZ
+  // source: the latter keeps the shared source flag on independently.
+  state.sourceControl[3] = cpuInput.splatVoxelizeEnabled ? 1 : 0;
 
   syncVoxelSourceRevision();
   writeCurrentVoxelConfig();
@@ -6890,54 +7527,6 @@ function frame(now) {
 
   ensureFluidResolution();
 
-  particleSystem.updateFrame({
-    particleCount: cpuInput.particleCount,
-    initializationMode: cpuInput.particleInitializationMode,
-    simulate: cpuInput.particleSimEnabled,
-    render: cpuInput.particleRenderEnabled,
-    renderEdges:
-      cpuInput.particleRenderEnabled &&
-      cpuInput.particleEdgesEnabled,
-    edgeOpacity: cpuInput.particleEdgeOpacity,
-    receiveShadows: cpuInput.particleShadowsEnabled,
-    visualSmoothing: cpuInput.particleVisualSmoothing,
-    haze: cpuInput.particleHaze,
-    fluidInfluence: cpuInput.particleFluidInfluence,
-    fluidVisual: cpuInput.particleFluidVisual,
-    fluidUseA:
-      cpuInput.fluidSimEnabled
-        ? !fluidSystem.finalFluidA
-        : fluidSystem.finalFluidA,
-    implicitCollision: cpuInput.particleImplicitCollision,
-    voxelCollision: cpuInput.particleVoxelCollision,
-    rain: cpuInput.particleRainEnabled,
-    rainMinimumHeight: cpuInput.particleRainMinimumHeight,
-    rainStartingHeight: cpuInput.particleRainStartingHeight,
-    mouseInjection: cpuInput.particleMouseInjectionEnabled,
-    mouseDown: fluidPointer.down,
-    capsuleRadius: cpuInput.particleMouseCapsuleRadius,
-    capsuleRestitution: cpuInput.particleMouseCapsuleRestitution,
-    capsuleVelocity: cpuInput.particleMouseCapsuleVelocity,
-    cameraPosition: state.cameraPosition,
-    cameraForward: particleInjectionDirection,
-    dt,
-    gravity: cpuInput.particleGravity,
-    damping: cpuInput.particleDamping,
-    restitution: cpuInput.particleRestitution,
-    wallRestitution: cpuInput.particleWallRestitution,
-    surfaceAttraction: cpuInput.particleSurfaceAttraction,
-    radius: cpuInput.particleRadius,
-    neighborRadius: cpuInput.particleNeighborRadius,
-    renderMode: cpuInput.particleRenderMode,
-    boidsSeparation: cpuInput.particleBoidsSeparation,
-    boidsAlignment: cpuInput.particleBoidsAlignment,
-    boidsCohesion: cpuInput.particleBoidsCohesion,
-    time: state.time,
-    volumeMin: voxelSystem.volumeMin,
-    volumeMax: voxelSystem.volumeMax,
-    nearestNeighbors: cpuInput.particleNeighborCount,
-  });
-
   fluidSystem.updateFrame({
     simulate: cpuInput.fluidSimEnabled,
     render: cpuInput.fluidRenderEnabled,
@@ -6951,6 +7540,7 @@ function frame(now) {
     mouseDown: fluidPointer.down,
     mouseX: pointerLocked ? 0 : fluidPointer.x,
     mouseY: pointerLocked ? 0 : fluidPointer.y,
+    multigrid: cpuInput.fluidMultigridEnabled,
     pressureIterations: cpuInput.fluidPressureIterations,
     acousticSubsteps: cpuInput.fluidAcousticSubsteps,
     dt,
@@ -6993,6 +7583,53 @@ function frame(now) {
     volumeMax: voxelSystem.volumeMax,
   });
 
+  particleSystem.updateFrame({
+    particleCount: cpuInput.particleCount,
+    initializationMode: cpuInput.particleInitializationMode,
+    simulate: cpuInput.particleSimEnabled,
+    render: cpuInput.particleRenderEnabled,
+    renderEdges:
+      cpuInput.particleRenderEnabled &&
+      cpuInput.particleEdgesEnabled,
+    edgeOpacity: cpuInput.particleEdgeOpacity,
+    receiveShadows: cpuInput.particleShadowsEnabled,
+    visualSmoothing: cpuInput.particleVisualSmoothing,
+    haze: cpuInput.particleHaze,
+    fluidInfluence: cpuInput.particleFluidInfluence,
+    fluidVisual: cpuInput.particleFluidVisual,
+    fluidUseA: fluidSystem.finalFluidA,
+    implicitCollision: cpuInput.particleImplicitCollision,
+    voxelCollision: cpuInput.particleVoxelCollision,
+    rain: cpuInput.particleRainEnabled,
+    rainMinimumHeight: cpuInput.particleRainMinimumHeight,
+    rainStartingHeight: cpuInput.particleRainStartingHeight,
+    mouseInjection: cpuInput.particleMouseInjectionEnabled,
+    mouseDown: fluidPointer.down,
+    capsuleRadius: cpuInput.particleMouseCapsuleRadius,
+    capsuleRestitution: cpuInput.particleMouseCapsuleRestitution,
+    capsuleVelocity: cpuInput.particleMouseCapsuleVelocity,
+    cameraPosition: state.cameraPosition,
+    cameraForward: particleInjectionDirection,
+    dt,
+    gravity: cpuInput.particleGravity,
+    damping: cpuInput.particleDamping,
+    restitution: cpuInput.particleRestitution,
+    wallRestitution: cpuInput.particleWallRestitution,
+    surfaceAttraction: cpuInput.particleSurfaceAttraction,
+    radius: cpuInput.particleRadius,
+    neighborRadius: cpuInput.particleNeighborRadius,
+    renderMode: cpuInput.particleRenderMode,
+    boidsSeparation: cpuInput.particleBoidsSeparation,
+    boidsAlignment: cpuInput.particleBoidsAlignment,
+    boidsCohesion: cpuInput.particleBoidsCohesion,
+    time: state.time,
+    volumeMin: voxelSystem.volumeMin,
+    volumeMax: voxelSystem.volumeMax,
+    nearestNeighbors: cpuInput.particleNeighborCount,
+  });
+
+
+
   if (splatSystem.count > 0) {
     splatSystem.updateFrame({
       width: renderWidth,
@@ -7008,6 +7645,8 @@ function frame(now) {
       sortHz: cpuInput.splatSortHz,
       nearFadeDistance: cpuInput.splatNearFadeDistance,
       voxelIsoAlpha: cpuInput.splatVoxelIsoAlpha,
+      xyzCaptureThreshold: cpuInput.xyzSurfaceAlphaThreshold,
+      diagnosticPosition: cpuInput.diagnosticPositionEnabled,
       cameraPosition: state.cameraPosition,
       cameraRight: state.cameraRight,
       cameraUp: state.cameraUp,
@@ -7024,10 +7663,60 @@ function frame(now) {
       ? splatSystem.coverageView
       : null
   );
+  xyzOccupancy.setPositionView(splatSystem.xyzView);
 
   packEffectiveConfig();
   device.queue.writeBuffer(configBuffer, 0, packedConfig);
+  sceneGuides.update(cpuInput, voxelSystem.volumeMin, voxelSystem.volumeMax);
+  // Only the source-dependent prefix participates: camera and frame timing do not.
+  const obstacleSourceKey = JSON.stringify([state.implicitMap, state.fractalIterations, state.fractalRotationScale, state.fractalTranslationScale, state.fractalBIterations, state.fractalBRotationA, state.fractalBRotationB, state.fractalBRotationC, state.fractalBTranslationScale, state.asteroidIterations, state.asteroidRotationScale, state.asteroidPositionScale, state.asteroidFoldWeight, state.asteroidField, state.sceneTranslationScale, state.sceneRotation, state.field]);
+  if (obstacleSourceKey !== lastObstacleSourceKey || [...state.fractalRotationVelocity, ...state.sceneRotationVelocity].some(v => v !== 0)) {
+    fluidSystem.invalidateObstacles();
+    lastObstacleSourceKey = obstacleSourceKey;
+  }
   encodeFrame();
+  void xyzOccupancy.pollSourceAudit().then(result => {
+    if (!result || xyzDiscardCapture) return;
+    cpuInput.xyzSourcePages = result.xyzPages.toLocaleString() +
+      (result.xyzEnabled ? " pages (enabled)" : " pages (DISABLED)");
+    cpuInput.xyzCompositePages = result.conventionalPages.toLocaleString() +
+      (result.conventionalEnabled
+        ? " conventional pages (enabled)"
+        : " conventional pages (disabled)");
+    cpuInput.xyzPageBounds = result.xyzPageBounds
+      ? ["x", "y", "z"].map((axis, i) =>
+          axis + result.xyzPageBounds.min[i] + "-" +
+          result.xyzPageBounds.max[i]
+        ).join(" / ")
+      : "no captured pages";
+    if (!result.xyzEnabled || result.xyzPages === 0) {
+      cpuInput.xyzStatus = "TSDF source-page audit failed";
+    }
+    refreshControls();
+  }).catch(error => {
+    cpuInput.xyzSourcePages = "audit error: " + error.message;
+    refreshControls();
+  });
+  void xyzOccupancy.poll().then(result => {
+    if (!result || xyzDiscardCapture) return;
+    cpuInput.xyzCapturedCount = result.occupied.toLocaleString();
+    cpuInput.xyzCoveredCount = result.coveredPixels.toLocaleString();
+    cpuInput.xyzStatus = result.occupied > 0
+      ? "Captured view " + result.captureNumber
+      : "No XYZ points inside encoding volume";
+    cpuInput.xyzBrickStatus = result.occupied > 0 ? "queued" : "none";
+    if (result.occupied > 0) {
+      // A replacement capture overwrites only the independent TSDF source.
+      // Conventional analytic/Gaussian sources remain untouched.
+      xyzMergePending = true;
+      cpuInput.xyzStatus = "Captured; awaiting merge";
+    }
+    refreshControls();
+  }).catch(error => {
+    cpuInput.xyzStatus = "XYZ capture error: " + error.message;
+    console.error("Fox XYZ capture failed", error);
+    refreshControls();
+  });
   void navigationSystem.pollTelemetry((telemetry) => {
     state.cameraPosition[0] = telemetry.position[0];
     state.cameraPosition[1] = telemetry.position[1];
@@ -7036,6 +7725,48 @@ function frame(now) {
     navigationLastCollision = telemetry.collision;
   });
   void voxelSystem.pollStats();
+  if (xyzMerged && voxelSystem.hasEncoding &&
+      !voxelSystem.rebuildRequested &&
+      voxelSystem.statsCurrent &&
+      xyzPublishedBrickCount !== voxelSystem.brickCount) {
+    xyzPublishedBrickCount = voxelSystem.brickCount;
+    // Source pixels are not encoded geometry: report actual residency.
+    cpuInput.xyzBrickStatus = xyzPublishedBrickCount.toLocaleString() +
+      (xyzPublishedBrickCount === 0 ? " - none generated" : " resident");
+    cpuInput.xyzAllocatedPages = voxelSystem.allocatedPages.toLocaleString() +
+      " / 4,096 page-table entries";
+    cpuInput.xyzAllocationAudit =
+      voxelSystem.xyzMaskPages.toLocaleString() + " GPU mask / " +
+      voxelSystem.allocatedOutsideXYZ.toLocaleString() + " outside / " +
+      voxelSystem.unallocatedXYZ.toLocaleString() + " missed";
+    cpuInput.xyzKernelAudit =
+      voxelSystem.xyzKernelVisited.toLocaleString() + " tested / " +
+      voxelSystem.xyzKernelAccepted.toLocaleString() + " accepted / " +
+      voxelSystem.xyzKernelRejected.toLocaleString() + " rejected";
+    const xyzOnly = cpuInput.xyzVoxelInputStatus === "independent XYZ only";
+    const dispatchMismatch = xyzOnly &&
+      (voxelSystem.xyzKernelVisited !== 4096 ||
+       voxelSystem.xyzKernelAccepted !== voxelSystem.xyzMaskPages ||
+       voxelSystem.xyzKernelRejected !==
+         4096 - voxelSystem.xyzMaskPages);
+    const allocationMismatch = xyzOnly &&
+      (voxelSystem.allocatedOutsideXYZ > 0 ||
+       voxelSystem.unallocatedXYZ > 0 ||
+       voxelSystem.brickCount !== voxelSystem.allocatedPages);
+    if (dispatchMismatch || allocationMismatch) {
+      cpuInput.xyzStatus = dispatchMismatch
+        ? "XYZ kernel / source mismatch"
+        : "XYZ page allocation mismatch";
+      console.warn("Fox XYZ allocation audit:",
+        cpuInput.xyzKernelAudit, cpuInput.xyzAllocationAudit,
+        "bricks", voxelSystem.brickCount);
+    } else {
+      cpuInput.xyzStatus = xyzPublishedBrickCount > 0
+        ? "camera TSDF encoded"
+        : "camera TSDF captured; brick allocation empty";
+    }
+    refreshControls();
+  }
   void fluidSystem.pollStats();
   void voxelSystem.pollTraversalStats();
   void voxelSystem.pollTraversalTiming();
@@ -7049,7 +7780,7 @@ function frame(now) {
     refreshControls();
     refreshCameraStatus();
     hud.textContent =
-      "FOX / FIELD\n" +
+      "FOX / FIELD · Gaussian encoding " + GAUSSIAN_ENCODING_DIM + "³\n" +
       renderWidth + "x" + renderHeight + " -> " +
       canvas.width + "x" + canvas.height + "  " +
       fps.toFixed(1) + " fps  " + currentCameraActivity() +
@@ -7140,7 +7871,7 @@ function frame(now) {
           " data " + fluidSystem.fluidBufferLabel +
           " acoustic " + fluidSystem.acousticBufferLabel + " dye " + fluidSystem.maxDye.toFixed(3) + " speed " + fluidSystem.maxSpeed.toFixed(3) + " wave " + fluidSystem.maxAcoustic.toFixed(3) + "\n"
         : "") +
-      "double-click move-to / O orbit / R reset particles / space lock toggle\n" +
+      "double-click move-to / O orbit / Z reset camera / R reset particles / space lock toggle\n" +
       "WASDQE / C faster / X slower / shift fast";
   }
 

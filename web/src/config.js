@@ -36,7 +36,7 @@ export const CONFIG = Object.freeze({
   hazeColor:                   352,  // haze rgb, light-flare size w
   diagnostic:                  368,  // gradient multiplier, min, max, sky field multiplier
   fractalControl:              384,  // x fractal iterations, yzw reserved
-  sourceControl:               400,  // x render field, y voxelize field, z map id, w reserved
+  sourceControl:               400,  // x render field, y voxelize field, z map id, w explicit Gaussian encoding
   fractalBRotationA:           416,  // xyz branch A rotation, w scale
   fractalBRotationB:           432,  // xyz branch B rotation, w threshold
   fractalBRotationC:           448,  // xyz branch C rotation, w reserved
@@ -203,7 +203,8 @@ export function packConfig(state, target = new ArrayBuffer(CONFIG_BYTES)) {
   u32[(CONFIG.sourceControl >>> 2) + 1] = state.sourceControl?.[1] ? 1 : 0;
   u32[(CONFIG.sourceControl >>> 2) + 2] =
     Math.min(Math.max(Math.round(state.implicitMap ?? 3), 0), 5) >>> 0;
-  u32[(CONFIG.sourceControl >>> 2) + 3] = 0;
+  u32[(CONFIG.sourceControl >>> 2) + 3] =
+    state.sourceControl?.[3] ? 1 : 0;
   u32[CONFIG.fractalBControl >>> 2] =
     Math.min(Math.max(Math.round(state.fractalBIterations ?? 32), 1), 64) >>> 0;
   u32[(CONFIG.fractalBControl >>> 2) + 1] = 0;

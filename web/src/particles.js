@@ -71,8 +71,9 @@ export function createParticleSystem(
     size: PARTICLE_CELL_COUNT * 4,
     usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
   });
+  const cellOffsetBuffer = device.createBuffer({ label: "Particles / Cell Ranges", size: (PARTICLE_CELL_COUNT + 1024) * 4, usage: GPUBufferUsage.STORAGE });
   const nextBuffer = device.createBuffer({
-    label: "Particles / Linked Cell Next",
+    label: "Particles / Compact Cell Indices",
     size: PARTICLE_MAX_COUNT * 4,
     usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
   });
@@ -195,6 +196,7 @@ export function createParticleSystem(
       { binding: 37, resource: { buffer: cellHeadBuffer } },
       { binding: 38, resource: { buffer: nextBuffer } },
       { binding: 41, resource: { buffer: steeringBuffer } },
+      { binding: 58, resource: { buffer: cellOffsetBuffer } },
     ],
   });
 
@@ -205,7 +207,6 @@ export function createParticleSystem(
       { binding: 35, resource: { buffer: particleConfigBuffer } },
       { binding: 36, resource: { buffer: particleBuffer } },
       { binding: 37, resource: { buffer: cellHeadBuffer } },
-      { binding: 38, resource: { buffer: nextBuffer } },
     ],
   });
 
@@ -218,7 +219,20 @@ export function createParticleSystem(
       { binding: 37, resource: { buffer: cellHeadBuffer } },
       { binding: 38, resource: { buffer: nextBuffer } },
       { binding: 39, resource: { buffer: neighborBuffer } },
+      { binding: 58, resource: { buffer: cellOffsetBuffer } },
     ],
+  });
+
+  const localityResources = new Map([[35,particleConfigBuffer],[36,particleBuffer],[37,cellHeadBuffer],[38,nextBuffer],[58,cellOffsetBuffer]]);
+  const localityStages = [
+    ["particleScanCells", [37,58]],
+    ["particleScanGroups", [58]],
+    ["particleCombineCells", [37,58]],
+    ["particleScatterCells", [35,36,37,38]],
+  ].map(([entryPoint,bindings]) => {
+    const pipeline = device.createComputePipeline({ label: "Particles / " + entryPoint, layout: "auto", compute: { module: fieldModule, entryPoint } });
+    const bindGroup = device.createBindGroup({layout:pipeline.getBindGroupLayout(0),entries:bindings.map(binding=>({binding,resource:{buffer:localityResources.get(binding)}}))});
+    return { pipeline, bindGroup, entryPoint };
   });
 
   const renderResetPipeline = device.createComputePipeline({ label: "Particles / Render Position Reset", layout: "auto", compute: { module: fieldModule, entryPoint: "particleRenderResetMain" } });
@@ -588,6 +602,12 @@ export function createParticleSystem(
     build.setBindGroup(0, buildBindGroup);
     build.dispatchWorkgroups(workgroups);
     build.end();
+    for (const [index, stage] of localityStages.entries()) {
+      const pass = encoder.beginComputePass({ label: "Particles / " + stage.entryPoint });
+      pass.setPipeline(stage.pipeline); pass.setBindGroup(0, stage.bindGroup);
+      pass.dispatchWorkgroups(index === 1 ? 1 : index === 3 ? workgroups : PARTICLE_CELL_COUNT / 256);
+      pass.end();
+    }
   }
 
   function encodeNeighborGraph(encoder, workgroups) {
@@ -642,7 +662,7 @@ export function createParticleSystem(
 
     if (enabled) {
       if (flockingActive) {
-        // Boids uses the original linked-cell grid directly. It does not depend
+        // Boids uses the compact cell ranges directly. It does not depend
         // on the render/diagnostic nearest-neighbor graph.
         encodeCellGrid(
           encoder,

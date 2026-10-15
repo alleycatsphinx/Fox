@@ -32,6 +32,7 @@
       text-align:left; font-size:10px; line-height:1.25;
     }
     #controls {
+      z-index:20;
       position:fixed; left:12px; top:10px; width:min(380px, calc(100vw - 46px)); box-sizing:border-box; max-height:calc(100vh - 20px); overflow:auto; padding:8px 10px 10px;
       background:rgb(0 0 0 / .55); border:1px solid rgb(255 255 255 / .12);
       backdrop-filter:blur(6px); user-select:none;
@@ -146,8 +147,8 @@
     #precision-slider-panel input[type="range"] { width:100%; }
     #preset-modal[hidden] { display:none; }
     #preset-modal {
-      position:fixed; inset:0; z-index:90; display:grid; place-items:center;
-      padding:12px; box-sizing:border-box; background:rgb(0 0 0 / .5);
+      position:fixed; left:430px; top:90px; z-index:90; display:block;
+      padding:0; box-sizing:border-box; background:transparent;
       backdrop-filter:blur(5px);
     }
     #preset-dialog {
@@ -157,6 +158,11 @@
       border:1px solid rgb(255 255 255 / .18); border-radius:4px;
       color:#ddd; box-shadow:0 16px 48px rgb(0 0 0 / .45);
     }
+    #preset-header { cursor:move; touch-action:none; }
+    #camera-speed-hud { position:fixed; bottom:12px; left:calc(50% + 115px); z-index:19; display:flex; align-items:center; gap:8px; padding:4px; background:#111c; }
+    #camera-speed-hud[hidden] { display:none; }
+    #camera-speed-hud button {cursor:pointer;color:#eee;background:#333;border:1px solid #666;min-width:27px;min-height:25px;}
+    #camera-speed-hud span {font-variant-numeric:tabular-nums;min-width:52px;text-align:center;}
     #preset-header { display:flex; align-items:center; gap:8px; font-weight:700; letter-spacing:.08em; }
     #preset-header span { flex:1; }
     #preset-close, #save-preset, .preset-entry, .preset-delete {
@@ -247,6 +253,7 @@
 </head>
 <body>
   <canvas id="view"></canvas>
+  <div id="camera-speed-hud" hidden><button id="speed-minus">−</button><span id="speed-value"></span><button id="speed-plus">+</button></div>
   <div id="interaction-crosshair" hidden aria-hidden="true"></div>
   <div id="hud-stack"><div id="hud"></div><div id="kernel-hud" hidden></div></div>
   <div id="controls">
@@ -263,7 +270,7 @@
     <div id="control-fields"></div>
   </div>
   <div id="preset-modal" hidden>
-    <div id="preset-dialog" role="dialog" aria-modal="true" aria-labelledby="preset-title">
+    <div id="preset-dialog" role="dialog" aria-labelledby="preset-title">
       <div id="preset-header"><span id="preset-title">PRESETS</span><button id="preset-close" type="button" aria-label="Close presets">&times;</button></div>
       <button id="save-preset" type="button">Save as preset</button>
       <div id="preset-list"></div>
@@ -342,6 +349,6 @@
       }
     })();
   </script>
-  <script type="module" src="./src/main.js?v=20261014-114"></script>
+  <script type="module" src="./src/main.js?v=20261015-152"></script>
 </body>
 </html>

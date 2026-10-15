@@ -62,14 +62,14 @@ assert.match(sim, /fn fluidAcousticSolid/);
 assert.match(sim, /fn fluidAcousticUReflective/);
 assert.match(sim, /if \(fluidAcousticSolid\(id\)\)/);
 assert.match(sim, /fluidAcousticUReflective\(/);
-assert.match(host, /\[0, 6, 7, 9, 41, 47, 48, 49, 50\]/);
-assert.match(host, /\[0, 6, 7, 9, 41, 42, 43, 47, 48, 49, 50\]/);
+assert.match(host, /\[41, 47, 48, 49, 50, 56\]/);
+assert.match(host, /\[41, 42, 43, 47, 48, 49, 50, 56\]/);
 assert.match(main, /alpha: true/);
 assert.match(main, /color-alpha-control/);
 assert.match(sim, /fn fluidInjectMain/);
 assert.match(sim, /mapScene\(world\)\.distance/);
-assert.match(sim, /voxelPageEntry\(pageCoord\)/);
-assert.match(sim, /voxelSampleBrick\(entry - 1u, pageCoord, world\)/);
+assert.match(sim, /voxelSampleWorld\(world\)/);
+assert.match(sim, /fn fluidObstacleMain/);
 assert.doesNotMatch(host, /computeBindGroupLayout/);
 assert.doesNotMatch(host, /computePipelineLayout/);
 assert.match(host, /fluidResetStateMain/);
@@ -121,7 +121,7 @@ assert.match(main, /fluidSystem\.updateFrame/);
 assert.match(main, /fluidSystem\.setFieldDepthView/);
 assert.match(main, /fluidSystem\.requestReset/);
 assert.match(main, /function migrateV33ToV34/);
-assert.match(main, /CONFIG_SCHEMA_VERSION = 39/);
+assert.match(main, /CONFIG_SCHEMA_VERSION = 42/);
 
 assert.match(field, /havePreviousDistance/);
 assert.match(field, /crossingT = mix\(previousT, localT, alpha\)/);
@@ -142,7 +142,7 @@ assert.ok(collisionStart >= 0);
 const collisionBlock = sim.slice(collisionStart);
 assert.ok(
   collisionBlock.indexOf("let velocity2 = dot(value.xyz, value.xyz)") <
-    collisionBlock.indexOf("let distance = fluidCollisionDistance(world)")
+    collisionBlock.indexOf("let distance = fluidObstacles[index].w")
 );
 assert.match(render, /fn fluidRenderSafeState/);
 assert.match(render, /fn fluidRenderSafeAcoustic/);

@@ -7,8 +7,8 @@ const shader = await readFile(new URL("../src/shaders/field.wgsl", import.meta.u
 const html = await readFile(new URL("../index.html", import.meta.url), "utf8");
 
 assert.equal(CONFIG_BYTES, 784);
-assert.match(main, /CONFIG_SCHEMA_VERSION = 39/);
-const schemaDeclarationIndex = main.indexOf("const CONFIG_SCHEMA_VERSION = 39;");
+assert.match(main, /CONFIG_SCHEMA_VERSION = 42/);
+const schemaDeclarationIndex = main.indexOf("const CONFIG_SCHEMA_VERSION = 42;");
 const schemaFirstUseIndex = main.indexOf('configStatus.textContent = "v" + CONFIG_SCHEMA_VERSION;');
 assert.ok(schemaDeclarationIndex >= 0);
 assert.ok(schemaFirstUseIndex > schemaDeclarationIndex);
@@ -28,6 +28,9 @@ assert.match(main, /function migrateV35ToV36/);
 assert.match(main, /function migrateV36ToV37/);
 assert.match(main, /function migrateV37ToV38/);
 assert.match(main, /function migrateV38ToV39/);
+assert.match(main, /function migrateV39ToV40/);
+assert.match(main, /function migrateV40ToV41/);
+assert.match(main, /function migrateV41ToV42/);
 assert.match(main, /e\.code === "KeyP"/);
 assert.match(main, /function togglePause\(\)/);
 assert.match(main, /if \(paused\) return/);
@@ -36,6 +39,13 @@ assert.match(main, /motionDeceleration/);
 assert.match(main, /camera\.velocity/);
 assert.match(main, /e\.code === "KeyO"/);
 assert.match(main, /function setOrbitMode/);
+assert.match(main, /cameraOrbitEnabled: false/);
+assert.match(main, /field\(\"orbit camera\", \"cameraOrbitEnabled\"/);
+assert.match(main, /spec\.key === \"cameraOrbitEnabled\"/);
+assert.match(main, /setOrbitMode\(camera\.mode !== "orbit", \{ requestPointerLock: true \}\)/);
+assert.match(main, /cpuInput\.cameraOrbitEnabled = orbitEnabled/);
+assert.match(main, /canvas\.requestPointerLock/);
+assert.match(main, /setOrbitMode\(camera\.mode !== "orbit", \{ requestPointerLock: true \}\)/);
 assert.match(main, /camera\.mode === "orbit"/);
 assert.match(main, /camera orbit/);
 assert.match(main, /camera move/);
@@ -217,6 +227,9 @@ assert.match(shader, /select\(config\.render\.w, config\.voxelShading\.x, voxelS
 assert.match(shader, /select\(config\.paletteB\.a, config\.voxelMaterial\.a, voxelSurface\)/);
 assert.match(shader, /config\.voxelFieldColor\.rgb/);
 assert.match(main, /function migrateV38ToV39\(/);
+assert.match(main, /function migrateV39ToV40\(/);
+assert.match(main, /function migrateV40ToV41\(/);
+assert.match(main, /function migrateV41ToV42\(/);
 assert.match(main, /voxelShading: \{/);
 
 assert.match(main, /enabled: \(\) => cpuInput\.particleRenderEnabled/);
@@ -244,8 +257,24 @@ assert.match(main, /function saveAsPreset\(\)/);
 assert.match(main, /function loadPreset\(id, \{ recordHistory = true \} = \{\}\)/);
 assert.match(main, /loadPreset\(id, \{ recordHistory: false \}\)/);
 assert.match(main, /function renderPresetList\(\)/);
+assert.match(main, /encoderBlitOnLoad: false/);
+assert.match(main, /field\(\"blit on load\", \"encoderBlitOnLoad\"/);
+assert.match(main, /blitOnLoad: cpuInput\.encoderBlitOnLoad/);
+assert.match(main, /cpuInput\.encoderStreaming \|\| cpuInput\.encoderBlitOnLoad/);
+assert.match(main, /const blitOnLoadRequested = encoding\.blitOnLoad === true/);
+assert.match(main, /consumeBlitOnLoad = true/);
+assert.match(main, /!cpuInput\.encoderBlitOnLoad/);
+assert.match(main, /function reorderPreset\(draggedId, targetId, placeAfter = false\)/);
+assert.match(main, /row\.draggable = true/);
+assert.match(main, /row\.addEventListener\(\"dragstart\"/);
+assert.match(main, /row\.addEventListener\(\"dragover\"/);
+assert.match(main, /row\.addEventListener\(\"drop\"/);
+assert.match(main, /writePresetStore\(presets\);[\s\S]*syncDemoPresetOrder\(presets\)/);
+assert.match(html, /\.preset-row\.dragging/);
+assert.match(html, /\.preset-row\.drop-before/);
+assert.match(html, /\.preset-row\.drop-after/);
 assert.match(main, /localStorage\.setItem\(CONFIG_STORAGE_KEY, JSON\.stringify\(normalized\)\)/);
-assert.match(main, /preset\.config = normalized/);
+assert.doesNotMatch(main, /preset\.config = normalized/);
 assert.match(main, /window\.prompt\("Preset name"\)/);
 assert.match(html, /id="presets-config">Presets<\/button>/);
 assert.match(html, /id="export-config">Export<\/button>/);
@@ -369,9 +398,9 @@ assert.match(main, /<svg viewBox="0 0 48 64"/);
 assert.match(main, /M24 58V10M9 25L24 10L39 25/);
 assert.match(html, /stroke-width:1\.4/);
 assert.match(html, /width:52px; height:68px/);
-assert.match(main, /function sculptBottomPlaneFallback\(\)/);
+assert.match(main, /function sculptBottomPlaneFallback\(clientX, clientY\)/);
 assert.match(main, /voxelSystem\.volumeMin\[1\]/);
-assert.match(main, /hit\?\.position \?\? sculptBottomPlaneFallback\(\)/);
+assert.match(main, /hit\?\.position \?\? sculptBottomPlaneFallback\(clientX, clientY\)/);
 assert.match(main, /function showFluidInjectionHold\(event\)/);
 assert.match(main, /function releaseFluidInjectionHold\(\)/);
 assert.match(html, /\.fluid-injection-hold/);
@@ -391,7 +420,7 @@ assert.match(main, /subgroup\("asteroid"/);
 assert.match(main, /field\("roughness", "render", 3/);
 assert.match(main, /field\("refractive index", "paletteB", 3/);
 assert.doesNotMatch(main, /field\("intensity", "paletteB", 3/);
-assert.match(main, /"CAMERA · " \+ mode\.toUpperCase\(\)/);
+assert.match(main, /String.fromCharCode\(183\) \+ " " \+ mode\.toUpperCase\(\)/);
 assert.doesNotMatch(main, /mode === "locked" \? "free"/);
 assert.match(shader, /select\(config\.paletteB\.a, config\.voxelMaterial\.a, voxelSurface\)/);
 assert.match(shader, /let fresnel0 =/);
@@ -404,3 +433,39 @@ assert.match(shadeBlock, /let n = normalize\(surfaceNormal\)/);
 assert.match(shadeBlock, /let NoV = clamp\(dot\(n, v\), 0\.0, 1\.0\) \+ 1e-5/);
 assert.match(shadeBlock, /let Fr = baseColor \* \(\(D \* V\) \* F\.x\)/);
 assert.match(shadeBlock, /ambientSpecular =[\s\S]*baseColor[\s\S]*F_Schlick\(NoV, f0\)\.x/);
+
+assert.match(main, /likelyPrematureNormalization/);
+assert.doesNotMatch(main, /localStorage\.setItem\(CONFIG_STORAGE_KEY, JSON\.stringify\(\{[\s\S]*configSnapshot\(\)[\s\S]*savedAt: migrated\.savedAt/);
+
+assert.match(main, /const interactionPointer = \{/);
+assert.match(main, /function interactionClientPoint\(\)/);
+assert.match(main, /function updateInteractionPointer\(event\)/);
+assert.match(main, /function canvasUvFromClient\(clientX, clientY\)/);
+assert.match(main, /async function sculptPickAt\(clientX, clientY\)/);
+assert.match(main, /interactionCrosshair\.style\.left = x \+ "px"/);
+assert.match(main, /interactionCrosshair\.style\.top = y \+ "px"/);
+assert.match(main, /const \[clientX, clientY\] = interactionClientPoint\(\)/);
+
+assert.match(main, /absoluteWorldScale \/ Math\.max\(nextNormalization, 1e-8\)/);
+assert.match(main, /normalizedScale >= 0\.999/);
+
+assert.match(main, /if \(camera\.mode === "orbit"\) \{/);
+assert.match(main, /setOrbitMode\(camera\.mode !== "orbit", \{ requestPointerLock: true \}\)/);
+assert.match(main, /document\.exitPointerLock/);
+
+
+assert.match(main, /demoModeOnReload: false/);
+assert.match(main, /field\("on reload", "demoModeOnReload"/);
+assert.match(main, /onReload: cpuInput\.demoModeOnReload/);
+assert.match(
+  main,
+  /typeof savedDemo\.onReload === "boolean"[\s\S]*cpuInput\.demoModeOnReload = savedDemo\.onReload/
+);
+assert.match(
+  main,
+  /loadConfig\(\{ silent: true \}\);[\s\S]*if \(cpuInput\.demoModeOnReload\) \{[\s\S]*cpuInput\.demoModeEnabled = true/
+);
+assert.match(
+  main,
+  /const demoOnReload = cpuInput\.demoModeOnReload;[\s\S]*loadPreset\(id, \{ recordHistory: false \}\);[\s\S]*cpuInput\.demoModeOnReload = demoOnReload/
+);

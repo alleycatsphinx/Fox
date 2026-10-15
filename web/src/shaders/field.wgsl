@@ -127,7 +127,7 @@ struct DeepBuildConfig {
   _pad: u32,
 };
 
-const VOXEL_L1_SLOT_CAPACITY: u32 = 8192u;
+const VOXEL_L1_SLOT_CAPACITY: u32 = 32768u;
 const VOXEL_DEEP_LEVEL_CAPACITY: u32 = 8192u;
 const VOXEL_MAX_REFINEMENT_DEPTH: u32 = 5u;
 
@@ -151,6 +151,9 @@ const VOXEL_MAX_REFINEMENT_DEPTH: u32 = 5u;
 @group(0) @binding(31) var<storage, read_write> voxelDeepDescriptors: array<vec4<u32>>;
 @group(0) @binding(32) var<uniform> voxelDeepBuild: DeepBuildConfig;
 @group(0) @binding(33) var<storage, read> splatVoxelSource: array<u32>;
+// Camera XYZ page residency is authoritative, independent of the optical
+// Gaussian source lifecycle. Only voxelizeMain consumes this extra binding.
+@group(0) @binding(56) var<storage, read> xyzIndependentPages: array<u32>;
 @group(0) @binding(34) var fieldDepthTexture: texture_storage_2d<r32float, write>;
 @group(0) @binding(19) var<storage, read_write> voxelRefineHistogram: array<atomic<u32>>;
 @group(0) @binding(20) var<storage, read_write> voxelRefinedNodes: array<vec2<u32>>;
@@ -755,14 +758,31 @@ const SPLAT_VOXEL_DIM: u32 = 128u;
 const SPLAT_VOXEL_COUNT: u32 =
   SPLAT_VOXEL_DIM * SPLAT_VOXEL_DIM * SPLAT_VOXEL_DIM;
 
+// Camera XYZ capture intentionally uses its own fixed lattice. The Gaussian
+// source may restart at 128^3 or 256^3; XYZ must never inherit that dimension
+// or its page-mask offset moves into unrelated storage.
+const XYZ_VOXEL_DIM: u32 = 128u;
+const XYZ_VOXEL_COUNT: u32 =
+  XYZ_VOXEL_DIM * XYZ_VOXEL_DIM * XYZ_VOXEL_DIM;
+
 fn splatVoxelEnabled() -> bool {
   return splatVoxelSource[SPLAT_VOXEL_COUNT] != 0u;
+}
+
+fn splatPageSupported(page: vec3<u32>) -> bool {
+  return splatVoxelSource[SPLAT_VOXEL_COUNT + 1u + page.x + page.y * 16u + page.z * 256u] != 0u;
 }
 
 fn splatVoxelIndex(coord: vec3<u32>) -> u32 {
   return coord.x +
     coord.y * SPLAT_VOXEL_DIM +
     coord.z * SPLAT_VOXEL_DIM * SPLAT_VOXEL_DIM;
+}
+
+fn xyzVoxelIndex(coord: vec3<u32>) -> u32 {
+  return coord.x +
+    coord.y * XYZ_VOXEL_DIM +
+    coord.z * XYZ_VOXEL_DIM * XYZ_VOXEL_DIM;
 }
 
 fn orderedFloatDecode(key: u32) -> f32 {
@@ -845,7 +865,7 @@ fn splatVoxelDistance(p: vec3<f32>) -> f32 {
   return splatVoxelSample(p).distance;
 }
 
-fn voxelSourceSample(p: vec3<f32>) -> FieldSample {
+fn conventionalVoxelSourceSample(p: vec3<f32>) -> FieldSample {
   let fieldEnabled = config.sourceControl.y != 0u;
   let gaussianEnabled = splatVoxelEnabled();
 
@@ -875,7 +895,7 @@ fn voxelSourceSample(p: vec3<f32>) -> FieldSample {
 
   let fieldSample = mapScene(p);
   if (gaussian.support <= 1e-6) {
-    return fieldSample;
+    return FieldSample(fieldSample.distance, fieldSample.step, 0.0, fieldSample.material, fieldSample.flags);
   }
 
   // Compose only after the two sources have been evaluated independently.
@@ -3734,7 +3754,14 @@ fn shade(
     );
   }
   if (effectEnabled(DIAGNOSTIC_POSITION)) {
-    return fract(hit.position);
+    // FOX's reference/encoding world is [-0.5, +0.5]^3. Visualize XYZ
+    // directly as RGB so the center is neutral 0.5 and opposing bounds map
+    // cleanly to 0/1 instead of wrapping at integer boundaries.
+    return clamp(
+      hit.position + vec3<f32>(0.5),
+      vec3<f32>(0.0),
+      vec3<f32>(1.0)
+    );
   }
   if (effectEnabled(DIAGNOSTIC_NORMAL)) {
     return n * 0.5 + vec3<f32>(0.5);
@@ -3970,10 +3997,88 @@ fn voxelDirectionalMain(
     ((zm & 15u) << 20u);
 }
 
-@compute @workgroup_size(256, 1, 1)
-fn voxelizeMain(
-  @builtin(workgroup_id) pageCoord: vec3<u32>,
-  @builtin(local_invocation_index) localIndex: u32
+// The standalone camera XYZ path must NEVER read splatVoxelSource, since
+// that shared buffer can still hold an old optical reconstruction or an
+// explicitly composited analytic field. Only the voxelize pipeline reads this
+// separate binding. Other pipelines continue to use the shared source.
+fn xyzStandaloneRead(q: vec3<u32>) -> f32 {
+  return orderedFloatDecode(xyzIndependentPages[xyzVoxelIndex(q)]);
+}
+
+fn xyzStandaloneSample(p: vec3<f32>) -> FieldSample {
+  if (any(p < vec3<f32>(-0.5)) || any(p > vec3<f32>(0.5))) {
+    return sampleMake(1e6, 1e6, 1e6, 0u);
+  }
+  let maxIndex = f32(XYZ_VOXEL_DIM - 1u);
+  let q = clamp((p + vec3<f32>(0.5)) * maxIndex,
+                vec3<f32>(0.0), vec3<f32>(maxIndex));
+  let lower = min(floor(q), vec3<f32>(maxIndex - 1.0));
+  let base = vec3<u32>(lower);
+  let upper = min(base + vec3<u32>(1u),
+                  vec3<u32>(XYZ_VOXEL_DIM - 1u));
+  let f = q - lower;
+  var weighted = 0.0;
+  var support = 0.0;
+  for (var z = 0u; z < 2u; z++) {
+    for (var y = 0u; y < 2u; y++) {
+      for (var x = 0u; x < 2u; x++) {
+        let corner = vec3<u32>(
+          select(base.x, upper.x, x != 0u),
+          select(base.y, upper.y, y != 0u),
+          select(base.z, upper.z, z != 0u));
+        let d = xyzStandaloneRead(corner);
+        if (d >= 5e5) { continue; }
+        let wx = select(1.0 - f.x, f.x, x != 0u);
+        let wy = select(1.0 - f.y, f.y, y != 0u);
+        let wz = select(1.0 - f.z, f.z, z != 0u);
+        let w = wx * wy * wz;
+        weighted += w * d;
+        support += w;
+      }
+    }
+  }
+  if (support <= 1e-6) { return sampleMake(1e6, 1e6, 1e6, 0u); }
+  let d = weighted / support;
+  return sampleMake(d, abs(d), 0.0, 2u);
+}
+
+// Source composition happens here, at world-space sample time. Analytic,
+// Gaussian and camera TSDF sources may therefore use different source-grid
+// resolutions without ever indexing or copying into one another's buffers.
+fn voxelSourceSample(p: vec3<f32>) -> FieldSample {
+  let conventional = conventionalVoxelSourceSample(p);
+  let xyzActive = xyzIndependentPages[XYZ_VOXEL_COUNT] != 0u;
+  if (!xyzActive) {
+    return conventional;
+  }
+
+  let xyz = xyzStandaloneSample(p);
+  if (xyz.material == 0u) {
+    return conventional;
+  }
+  if (conventional.material == 0u) {
+    return xyz;
+  }
+  return opUnion(conventional, xyz);
+}
+
+// Adaptive refinement resamples the same unified source field used by the
+// base brick. Source resolution is independent of hierarchy depth.
+
+// In XYZ-only mode this preserves the high-resolution camera capture instead
+// of falling back to the conventional Gaussian/analytic source.
+fn adaptiveVoxelSourceSample(p: vec3<f32>) -> FieldSample {
+  return voxelSourceSample(p);
+}
+
+fn voxelMinimumSurfaceDepth() -> u32 {
+  return (voxelConfig.shape.w >> 17u) & 7u;
+}
+
+// Two deliberately separate materialization entries: XYZ capture cannot
+// accidentally inherit the conventional source branch on the GPU.
+fn voxelizePage(
+  pageCoord: vec3<u32>, localIndex: u32, xyzOnly: bool
 ) {
   let n = voxelConfig.shape.x;
   if (pageCoord.x >= n || pageCoord.y >= n || pageCoord.z >= n) {
@@ -3986,13 +4091,41 @@ fn voxelizeMain(
   if (localIndex == 0u) {
     let pageMin = voxelConfig.originPageSize.xyz + vec3<f32>(pageCoord) * pageSize;
     let center = pageMin + vec3<f32>(pageSize * 0.5);
-    let fieldSample = voxelSourceSample(center);
+    var fieldSample = sampleMake(1e6, 1e6, 1e6, 0u);
+    if (xyzOnly) {
+      fieldSample = xyzStandaloneSample(center);
+    } else {
+      fieldSample = voxelSourceSample(center);
+    }
 
     // Voxelization consumes only the field contract. It does not know which
     // analytic/procedural provider produced the conservative lower bound.
     let lowerBound = fieldSample.lowerBound;
     let halfDiagonal = pageSize * 0.8660254037844386;
-    let generate = lowerBound <= halfDiagonal + pageSize * 1e-5;
+    // Preserve solid negative interiors, not just the surface band.
+    var generate = fieldSample.distance < 0.0 || lowerBound <= halfDiagonal + pageSize * 1e-5;
+    // Camera-captured XYZ support must allocate a brick even if the optical
+    // Gaussian source flag is disabled. Its source page mask is independent
+    // of the composed SDF and cannot be reset by a regular Gaussian blit.
+    let xyzIndex = XYZ_VOXEL_COUNT + 1u + pageIndex;
+    let xyzActive = xyzIndependentPages[XYZ_VOXEL_COUNT] != 0u;
+    let xyzPage = xyzActive && xyzIndependentPages[xyzIndex] != 0u;
+    // A camera-only scan is a bounded surface, NOT permission to allocate
+    // unrelated bricks from an old analytic map or optical Gaussian buffer.
+    // The independent page mask is authoritative until another source is
+    // explicitly selected for union with it.
+    if (xyzOnly) {
+      generate = xyzPage;
+    } else if (xyzPage) {
+      generate = true;
+    } else if (splatVoxelEnabled()) {
+      if (splatPageSupported(pageCoord)) {
+        generate = true;
+      } else {
+        generate = config.sourceControl.y != 0u &&
+          mapScene(center).lowerBound <= halfDiagonal + pageSize * 1e-5;
+      }
+    }
 
     voxelSharedGenerate = select(0u, 1u, generate);
     voxelSharedBrick = VOXEL_PAGE_OVERFLOW;
@@ -4031,7 +4164,13 @@ fn voxelizeMain(
     let z = sampleIndex / (b * b);
     let local = vec3<f32>(f32(x), f32(y), f32(z)) / sampleMax;
     let position = pageMin + local * pageSize;
-    voxelDistances[voxelSharedBrick * b * b * b + sampleIndex] = voxelSourceSample(position).distance;
+    if (xyzOnly) {
+      voxelDistances[voxelSharedBrick * b * b * b + sampleIndex] =
+        xyzStandaloneSample(position).distance;
+    } else {
+      voxelDistances[voxelSharedBrick * b * b * b + sampleIndex] =
+        voxelSourceSample(position).distance;
+    }
   }
 }
 
@@ -4039,6 +4178,78 @@ fn voxelizeMain(
 // This mirrors sparse-brick systems: only half-page regions that can contain
 // the zero surface and whose coarse interpolation exceeds the error threshold
 // receive a physical 8^3 child brick.
+@compute @workgroup_size(256, 1, 1)
+fn voxelizeMain(
+  @builtin(workgroup_id) pageCoord: vec3<u32>,
+  @builtin(local_invocation_index) localIndex: u32
+) {
+  voxelizePage(pageCoord, localIndex, false);
+}
+
+@compute @workgroup_size(256, 1, 1)
+fn xyzVoxelizeMain(
+  @builtin(workgroup_id) pageCoord: vec3<u32>,
+  @builtin(local_invocation_index) localIndex: u32
+) {
+  // Standalone XYZ materialization. Intentionally does NOT call the
+  // conventional voxelizePage helper: its only input is the independent
+  // camera-position source and its page support mask.
+  let n = voxelConfig.shape.x;
+  if (any(pageCoord >= vec3<u32>(n))) { return; }
+  let index = voxelPageIndex(pageCoord);
+  let supported =
+    xyzIndependentPages[XYZ_VOXEL_COUNT] != 0u &&
+    xyzIndependentPages[XYZ_VOXEL_COUNT + 1u + index] != 0u;
+  if (localIndex == 0u) {
+    // Three counters audit the entry point itself, before any page writes.
+    // The physical brick counter is element zero.
+    atomicAdd(&voxelBrickCount[1], 1u);
+    voxelSharedBrick = VOXEL_PAGE_OVERFLOW;
+    voxelSharedGenerate = select(0u, 1u, supported);
+    if (supported) {
+      atomicAdd(&voxelBrickCount[2], 1u);
+      let brick = atomicAdd(&voxelBrickCount[0], 1u);
+      if (brick < voxelConfig.shape.z) {
+        voxelSharedBrick = brick;
+        atomicStore(&voxelPages[index], brick + 1u);
+      } else {
+        atomicStore(&voxelPages[index], VOXEL_PAGE_OVERFLOW);
+      }
+    } else {
+      atomicAdd(&voxelBrickCount[3], 1u);
+      atomicStore(&voxelPages[index], 0u);
+    }
+  }
+  workgroupBarrier();
+  if (voxelSharedGenerate == 0u || voxelSharedBrick == VOXEL_PAGE_OVERFLOW) {
+    return;
+  }
+  let b = voxelConfig.shape.y;
+  let pageSize = voxelConfig.originPageSize.w;
+  let pageMin = voxelConfig.originPageSize.xyz + vec3<f32>(pageCoord) * pageSize;
+  let samplesPerBrick = b * b * b;
+  for (var batch = 0u; batch < 2u; batch++) {
+    let sampleIndex = localIndex + batch * 256u;
+    if (sampleIndex >= samplesPerBrick) { continue; }
+    let localCoord = vec3<f32>(
+      f32(sampleIndex % b),
+      f32((sampleIndex / b) % b),
+      f32(sampleIndex / (b * b))
+    ) / f32(max(b - 1u, 1u));
+    let p = pageMin + localCoord * pageSize;
+    voxelDistances[voxelSharedBrick * samplesPerBrick + sampleIndex] =
+      xyzStandaloneSample(p).distance;
+  }
+}
+
+fn voxelSculptCombine(current: f32, sphere: f32) -> f32 {
+  return select(
+    max(current, -sphere),
+    min(current, sphere),
+    voxelSculpt.control.z != 0u
+  );
+}
+
 @compute @workgroup_size(256, 1, 1)
 fn voxelSculptWriteMain(
   @builtin(workgroup_id) pageCoord: vec3<u32>,
@@ -4112,11 +4323,93 @@ fn voxelSculptWriteMain(
       current = 1e6;
     }
 
-    if (voxelSculpt.control.z != 0u) {
-      voxelDistances[offset] = min(current, sphere);
-    } else {
-      voxelDistances[offset] = max(current, -sphere);
-    }
+    voxelDistances[offset] = voxelSculptCombine(current, sphere);
+  }
+}
+
+@compute @workgroup_size(256, 1, 1)
+fn voxelSculptRefinedMain(
+  @builtin(workgroup_id) groupId: vec3<u32>,
+  @builtin(local_invocation_index) localIndex: u32
+) {
+  let slot = groupId.x;
+  if (slot >= arrayLength(&voxelRefinedWorklist)) { return; }
+  let descriptor = voxelL1Descriptor(slot);
+  if (descriptor.w == 0u) { return; }
+
+  let radius = max(voxelSculpt.cursor.w, 0.0);
+  if (radius <= 0.0) { return; }
+  let brickSize = voxelDeepBrickSize(1u);
+  let brickMin = voxelDeepBrickMin(descriptor);
+  let brickMax = brickMin + vec3<f32>(brickSize);
+  let closest = clamp(voxelSculpt.cursor.xyz, brickMin, brickMax);
+  let spacing =
+    brickSize / f32(max(voxelConfig.shape.y - 1u, 1u));
+  if (distance(closest, voxelSculpt.cursor.xyz) > radius + spacing) {
+    return;
+  }
+
+  let sampleCount =
+    voxelConfig.shape.y * voxelConfig.shape.y * voxelConfig.shape.y;
+  for (var batch = 0u; batch < 2u; batch = batch + 1u) {
+    let sample = localIndex + batch * 256u;
+    if (sample >= sampleCount) { continue; }
+    let b = voxelConfig.shape.y;
+    let pointCoord = vec3<u32>(
+      sample % b,
+      (sample / b) % b,
+      sample / (b * b)
+    );
+    let point =
+      brickMin +
+      vec3<f32>(pointCoord) / f32(max(b - 1u, 1u)) * brickSize;
+    let sphere = length(point - voxelSculpt.cursor.xyz) - radius;
+    let offset = slot * sampleCount + sample;
+    voxelFineDistances[offset] =
+      voxelSculptCombine(voxelFineDistances[offset], sphere);
+  }
+}
+
+@compute @workgroup_size(256, 1, 1)
+fn voxelSculptDeepMain(
+  @builtin(workgroup_id) groupId: vec3<u32>,
+  @builtin(local_invocation_index) localIndex: u32
+) {
+  let slot = groupId.x;
+  if (slot >= arrayLength(&voxelDeepDescriptors)) { return; }
+  let descriptor = voxelDeepDescriptors[slot];
+  if (descriptor.w == 0u || descriptor.z < 2u) { return; }
+
+  let radius = max(voxelSculpt.cursor.w, 0.0);
+  if (radius <= 0.0) { return; }
+  let brickSize = voxelDeepBrickSize(descriptor.z);
+  let brickMin = voxelDeepBrickMin(descriptor);
+  let brickMax = brickMin + vec3<f32>(brickSize);
+  let closest = clamp(voxelSculpt.cursor.xyz, brickMin, brickMax);
+  let spacing =
+    brickSize / f32(max(voxelConfig.shape.y - 1u, 1u));
+  if (distance(closest, voxelSculpt.cursor.xyz) > radius + spacing) {
+    return;
+  }
+
+  let sampleCount =
+    voxelConfig.shape.y * voxelConfig.shape.y * voxelConfig.shape.y;
+  for (var batch = 0u; batch < 2u; batch = batch + 1u) {
+    let sample = localIndex + batch * 256u;
+    if (sample >= sampleCount) { continue; }
+    let b = voxelConfig.shape.y;
+    let pointCoord = vec3<u32>(
+      sample % b,
+      (sample / b) % b,
+      sample / (b * b)
+    );
+    let point =
+      brickMin +
+      vec3<f32>(pointCoord) / f32(max(b - 1u, 1u)) * brickSize;
+    let sphere = length(point - voxelSculpt.cursor.xyz) - radius;
+    let offset = slot * sampleCount + sample;
+    voxelGrandchildDistances[offset] =
+      voxelSculptCombine(voxelGrandchildDistances[offset], sphere);
   }
 }
 
@@ -4155,7 +4448,7 @@ fn voxelClassifyRefinementMain(
 
   // Conservative surface relevance: if the proven lower bound at the child
   // center exceeds the child cube's circumradius, no zero can be inside it.
-  let centerSample = voxelSourceSample(childCenter);
+  let centerSample = adaptiveVoxelSourceSample(childCenter);
   let childRadius = halfSize * 0.8660254037844386;
   let coarseSpacing =
     pageSize / f32(max(voxelConfig.shape.y - 1u, 1u));
@@ -4172,7 +4465,7 @@ fn voxelClassifyRefinementMain(
       select(0.25, 0.75, (probe & 4u) != 0u)
     );
     let point = childMin + fraction * halfSize;
-    let exact = voxelSourceSample(point).distance;
+    let exact = adaptiveVoxelSourceSample(point).distance;
     let coarse = voxelSampleBrick(
       entry - 1u, pageCoord, point
     );
@@ -4182,7 +4475,9 @@ fn voxelClassifyRefinementMain(
     );
   }
 
-  if (discrepancy <= voxelConfig.refinement.x) { return; }
+  let forceSurfaceDetail = voxelMinimumSurfaceDepth() >= 1u;
+  if (!forceSurfaceDetail &&
+      discrepancy <= voxelConfig.refinement.x) { return; }
 
   // MAP: encode candidate utility. Surface relevance is strongest when the
   // proven lower bound is near zero; error measures failure of the coarse
@@ -4194,10 +4489,14 @@ fn voxelClassifyRefinementMain(
     0.0,
     1.0
   );
-  let errorImportance = clamp(
-    discrepancy / max(voxelConfig.refinement.x * 4.0, 1e-4),
-    0.0,
-    1.0
+  let errorImportance = select(
+    clamp(
+      discrepancy / max(voxelConfig.refinement.x * 4.0, 1e-4),
+      0.0,
+      1.0
+    ),
+    1.0,
+    forceSurfaceDetail
   );
   let cameraDistance = length(
     childCenter - navigationState.positionClearance.xyz
@@ -4266,7 +4565,7 @@ fn voxelBuildRefinementMain(
       vec3<f32>(pointCoord) / f32(b - 1u) * halfSize;
     voxelFineDistances[
       slot * b * b * b + sample
-    ] = voxelSourceSample(point).distance;
+    ] = adaptiveVoxelSourceSample(point).distance;
   }
 }
 
@@ -4311,7 +4610,7 @@ fn voxelClassifyGrandchildMain(
     childMin + vec3<f32>(grandchildCoord) * quarterSize;
   let grandchildCenter = grandchildMin + vec3<f32>(quarterSize * 0.5);
 
-  let centerSample = voxelSourceSample(grandchildCenter);
+  let centerSample = adaptiveVoxelSourceSample(grandchildCenter);
   let grandchildRadius = quarterSize * 0.8660254037844386;
   let fineSpacing =
     halfSize / f32(max(voxelConfig.shape.y - 1u, 1u));
@@ -4338,7 +4637,7 @@ fn voxelClassifyGrandchildMain(
       select(0.25, 0.75, (probe & 4u) != 0u)
     );
     let point = grandchildMin + fraction * quarterSize;
-    let exact = voxelSourceSample(point).distance;
+    let exact = adaptiveVoxelSourceSample(point).distance;
     let fine = voxelSampleFine(parentSlot, pageCoord, point);
     let residual = (exact - fine) / fineSpacing;
     discrepancy = max(discrepancy, abs(residual));
@@ -4347,7 +4646,9 @@ fn voxelClassifyGrandchildMain(
     minAbsDistance = min(minAbsDistance, abs(exact));
   }
 
-  if (discrepancy <= voxelConfig.refinement.x) { return; }
+  let forceSurfaceDetail = voxelMinimumSurfaceDepth() >= 2u;
+  if (!forceSurfaceDetail &&
+      discrepancy <= voxelConfig.refinement.x) { return; }
 
   let relevanceRadius = grandchildRadius + fineSpacing * 0.25;
   let conservativeSurface = clamp(
@@ -4377,10 +4678,13 @@ fn voxelClassifyGrandchildMain(
     discrepancy / (discrepancy + 0.20);
   let variationImportance =
     residualSpan / (residualSpan + 0.35);
-  let detailImportance = clamp(
+  var detailImportance = clamp(
     errorImportance * 0.65 + variationImportance * 0.35,
     0.0, 1.0
   );
+  if (forceSurfaceDetail) {
+    detailImportance = 1.0;
+  }
 
   let cameraDistance = length(
     grandchildCenter - navigationState.positionClearance.xyz
@@ -4466,7 +4770,7 @@ fn voxelBuildGrandchildMain(
       vec3<f32>(pointCoord) / f32(b - 1u) * quarterSize;
     voxelGrandchildDistances[
       slot * b * b * b + sample
-    ] = voxelSourceSample(point).distance;
+    ] = adaptiveVoxelSourceSample(point).distance;
   }
 }
 
@@ -4516,7 +4820,7 @@ fn voxelClassifyDeepMain(
   let brickSize = voxelDeepBrickSize(depth);
   let brickMin = voxelDeepBrickMin(descriptor);
   let brickCenter = brickMin + vec3<f32>(brickSize * 0.5);
-  let centerSample = voxelSourceSample(brickCenter);
+  let centerSample = adaptiveVoxelSourceSample(brickCenter);
 
   let parentSize = voxelDeepBrickSize(parentDepth);
   let parentSpacing =
@@ -4555,7 +4859,7 @@ fn voxelClassifyDeepMain(
       select(0.25, 0.75, (probe & 4u) != 0u)
     );
     let point = brickMin + fraction * brickSize;
-    let exact = voxelSourceSample(point).distance;
+    let exact = adaptiveVoxelSourceSample(point).distance;
     var parentValue = 0.0;
     if (parentDepth == 1u) {
       parentValue = voxelSampleFine(parentSlot, pageCoord, point);
@@ -4573,7 +4877,9 @@ fn voxelClassifyDeepMain(
     minAbsDistance = min(minAbsDistance, abs(exact));
   }
 
-  if (discrepancy <= voxelConfig.refinement.x) { return; }
+  let forceSurfaceDetail = voxelMinimumSurfaceDepth() >= depth;
+  if (!forceSurfaceDetail &&
+      discrepancy <= voxelConfig.refinement.x) { return; }
 
   let relevanceRadius = brickRadius + parentSpacing * 0.25;
   let conservativeSurface = clamp(
@@ -4594,10 +4900,13 @@ fn voxelClassifyDeepMain(
     discrepancy / (discrepancy + 0.20);
   let variationImportance =
     residualSpan / (residualSpan + 0.35);
-  let detailImportance = clamp(
+  var detailImportance = clamp(
     errorImportance * 0.65 + variationImportance * 0.35,
     0.0, 1.0
   );
+  if (forceSurfaceDetail) {
+    detailImportance = 1.0;
+  }
   let cameraDistance = length(
     brickCenter - config.cameraPosition.xyz
   );
@@ -4666,7 +4975,7 @@ fn voxelBuildDeepMain(
       vec3<f32>(pointCoord) / f32(b - 1u) * brickSize;
     voxelGrandchildDistances[
       targetSlot * b * b * b + sample
-    ] = voxelSourceSample(point).distance;
+    ] = adaptiveVoxelSourceSample(point).distance;
   }
 }
 
@@ -4675,10 +4984,14 @@ fn voxelBuildDeepTreeMain(
   @builtin(global_invocation_id) id: vec3<u32>
 ) {
   let parentSlot = id.x;
-  if (parentSlot >= VOXEL_DEEP_LEVEL_CAPACITY) { return; }
-
   let depth = voxelDeepBuild.depth;
   let parentDepth = depth - 1u;
+  let parentCapacity = select(
+    VOXEL_DEEP_LEVEL_CAPACITY,
+    VOXEL_L1_SLOT_CAPACITY,
+    parentDepth == 1u
+  );
+  if (parentSlot >= parentCapacity) { return; }
   let parent = voxelDeepParentDescriptor(
     parentSlot, parentDepth, voxelDeepBuild.sourceBase
   );
@@ -4842,12 +5155,13 @@ fn voxelFieldMain(
       vec4<f32>(color, 1.0)
     );
     let rayForward = max(dot(direction, config.cameraForward.xyz), 1e-6);
-    // Shared compositor depth is always the live analytic distance field,
-    // never whichever voxel/debug preview happens to be visible.
+    // Shared compositor depth must match the actually visible field
+    // surface. Scene guides, splats, particles and fluids all consume this
+    // depth; using analyticHit here made the grid draw over voxel/TSDF hits.
     let depth = select(
       config.farPlane,
-      analyticHit.distance * rayForward,
-      analyticHit.hit != 0u
+      hit.distance * rayForward,
+      hit.hit != 0u
     );
     textureStore(
       fieldDepthTexture,
@@ -4913,6 +5227,8 @@ fn fieldMain(@builtin(global_invocation_id) id: vec3<u32>) {
     vec4<f32>(depth, 0.0, 0.0, 0.0)
   );
 }
+
+@group(0) @binding(58) var<storage, read_write> particleCellOffsets: array<u32>;
 
 fn particleHash(value: u32) -> u32 {
   var x = value;
@@ -5394,19 +5710,19 @@ fn particleFlockingMain(@builtin(global_invocation_id) id: vec3<u32>) {
           continue;
         }
 
-        var linked = atomicLoad(
-          &particleCellHeads[particleCellIndex(vec3<u32>(cell))]
-        );
+        let cellIndex = particleCellIndex(vec3<u32>(cell));
+        var linked = particleCellOffsets[cellIndex];
+        let cellEnd = atomicLoad(&particleCellHeads[cellIndex]);
         loop {
           if (
-            linked == 0u ||
+            linked >= cellEnd ||
             found >= requested ||
             examined >= 32u
           ) {
             break;
           }
 
-          let candidate = linked - 1u;
+          let candidate = particleNext[linked];
           examined = examined + 1u;
 
           if (
@@ -5426,7 +5742,7 @@ fn particleFlockingMain(@builtin(global_invocation_id) id: vec3<u32>) {
             }
           }
 
-          linked = particleNext[candidate];
+          linked = linked + 1u;
         }
       }
     }
@@ -5686,8 +6002,67 @@ fn particleBuildCellsMain(@builtin(global_invocation_id) id: vec3<u32>) {
   let cell = particleCellIndex(
     particleCellCoord(particleStates[index].positionRadius.xyz)
   );
-  let previous = atomicExchange(&particleCellHeads[cell], index + 1u);
-  particleNext[index] = previous;
+  atomicAdd(&particleCellHeads[cell], 1u);
+}
+
+// Count -> local scan -> group scan -> combine -> scatter creates contiguous
+// ranges. No linked-list pointer chasing in either neighbor consumer.
+var<workgroup> particleScan: array<u32, 256>;
+@compute @workgroup_size(256)
+fn particleScanCells(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) lane: u32, @builtin(workgroup_id) group: vec3<u32>) {
+  let count = atomicLoad(&particleCellHeads[id.x]);
+  particleScan[lane] = count;
+  workgroupBarrier();
+  for (var offset = 1u; offset < 256u; offset *= 2u) {
+    var previous = 0u;
+    if (lane >= offset) { previous = particleScan[lane - offset]; }
+    workgroupBarrier();
+    particleScan[lane] += previous;
+    workgroupBarrier();
+  }
+  particleCellOffsets[id.x] = particleScan[lane] - count;
+  if (lane == 255u) { particleCellOffsets[262144u + group.x] = particleScan[lane]; }
+}
+var<workgroup> particleGroupScan: array<u32, 1024>;
+@compute @workgroup_size(256)
+fn particleScanGroups(@builtin(local_invocation_index) lane: u32) {
+  var original: array<u32, 4>;
+  for (var batch = 0u; batch < 4u; batch++) {
+    let i = lane + batch * 256u;
+    original[batch] = particleCellOffsets[262144u + i];
+    particleGroupScan[i] = original[batch];
+  }
+  workgroupBarrier();
+  for (var offset = 1u; offset < 1024u; offset *= 2u) {
+    var previous: array<u32, 4>;
+    for (var batch = 0u; batch < 4u; batch++) {
+      let i = lane + batch * 256u;
+      previous[batch] = 0u;
+      if (i >= offset) { previous[batch] = particleGroupScan[i - offset]; }
+    }
+    workgroupBarrier();
+    for (var batch = 0u; batch < 4u; batch++) {
+      particleGroupScan[lane + batch * 256u] += previous[batch];
+    }
+    workgroupBarrier();
+  }
+  for (var batch = 0u; batch < 4u; batch++) {
+    let i = lane + batch * 256u;
+    particleCellOffsets[262144u + i] = particleGroupScan[i] - original[batch];
+  }
+}
+@compute @workgroup_size(256)
+fn particleCombineCells(@builtin(global_invocation_id) id: vec3<u32>) {
+  let start = particleCellOffsets[id.x] + particleCellOffsets[262144u + id.x / 256u];
+  particleCellOffsets[id.x] = start;
+  atomicStore(&particleCellHeads[id.x], start);
+}
+@compute @workgroup_size(256)
+fn particleScatterCells(@builtin(global_invocation_id) id: vec3<u32>) {
+  if (id.x >= particleConfig.control.x) { return; }
+  let cell = particleCellIndex(particleCellCoord(particleStates[id.x].positionRadius.xyz));
+  let slot = atomicAdd(&particleCellHeads[cell], 1u);
+  particleNext[slot] = id.x;
 }
 
 @compute @workgroup_size(256)
@@ -5724,13 +6099,13 @@ fn particleNeighborsMain(@builtin(global_invocation_id) id: vec3<u32>) {
           continue;
         }
 
-        var linked = atomicLoad(
-          &particleCellHeads[particleCellIndex(vec3<u32>(cell))]
-        );
+        let cellIndex = particleCellIndex(vec3<u32>(cell));
+        var linked = particleCellOffsets[cellIndex];
+        let cellEnd = atomicLoad(&particleCellHeads[cellIndex]);
         var traversed = 0u;
         loop {
-          if (linked == 0u || traversed >= 32u) { break; }
-          let candidate = linked - 1u;
+          if (linked >= cellEnd || traversed >= 32u) { break; }
+          let candidate = particleNext[linked];
           if (candidate != index && candidate < particleConfig.control.x) {
             let delta =
               particleStates[candidate].positionRadius.xyz - position;
@@ -5754,7 +6129,7 @@ fn particleNeighborsMain(@builtin(global_invocation_id) id: vec3<u32>) {
               }
             }
           }
-          linked = particleNext[candidate];
+          linked = linked + 1u;
           traversed = traversed + 1u;
         }
       }
