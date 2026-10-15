@@ -199,7 +199,7 @@ const [
   refineSelectWGSL,
   refineSelectSubgroupWGSL,
 ] = await Promise.all([
-  fetch("./src/shaders/field.wgsl?v=20261015-98").then((r) => {
+  fetch("./src/shaders/field.wgsl?v=20261015-153", { cache: "no-store" }).then((r) => {
     if (!r.ok) throw new Error("field.wgsl: " + r.status);
     return r.text().then(code => code
       .replace("const SPLAT_VOXEL_DIM: u32 = 128u;",
