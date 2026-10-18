@@ -20,9 +20,9 @@ assert.match(voxelHost, /const origin = \[-0\.5, -0\.5, -0\.5\]/);
 assert.match(voxelHost, /const extent = 1\.0/);
 assert.match(shader, /fn sceneLocalPosition\(p: vec3<f32>\)/);
 assert.match(shader, /let localPosition = sceneLocalPosition\(p\)/);
-assert.match(shader, /shiftedDistance \* worldScale/);
-assert.match(shader, /shiftedStep \* worldScale/);
-assert.match(shader, /shiftedLowerBound \* worldScale/);
+assert.match(shader, /localSample\.distance \* worldScale/);
+assert.match(shader, /localSample\.step \* worldScale/);
+assert.match(shader, /localSample\.lowerBound \* worldScale/);
 assert.match(mainHost, /subgroup\("transform"/);
 assert.match(mainHost, /function migrateV15ToV16/);
 assert.match(mainHost, /\.\.\.state\.sceneTranslationScale/);
@@ -31,9 +31,7 @@ assert.match(mainHost, /\.\.\.state\.sceneRotationVelocity/);
 assert.match(mainHost, /field\("x", "sceneRotationVelocity", 0/);
 assert.match(shader, /config\.sceneRotationVelocity\.xyz \* config\.time/);
 assert.match(shader, /animatedSceneRotation/);
-assert.match(shader, /let thresholdOffset = config\.field\.x \* thresholdScale/);
-assert.match(shader, /thresholdScale = pow\(/);
-assert.match(shader, /let shiftedDistance = localSample\.distance - thresholdOffset/);
+assert.doesNotMatch(shader, /thresholdOffset|thresholdScale|shiftedDistance/);
 
 function rotateXYZ(v, a) {
   const [sx, cx] = [Math.sin(a[0]), Math.cos(a[0])];

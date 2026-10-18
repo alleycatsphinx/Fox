@@ -1,4 +1,4 @@
-import { GAUSSIAN_ENCODING_DIM } from "./encoding.js";
+import { GAUSSIAN_ENCODING_DIM } from "./encoding.js?v=20261018-184";
 const SPLAT_RECORD_BYTES = 32;
 const GPU_RECORD_FLOATS = 16;
 const GPU_RECORD_BYTES = GPU_RECORD_FLOATS * 4;
@@ -624,13 +624,114 @@ function parseSplatBuffer(buffer) {
   return { count, data: out };
 }
 
-export async function createGaussianSplatSystem(device, activeCameraBuffer) {
+export async function createGaussianSplatSystem(
+  device,
+  activeCameraBuffer,
+  { onLoadProgress = null } = {}
+) {
+  let activeLoadAbortController = null;
+  let activeLoadReader = null;
+
+  function supersededLoadError() {
+    const error = new Error("Superseded Gaussian load");
+    error.name = "AbortError";
+    return error;
+  }
+
+  function beginLoad() {
+    const generation = ++loadGeneration;
+    const superseded = supersededLoadError();
+    if (
+      activeLoadAbortController &&
+      !activeLoadAbortController.signal.aborted
+    ) {
+      try {
+        // Some browser fetch/stream implementations surface an aborted signal
+        // with no reason as a runtime error. Always attach our intentional
+        // AbortError so downstream cancellation is self-describing.
+        activeLoadAbortController.abort(superseded);
+      } catch (error) {
+        console.warn("Fox splat abort failed", error);
+      }
+    }
+    if (activeLoadReader) {
+      try { void activeLoadReader.cancel(superseded); }
+      catch {}
+      activeLoadReader = null;
+    }
+    const controller = new AbortController();
+    activeLoadAbortController = controller;
+    return { generation, controller };
+  }
+
+  function loadIsCurrent(generation) {
+    return generation === loadGeneration;
+  }
+
+  function reportLoadProgress(progress, generation = loadGeneration) {
+    if (!loadIsCurrent(generation)) return;
+    if (typeof onLoadProgress !== "function") return;
+    try {
+      onLoadProgress(progress);
+    } catch (error) {
+      console.warn("Fox splat load progress callback failed", error);
+    }
+  }
+
+  async function readLoadStream(
+    stream,
+    total,
+    label,
+    phase,
+    generation,
+    signal = null
+  ) {
+    if (!stream?.getReader) return null;
+    const reader = stream.getReader();
+    if (loadIsCurrent(generation)) activeLoadReader = reader;
+    const chunks = [];
+    let loaded = 0;
+    reportLoadProgress({ phase, label, loaded, total }, generation);
+    try {
+      while (true) {
+        if (!loadIsCurrent(generation) || signal?.aborted) {
+          try { await reader.cancel("Superseded Gaussian load"); } catch {}
+          throw supersededLoadError();
+        }
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value?.byteLength) continue;
+        chunks.push(value);
+        loaded += value.byteLength;
+        reportLoadProgress({ phase, label, loaded, total }, generation);
+      }
+    } finally {
+      if (activeLoadReader === reader) activeLoadReader = null;
+    }
+    if (!loadIsCurrent(generation) || signal?.aborted) {
+      throw supersededLoadError();
+    }
+    const merged = new Uint8Array(loaded);
+    let offset = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    reportLoadProgress({
+      phase,
+      label,
+      loaded,
+      total: total ?? loaded,
+    }, generation);
+    return merged.buffer;
+  }
+
   const [shaderCode, compositeCode] = await Promise.all([
-    fetch("./src/shaders/splat.wgsl?v=20261015-39").then((response) => {
+    fetch("./src/shaders/splat.wgsl?v=20261018-184", { cache: "no-store" }).then((response) => {
       if (!response.ok) throw new Error("splat.wgsl: " + response.status);
       return response.text();
     }),
-    fetch("./src/shaders/splat-composite.wgsl?v=20261009-14").then((response) => {
+    fetch("./src/shaders/splat-composite.wgsl?v=20261018-184").then((response) => {
       if (!response.ok) throw new Error("splat-composite.wgsl: " + response.status);
       return response.text();
     }),
@@ -684,7 +785,7 @@ export async function createGaussianSplatSystem(device, activeCameraBuffer) {
   });
 
   const sortWorker = new Worker(
-    "./src/splat-sort-worker.js?v=20261011-26",
+    "./src/splat-sort-worker.js?v=20261018-184",
     { name: "Fox Splat Depth Sort" }
   );
   let sortGeneration = 0;
@@ -752,6 +853,46 @@ export async function createGaussianSplatSystem(device, activeCameraBuffer) {
       cullMode: "none",
     },
   });
+  device.pushErrorScope("validation");
+  const particleSurfacePipeline = device.createRenderPipeline({
+    label: "Splat / Visible Particle Surface",
+    layout: "auto",
+    vertex: { module, entryPoint: "vertexMain" },
+    fragment: {
+      module,
+      entryPoint: "particleSurfaceFragmentMain",
+      targets: [{
+        format: "rgba16float",
+        // Premultiplied perceived world position, composited in the exact same
+        // back-to-front order as the visible Gaussian color target.
+        blend: {
+          color: {
+            srcFactor: "one",
+            dstFactor: "one-minus-src-alpha",
+            operation: "add",
+          },
+          alpha: {
+            srcFactor: "one",
+            dstFactor: "one-minus-src-alpha",
+            operation: "add",
+          },
+        },
+      }],
+    },
+    primitive: {
+      topology: "triangle-strip",
+      cullMode: "none",
+    },
+  });
+  const particleSurfaceValidation = await device.popErrorScope();
+  const particleSurfaceError = particleSurfaceValidation?.message || "";
+  if (particleSurfaceError) {
+    console.warn(
+      "Fox Gaussian particle surface disabled:",
+      particleSurfaceError
+    );
+  }
+
   device.pushErrorScope("validation");
   const xyzRenderPipeline = device.createRenderPipeline({
     label: "Splat / Composited XYZ Capture",
@@ -850,6 +991,7 @@ export async function createGaussianSplatSystem(device, activeCameraBuffer) {
   let count = 0;
   let projectBindGroup = null;
   let renderBindGroup = null;
+  let particleSurfaceBindGroup = null;
   let xyzRenderBindGroup = null;
   let fieldDepthView = null;
   let clearBindGroup = null;
@@ -857,6 +999,8 @@ export async function createGaussianSplatSystem(device, activeCameraBuffer) {
   let voxelFinalizeBindGroup = null;
   let accumulationTexture = null;
   let accumulationView = null;
+  let particleSurfaceTexture = null;
+  let particleSurfaceView = null;
   let xyzTexture = null;
   let xyzView = null;
   let xyzCaptureRequested = false;
@@ -898,6 +1042,14 @@ export async function createGaussianSplatSystem(device, activeCameraBuffer) {
           entries: renderEntries,
         })
       : null;
+    particleSurfaceBindGroup =
+      renderEntries && !particleSurfaceError
+        ? device.createBindGroup({
+            label: "Splat / Particle Surface Bind Group",
+            layout: particleSurfacePipeline.getBindGroupLayout(0),
+            entries: renderEntries,
+          })
+        : null;
     // Auto-generated pipeline layouts carry distinct compatibility identities.
     // Even when shaders reference the same resources, the normal render bind
     // group is NOT compatible with xyzRenderPipeline's implicit layout.
@@ -955,6 +1107,9 @@ export async function createGaussianSplatSystem(device, activeCameraBuffer) {
     }
 
     accumulationTexture?.destroy();
+    particleSurfaceTexture?.destroy();
+    particleSurfaceTexture = null;
+    particleSurfaceView = null;
     xyzTexture?.destroy();
     xyzTexture = null;
     xyzView = null;
@@ -969,6 +1124,17 @@ export async function createGaussianSplatSystem(device, activeCameraBuffer) {
         GPUTextureUsage.TEXTURE_BINDING,
     });
     accumulationView = accumulationTexture.createView();
+    if (!particleSurfaceError) {
+      particleSurfaceTexture = device.createTexture({
+        label: "Splat / Visible Particle Surface",
+        size: [nextWidth, nextHeight],
+        format: "rgba16float",
+        usage:
+          GPUTextureUsage.RENDER_ATTACHMENT |
+          GPUTextureUsage.TEXTURE_BINDING,
+      });
+      particleSurfaceView = particleSurfaceTexture.createView();
+    }
     compositeBindGroup = device.createBindGroup({
       label: "Splat / Composite Bind Group",
       layout: compositePipeline.getBindGroupLayout(0),
@@ -1087,7 +1253,7 @@ export async function createGaussianSplatSystem(device, activeCameraBuffer) {
     return match ? match[1] : null;
   }
 
-  async function resolveLumaCaptureUrl(url) {
+  async function resolveLumaCaptureUrl(url, signal = null) {
     const uuid = lumaCaptureUuid(url);
     if (!uuid) return null;
 
@@ -1097,8 +1263,9 @@ export async function createGaussianSplatSystem(device, activeCameraBuffer) {
       "/public";
     let response;
     try {
-      response = await fetch(metadataUrl, { mode: "cors" });
+      response = await fetch(metadataUrl, { mode: "cors", signal });
     } catch (error) {
+      if (error?.name === "AbortError") throw error;
       throw new Error(
         "could not resolve Luma capture metadata: " +
         (error?.message ?? String(error))
@@ -1140,8 +1307,9 @@ export async function createGaussianSplatSystem(device, activeCameraBuffer) {
       }
       let metaResponse;
       try {
-        metaResponse = await fetch(metaUrl, { mode: "cors" });
+        metaResponse = await fetch(metaUrl, { mode: "cors", signal });
       } catch (error) {
+        if (error?.name === "AbortError") throw error;
         throw new Error(
           "could not fetch Luma Gaussian metadata: " +
           (error?.message ?? String(error))
@@ -1171,10 +1339,13 @@ export async function createGaussianSplatSystem(device, activeCameraBuffer) {
   }
 
   async function loadUrl(url) {
-    const generation = ++loadGeneration;
+    const { generation, controller } = beginLoad();
+    const signal = controller.signal;
     const trimmed = String(url ?? "").trim();
     if (!trimmed) {
-      if (generation !== loadGeneration) return count;
+      if (!loadIsCurrent(generation) || signal.aborted) {
+        throw supersededLoadError();
+      }
       sourceUrl = "";
       count = 0;
       syncVoxelSourceFlag();
@@ -1182,71 +1353,218 @@ export async function createGaussianSplatSystem(device, activeCameraBuffer) {
       return 0;
     }
 
-    const luma = await resolveLumaCaptureUrl(trimmed);
-    const fetchUrl = luma?.url ?? trimmed;
+    reportLoadProgress({
+      phase: "resolving",
+      label: trimmed,
+      loaded: 0,
+      total: null,
+    }, generation);
 
-    let response;
     try {
-      response = await fetch(fetchUrl, { mode: "cors" });
-    } catch (error) {
-      throw new Error(
-        "could not fetch remote splat (network/CORS): " +
-        (error?.message ?? String(error))
-      );
-    }
-    if (!response.ok) {
-      throw new Error("splat source " + response.status + ": " + fetchUrl);
-    }
+      const luma = await resolveLumaCaptureUrl(trimmed, signal);
+      const fetchUrl = luma?.url ?? trimmed;
 
-    let label = luma?.label ?? "remote splat";
-    if (!luma) {
+      let response;
       try {
-        const pathname = new URL(fetchUrl, location.href).pathname;
-        label = pathname.split("/").filter(Boolean).pop() || label;
-      } catch {}
-    }
-    let buffer = await response.arrayBuffer();
-    if (/\.zip(?:$|\?)/i.test(fetchUrl) || isZipArchive(buffer)) {
-      const extracted = await extractGaussianPlyFromZip(buffer);
-      buffer = extracted.buffer;
-      label += " / " + extracted.name;
-    }
+        response = await fetch(fetchUrl, { mode: "cors", signal });
+      } catch (error) {
+        if (error?.name === "AbortError") throw error;
+        throw new Error(
+          "could not fetch remote splat (network/CORS): " +
+          (error?.message ?? String(error))
+        );
+      }
+      if (!response.ok) {
+        throw new Error("splat source " + response.status + ": " + fetchUrl);
+      }
 
-    // A newer request may have started while metadata/network/ZIP work awaited.
-    // Stale loads must never commit buffers, bounds, or source identity.
-    if (generation !== loadGeneration) return count;
+      let label = luma?.label ?? "remote splat";
+      if (!luma) {
+        try {
+          const pathname = new URL(fetchUrl, location.href).pathname;
+          label = pathname.split("/").filter(Boolean).pop() || label;
+        } catch {}
+      }
 
-    sourceUrl = trimmed;
-    return loadArrayBuffer(
-      buffer,
-      label,
-      luma?.lumaMeta ? { lumaMeta: luma.lumaMeta } : {}
-    );
+      const contentLength = Number(response.headers.get("content-length"));
+      const total =
+        Number.isFinite(contentLength) && contentLength > 0
+          ? contentLength
+          : null;
+      let buffer = await readLoadStream(
+        response.body,
+        total,
+        label,
+        "download",
+        generation,
+        signal
+      );
+      if (!buffer) {
+        reportLoadProgress({
+          phase: "download",
+          label,
+          loaded: 0,
+          total,
+        }, generation);
+        buffer = await response.arrayBuffer();
+        reportLoadProgress({
+          phase: "download",
+          label,
+          loaded: buffer.byteLength,
+          total: total ?? buffer.byteLength,
+        }, generation);
+      }
+
+      if (/\.zip(?:$|\?)/i.test(fetchUrl) || isZipArchive(buffer)) {
+        reportLoadProgress({
+          phase: "extract",
+          label,
+          loaded: null,
+          total: null,
+        }, generation);
+        const extracted = await extractGaussianPlyFromZip(buffer);
+        buffer = extracted.buffer;
+        label += " / " + extracted.name;
+      }
+
+      if (!loadIsCurrent(generation) || signal.aborted) {
+        throw supersededLoadError();
+      }
+
+      reportLoadProgress({
+        phase: "parse",
+        label,
+        loaded: buffer.byteLength,
+        total: buffer.byteLength,
+      }, generation);
+      sourceUrl = trimmed;
+      const loadedCount = await loadArrayBuffer(
+        buffer,
+        label,
+        luma?.lumaMeta ? { lumaMeta: luma.lumaMeta } : {}
+      );
+      reportLoadProgress({
+        phase: "complete",
+        label,
+        loaded: buffer.byteLength,
+        total: buffer.byteLength,
+        count: loadedCount,
+      }, generation);
+      return loadedCount;
+    } catch (error) {
+      if (error?.name !== "AbortError" && loadIsCurrent(generation)) {
+        reportLoadProgress({
+          phase: "error",
+          label: trimmed,
+          message: error?.message ?? String(error),
+        }, generation);
+      }
+      throw error;
+    } finally {
+      if (loadIsCurrent(generation) && activeLoadAbortController === controller) {
+        activeLoadAbortController = null;
+      }
+    }
   }
 
   async function loadFile(file) {
-    const generation = ++loadGeneration;
-    let buffer = await file.arrayBuffer();
-    let label = file.name;
-    if (/\.zip$/i.test(file.name) || isZipArchive(buffer)) {
-      const extracted = await extractGaussianPlyFromZip(buffer);
-      buffer = extracted.buffer;
-      label += " / " + extracted.name;
+    const { generation, controller } = beginLoad();
+    const signal = controller.signal;
+    const initialLabel = file.name;
+    try {
+      const total =
+        Number.isFinite(file.size) && file.size > 0 ? file.size : null;
+      let buffer = null;
+      if (typeof file.stream === "function") {
+        buffer = await readLoadStream(
+          file.stream(),
+          total,
+          initialLabel,
+          "read",
+          generation,
+          signal
+        );
+      }
+      if (!buffer) {
+        reportLoadProgress({
+          phase: "read",
+          label: initialLabel,
+          loaded: 0,
+          total,
+        }, generation);
+        buffer = await file.arrayBuffer();
+        reportLoadProgress({
+          phase: "read",
+          label: initialLabel,
+          loaded: buffer.byteLength,
+          total: total ?? buffer.byteLength,
+        }, generation);
+      }
+
+      let label = initialLabel;
+      if (/\.zip$/i.test(file.name) || isZipArchive(buffer)) {
+        reportLoadProgress({
+          phase: "extract",
+          label,
+          loaded: null,
+          total: null,
+        }, generation);
+        const extracted = await extractGaussianPlyFromZip(buffer);
+        buffer = extracted.buffer;
+        label += " / " + extracted.name;
+      }
+      if (generation !== loadGeneration) return count;
+
+      reportLoadProgress({
+        phase: "parse",
+        label,
+        loaded: buffer.byteLength,
+        total: buffer.byteLength,
+      }, generation);
+      sourceUrl = file.name;
+      const loadedCount = await loadArrayBuffer(buffer, label);
+      reportLoadProgress({
+        phase: "complete",
+        label,
+        loaded: buffer.byteLength,
+        total: buffer.byteLength,
+        count: loadedCount,
+      }, generation);
+      return loadedCount;
+    } catch (error) {
+      if (error?.name !== "AbortError" && loadIsCurrent(generation)) {
+        reportLoadProgress({
+          phase: "error",
+          label: initialLabel,
+          message: error?.message ?? String(error),
+        }, generation);
+      }
+      throw error;
+    } finally {
+      if (loadIsCurrent(generation) && activeLoadAbortController === controller) {
+        activeLoadAbortController = null;
+      }
     }
-    if (generation !== loadGeneration) return count;
-    sourceUrl = file.name;
-    return loadArrayBuffer(buffer, label);
   }
 
   sortWorker.onmessage = (event) => {
     const message = event.data;
-    if (
-      message.type !== "order" ||
-      message.generation !== sortGeneration ||
-      !message.order
-    ) {
+    if (message.type !== "order" || !message.order) return;
+
+    if (message.generation !== sortGeneration) {
+      // The source changed while this sort was in flight. The ordering is
+      // stale, but its transferred scratch buffer is still reusable.
+      sortWorker.postMessage(
+        {
+          type: "recycle",
+          generation: sortGeneration,
+          order: message.order,
+        },
+        [message.order]
+      );
       return;
     }
+
     sortBusy = false;
     lastSortMilliseconds = message.milliseconds ?? 0;
     const orderBufferData = message.order;
@@ -1265,6 +1583,16 @@ export async function createGaussianSplatSystem(device, activeCameraBuffer) {
     );
     projectionDirty = true;
   };
+
+  function recoverSortWorker(error) {
+    error?.preventDefault?.();
+    sortBusy = false;
+    lastSortKey = "";
+    projectionDirty = true;
+    console.warn("Fox splat depth-sort worker error", error);
+  }
+  sortWorker.onerror = recoverSortWorker;
+  sortWorker.onmessageerror = recoverSortWorker;
 
   function requestDepthSort({
     cameraPosition,
@@ -1385,6 +1713,7 @@ export async function createGaussianSplatSystem(device, activeCameraBuffer) {
     renderScale = 0.6,
     sortHz = 30,
     nearFadeDistance = 0.05,
+    depthBias = 0,
     voxelIsoAlpha = 0.2,
     xyzCaptureThreshold = 0.15,
     diagnosticPosition = false,
@@ -1429,7 +1758,7 @@ export async function createGaussianSplatSystem(device, activeCameraBuffer) {
       translation[2],
       depthOcclusion ? 1 : 0,
     ], 20);
-    data.set([rotation[0], rotation[1], rotation[2], 0], 24);
+    data.set([rotation[0], rotation[1], rotation[2], Math.max(depthBias, 0)], 24);
     data.set([
       safeScale[0],
       safeScale[1],
@@ -1564,6 +1893,43 @@ export async function createGaussianSplatSystem(device, activeCameraBuffer) {
     return true;
   }
 
+  function encodeParticleSurface(encoder) {
+    if (
+      particleSurfaceError ||
+      !particleSurfaceView ||
+      !particleSurfaceBindGroup ||
+      !count
+    ) {
+      return false;
+    }
+
+    if (projectionDirty && visibleCount > 0) {
+      const projectPass = encoder.beginComputePass({
+        label: "Splat / Project Particle Surface",
+      });
+      projectPass.setPipeline(projectPipeline);
+      projectPass.setBindGroup(0, projectBindGroup);
+      projectPass.dispatchWorkgroups(Math.ceil(visibleCount / 64));
+      projectPass.end();
+      projectionDirty = false;
+    }
+
+    const surfacePass = encoder.beginRenderPass({
+      label: "Splat / Visible Particle Surface",
+      colorAttachments: [{
+        view: particleSurfaceView,
+        clearValue: { r: 0, g: 0, b: 0, a: 0 },
+        loadOp: "clear",
+        storeOp: "store",
+      }],
+    });
+    surfacePass.setPipeline(particleSurfacePipeline);
+    surfacePass.setBindGroup(0, particleSurfaceBindGroup);
+    if (visibleCount > 0) surfacePass.draw(4, visibleCount);
+    surfacePass.end();
+    return true;
+  }
+
   function encodeXYZCapture(encoder) {
     if (
       xyzCaptureError || !xyzCaptureRequested || !xyzView ||
@@ -1610,34 +1976,9 @@ export async function createGaussianSplatSystem(device, activeCameraBuffer) {
     clear.dispatchWorkgroups(Math.min(Math.ceil(VOXEL_COUNT / 256), 256), Math.ceil(VOXEL_COUNT / (256 * 256)));
     clear.end();
 
-    if (voxelSourceEnabled && count > 0) {
-      const voxelize = encoder.beginComputePass({
-        label: "Splat / Accumulate Optical Depth",
-      });
-      voxelize.setPipeline(voxelizePipeline);
-      voxelize.setBindGroup(0, voxelizeBindGroup);
-      voxelize.dispatchWorkgroups(Math.min(count, 65535), Math.ceil(count / 65535));
-      voxelize.end();
-
-      encoder.copyBufferToBuffer(opticalDepthBuffer, VOXEL_COUNT * 4, voxelIndirectBuffer, 0, 12);
-      const finalize = encoder.beginComputePass({
-        label: "Splat / Reconstruct Signed Distance",
-      });
-      finalize.setPipeline(voxelFinalizePipeline);
-      finalize.setBindGroup(0, voxelFinalizeBindGroup);
-      finalize.dispatchWorkgroupsIndirect(voxelIndirectBuffer, 0);
-      finalize.end();
-      // 24 Jacobi sweeps cover an eight-cell band, including diagonal paths.
-      // Even parity leaves the final field in voxelBuffer.
-      for (let iteration = 0; iteration < 24; iteration++) {
-        const parity = iteration % 2;
-        const pass = encoder.beginComputePass({ label: "Splat / Re-distance " + (iteration + 1) });
-        pass.setPipeline(redistancePipelines[parity]);
-        pass.setBindGroup(0, redistanceGroups[parity]);
-        pass.dispatchWorkgroupsIndirect(voxelIndirectBuffer, 0);
-        pass.end();
-      }
-    }
+    // Gaussian geometry is TSDF-only. This legacy dense buffer is now
+    // just the conventional analytic staging lattice, so encoding here
+    // intentionally performs only the clear above.
     voxelDirty = false;
     return true;
   }
@@ -1647,11 +1988,12 @@ export async function createGaussianSplatSystem(device, activeCameraBuffer) {
     loadFile,
     updateFrame,
     encodeRender,
+    encodeParticleSurface,
     encodeVoxelize,
-    setVoxelizeEnabled(enabled, invalidate = true) {
-      const next = !!enabled;
-      if (next === voxelSourceEnabled) return;
-      voxelSourceEnabled = next;
+    setVoxelizeEnabled(_enabled, invalidate = true) {
+      // Kept for saved-config/API compatibility. Direct Gaussian optical
+      // voxelization is retired; Gaussian geometry is published through TSDF.
+      voxelSourceEnabled = false;
       syncVoxelSourceFlag();
       if (invalidate) voxelDirty = true;
     },
@@ -1664,6 +2006,8 @@ export async function createGaussianSplatSystem(device, activeCameraBuffer) {
     get count() { return count; },
     get visibleCount() { return visibleCount; },
     get coverageView() { return accumulationView; },
+    get particleSurfaceView() { return particleSurfaceView; },
+    get particleSurfaceError() { return particleSurfaceError; },
     get xyzView() { return xyzView; },
     get xyzWidth() { return accumulationWidth; },
     get xyzHeight() { return accumulationHeight; },

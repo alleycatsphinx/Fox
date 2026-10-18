@@ -121,10 +121,11 @@ self.onmessage = (event) => {
 
   if (message.type === "recycle") {
     if (
-      message.generation === generation &&
       message.order &&
       typeof message.order.byteLength === "number"
     ) {
+      // Order buffers are untyped scratch storage; they are safe to reuse
+      // across source generations.
       recycledOrderBuffer = message.order;
     }
     return;

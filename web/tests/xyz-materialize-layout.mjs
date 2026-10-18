@@ -25,6 +25,11 @@ const device = {
     return {bindGroupLayouts: desc.bindGroupLayouts};
   },
   createComputePipeline(desc) {
+    if (desc.compute.entryPoint === "sourceGridFieldMain") {
+      assert.equal(desc.layout, "auto");
+      calls.push(desc.compute.entryPoint);
+      return {entryPoint:desc.compute.entryPoint};
+    }
     assert.notEqual(desc.layout, "auto");
     assert.equal(desc.layout.bindGroupLayouts[0].type, "explicit-layout");
     calls.push(desc.compute.entryPoint);
@@ -56,7 +61,7 @@ assert.equal(result.voxelizeBindGroup.layout,result.materializeBindGroupLayout);
 assert.match(host,/pass\.setBindGroup\(\s*0, xyzOnlyRequested \? xyzVoxelizeBindGroup : voxelizeBindGroup/);
 assert(!host.includes("bindGroupLayouts: [voxelizePipeline.getBindGroupLayout(0)]"));
 assert.deepEqual(calls, [
-  "explicit-layout","pipeline-layout","voxelizeMain","xyzVoxelizeMain",
+  "explicit-layout","pipeline-layout","sourceGridFieldMain","voxelizeMain","xyzVoxelizeMain",
   "Voxel / Materialize Bind Group","Voxel / Independent XYZ Materialize Bind Group"
 ]);
 console.log("Fox materialization pipelines share a legal explicit GPU layout");

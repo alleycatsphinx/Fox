@@ -25,21 +25,31 @@ export function createNavigationSystem(device, fieldModule, configBuffer, initia
     usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
   });
 
-  const pipeline = device.createComputePipeline({
-    label: "Navigation / Resolve",
-    layout: "auto",
-    compute: { module: fieldModule, entryPoint: "navigationMain" },
-  });
+  let pipeline = null;
+  let bindGroup = null;
 
-  const bindGroup = device.createBindGroup({
-    label: "Navigation / Bind Group",
-    layout: pipeline.getBindGroupLayout(0),
-    entries: [
-      { binding: 0, resource: { buffer: configBuffer } },
-      { binding: 4, resource: { buffer: requestBuffer } },
-      { binding: 5, resource: { buffer: stateBuffer } },
-    ],
-  });
+  function setVoxelResources(voxelResources) {
+    pipeline = device.createComputePipeline({
+      label: "Navigation / Resolve",
+      layout: "auto",
+      compute: { module: fieldModule, entryPoint: "navigationMain" },
+    });
+    bindGroup = device.createBindGroup({
+      label: "Navigation / Bind Group",
+      layout: pipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: configBuffer } },
+        { binding: 4, resource: { buffer: requestBuffer } },
+        { binding: 5, resource: { buffer: stateBuffer } },
+        { binding: 6, resource: { buffer: voxelResources.voxelConfigBuffer } },
+        { binding: 7, resource: { buffer: voxelResources.pageTableBuffer } },
+        { binding: 9, resource: { buffer: voxelResources.brickDistanceBuffer } },
+        { binding: 15, resource: { buffer: voxelResources.refinedDistanceBuffer } },
+        { binding: 20, resource: { buffer: voxelResources.refinedNodeBuffer } },
+        { binding: 25, resource: { buffer: voxelResources.grandchildDistanceBuffer } },
+      ],
+    });
+  }
 
   let telemetryPending = false;
   let telemetryBusy = false;
@@ -59,7 +69,8 @@ export function createNavigationSystem(device, fieldModule, configBuffer, initia
 
   function writeIntent({
     movement = [0, 0, 0],
-    collisionEnabled = false,
+    collisionDistanceField = false,
+    collisionVoxels = false,
     travelTarget = null,
     travelAlpha = 0,
   } = {}) {
@@ -67,7 +78,9 @@ export function createNavigationSystem(device, fieldModule, configBuffer, initia
     request[0] = movement[0];
     request[1] = movement[1];
     request[2] = movement[2];
-    request[3] = collisionEnabled ? 1 : 0;
+    request[3] =
+      (collisionDistanceField ? 1 : 0) |
+      (collisionVoxels ? 2 : 0);
     if (travelTarget) {
       request[4] = travelTarget[0];
       request[5] = travelTarget[1];
@@ -78,6 +91,7 @@ export function createNavigationSystem(device, fieldModule, configBuffer, initia
   }
 
   function encode(encoder) {
+    if (!pipeline || !bindGroup) return;
     const pass = encoder.beginComputePass({ label: "navigation" });
     pass.setPipeline(pipeline);
     pass.setBindGroup(0, bindGroup);
@@ -128,6 +142,7 @@ export function createNavigationSystem(device, fieldModule, configBuffer, initia
 
   return {
     stateBuffer,
+    setVoxelResources,
     writeIntent,
     setPosition,
     encode,

@@ -7,11 +7,12 @@ const shader = await readFile(new URL("../src/shaders/field.wgsl", import.meta.u
 const html = await readFile(new URL("../index.html", import.meta.url), "utf8");
 
 assert.equal(CONFIG_BYTES, 784);
-assert.match(main, /CONFIG_SCHEMA_VERSION = 42/);
-const schemaDeclarationIndex = main.indexOf("const CONFIG_SCHEMA_VERSION = 42;");
-const schemaFirstUseIndex = main.indexOf('configStatus.textContent = "v" + CONFIG_SCHEMA_VERSION;');
+assert.match(main, /CONFIG_SCHEMA_VERSION = 43/);
+const schemaDeclarationIndex = main.indexOf("const CONFIG_SCHEMA_VERSION = 43;");
+const schemaFirstUseIndex = main.indexOf('version: CONFIG_SCHEMA_VERSION', schemaDeclarationIndex);
 assert.ok(schemaDeclarationIndex >= 0);
 assert.ok(schemaFirstUseIndex > schemaDeclarationIndex);
+assert.match(main, /configStatus\.textContent = ""/);
 assert.match(main, /function migrateV23ToV24/);
 assert.match(main, /function migrateV24ToV25/);
 assert.match(main, /function migrateV25ToV26/);
@@ -31,6 +32,7 @@ assert.match(main, /function migrateV38ToV39/);
 assert.match(main, /function migrateV39ToV40/);
 assert.match(main, /function migrateV40ToV41/);
 assert.match(main, /function migrateV41ToV42/);
+assert.match(main, /function migrateV42ToV43/);
 assert.match(main, /e\.code === "KeyP"/);
 assert.match(main, /function togglePause\(\)/);
 assert.match(main, /if \(paused\) return/);
@@ -40,21 +42,21 @@ assert.match(main, /camera\.velocity/);
 assert.match(main, /e\.code === "KeyO"/);
 assert.match(main, /function setOrbitMode/);
 assert.match(main, /cameraOrbitEnabled: false/);
-assert.match(main, /field\(\"orbit camera\", \"cameraOrbitEnabled\"/);
+assert.match(main, /field\(\"orbit view\", \"cameraOrbitEnabled\"/);
 assert.match(main, /spec\.key === \"cameraOrbitEnabled\"/);
 assert.match(main, /setOrbitMode\(camera\.mode !== "orbit", \{ requestPointerLock: true \}\)/);
 assert.match(main, /cpuInput\.cameraOrbitEnabled = orbitEnabled/);
 assert.match(main, /canvas\.requestPointerLock/);
 assert.match(main, /setOrbitMode\(camera\.mode !== "orbit", \{ requestPointerLock: true \}\)/);
 assert.match(main, /camera\.mode === "orbit"/);
-assert.match(main, /camera orbit/);
-assert.match(main, /camera move/);
-assert.match(main, /camera look/);
-assert.match(main, /camera locked/);
-assert.match(main, /camera free/);
+assert.match(main, /view orbit/);
+assert.match(main, /view move/);
+assert.match(main, /view look/);
+assert.match(main, /view locked/);
+assert.match(main, /view free/);
 assert.match(main, /navigationSystem\.setPosition\(travel\.stop\)/);
 assert.match(main, /function refreshCameraStatus/);
-assert.match(main, /interactionCrosshair\.hidden = mode !== "locked"/);
+assert.match(main, /interactionCrosshair\.hidden = !pointerAvailable/);
 assert.match(main, /function updateInteractionCrosshair\(now\) \{[\s\S]*refreshCameraStatus\(\)/);
 const voxelRevisionStart = main.indexOf("function syncVoxelSourceRevision()");
 const voxelRevisionEnd = main.indexOf("function frame(", voxelRevisionStart);
@@ -116,10 +118,9 @@ assert.match(main, /"sceneRotationVelocity"/);
 assert.doesNotMatch(main, /subgroup\("rotation of rotation"/);
 
 const thresholdControls = main.match(/field\("threshold", "field", 0/g) ?? [];
-assert.equal(thresholdControls.length, 1);
-assert.doesNotMatch(main, /field\("threshold", "fractalBRotationB", 3/);
-assert.match(shader, /let shiftedDistance = localSample\.distance - thresholdOffset/);
-assert.doesNotMatch(shader, /norm \* threshold/);
+assert.equal(thresholdControls.length, 0);
+assert.doesNotMatch(shader, /thresholdOffset|thresholdScale|shiftedDistance/);
+assert.match(shader, /localSample\.distance \* worldScale/);
 assert.match(main, /fieldToggle\.label = "distance field"/);
 assert.match(main, /distanceFieldRender\.name = "distance field"/);
 assert.match(main, /nestedConfigGroup\(ui\)/);
@@ -129,29 +130,34 @@ assert.match(main, /toggle\.label = "telemetry"/);
 assert.match(main, /sourceRender\.name = "systems"/);
 assert.match(main, /const encoder = removeConfigGroup\("encoder"\)/);
 assert.match(main, /encodingSourceFields = sourceEncode\.fields/);
-assert.match(main, /splatToggle\.label = "gaussian splat"/);
+assert.match(main, /splatToggle\.label = "gaussian TSDF"/);
 assert.match(main, /sourceDataAfterMoves\.fields\.unshift\(/);
 assert.match(main, /nestedConfigGroup\(encoder\)/);
 const encodingBlockStart = main.indexOf('encoder.name = "encoding"');
 const encodingBlockEnd = main.indexOf("sourceDataAfterMoves.fields.unshift(", encodingBlockStart);
 const encodingBlock = main.slice(encodingBlockStart, encodingBlockEnd);
 assert.doesNotMatch(encodingBlock, /field\("distance field", "fieldVoxelizeEnabled"/);
-assert.doesNotMatch(encodingBlock, /field\("gaussian splat", "splatVoxelizeEnabled"/);
+assert.doesNotMatch(encodingBlock, /field\("gaussian TSDF", "splatVoxelizeEnabled"/);
 assert.doesNotMatch(encodingBlock, /actionField\("clear", "clearEncoding"/);
 assert.doesNotMatch(encodingBlock, /field\("streaming", "encoderStreaming"/);
-const encodingSculptIndex = encodingBlock.indexOf('...(sculpt ? [sculpt] : [])');
-const encodingAdaptiveIndex = encodingBlock.indexOf('...(adaptiveSubdivision ? [adaptiveSubdivision] : [])');
-assert.ok(encodingSculptIndex >= 0 && encodingSculptIndex < encodingAdaptiveIndex);
+assert.doesNotMatch(encodingBlock, /\.\.\.\(sculpt \? \[sculpt\]/);
+assert.match(encodingBlock, /\.\.\.\(adaptiveSubdivision \? \[adaptiveSubdivision\]/);
+assert.match(main, /sourceDataAfterMoves\.fields\.splice\(/);
+assert.match(main, /Math\.max\(distanceFieldIndex, 0\)/);
 
 const dataRootStart = main.indexOf("sourceDataAfterMoves.fields.unshift(");
 const dataRootEnd = main.indexOf(");", dataRootStart) + 2;
 const dataRoot = main.slice(dataRootStart, dataRootEnd);
 assert.match(dataRoot, /\.\.\.encodingSourceFields/);
-assert.match(dataRoot, /actionField\("clear", "clearEncoding", "Clear"\)/);
-assert.match(dataRoot, /field\("streaming", "encoderStreaming"/);
+assert.match(dataRoot, /actionField\("data", "encodeEncoding", "\[encode\]"\)/);
+assert.match(dataRoot, /actionField\("data", "clearEncoding", "\[clear\]"\)/);
+assert.match(dataRoot, /field\("mode", "encoderStreaming"/);
+assert.match(dataRoot, /label: "single frame"/);
+assert.match(dataRoot, /label: "every frame"/);
 assert.match(dataRoot, /nestedConfigGroup\(encoder\)/);
 assert.match(main, /removeDirectSubgroup\(rendering\.fields, "voxel"\)/);
-assert.match(main, /renderDiagnostics\.fields\.push\(voxels\)/);
+assert.match(main, /fields: \[\s*renderDiagnostics,\s*\.\.\.\(voxels \? \[voxels\] : \[]\)/);
+assert.match(main, /subgroup\("display", diagnosticDisplayFields/);
 assert.match(main, /analysisPanel\.classList\.add\("subgroup"\)/);
 assert.match(main, /field\("kernels", "kernelsUiEnabled"/);
 assert.match(main, /function trackedFrameEncoder/);
@@ -182,7 +188,7 @@ for (const key of [
 assert.match(shader, /fn materialFractalFunction\(/);
 assert.match(shader, /fn materialFractalBFunction\(/);
 assert.match(shader, /fn materialAsteroidFunction\(/);
-assert.match(shader, /baseColor \*= mix\(vec3<f32>\(1\.0\), functionColor, weight\)/);
+assert.match(shader, /materialColor \*= mix\(vec3<f32>\(1\.0\), functionColor, weight\)/);
 
 assert.match(main, /const pointerLocked = document\.pointerLockElement === canvas/);
 assert.match(main, /mouseX: pointerLocked \? 0 : fluidPointer\.x/);
@@ -230,19 +236,28 @@ assert.match(main, /function migrateV38ToV39\(/);
 assert.match(main, /function migrateV39ToV40\(/);
 assert.match(main, /function migrateV40ToV41\(/);
 assert.match(main, /function migrateV41ToV42\(/);
+assert.match(main, /function migrateV42ToV43\(/);
 assert.match(main, /voxelShading: \{/);
 
-assert.match(main, /enabled: \(\) => cpuInput\.particleRenderEnabled/);
+assert.match(main, /field\("splats", "particleSplatsEnabled"/);
 assert.doesNotMatch(main, /cpuInput\.particleRenderEnabled \|\| cpuInput\.particleEdgesEnabled/);
-assert.match(main, /cpuInput\.particleRenderEnabled &&[\s\S]*cpuInput\.particleEdgesEnabled/);
+const particleRenderKernel = main.slice(
+  main.indexOf('name: "particles-render"'),
+  main.indexOf('name: "fluid-render"')
+);
+assert.match(particleRenderKernel, /cpuInput\.particleRenderEnabled/);
+assert.match(particleRenderKernel, /cpuInput\.particleSplatsEnabled/);
+assert.match(particleRenderKernel, /cpuInput\.particleEdgesEnabled/);
 
-assert.match(main, /let splatVoxelStagePending = false/);
-assert.match(main, /!splatVoxelizedThisFrame/);
-assert.match(main, /splatVoxelStagePending = true/);
+assert.doesNotMatch(main, /splatVoxelStagePending/);
+assert.match(main, /name: "source-grid-conventional-clear"/);
+assert.match(main, /name: "source-grid-field"/);
 assert.match(main, /encodingSourceSelected\(\) &&[\s\S]*voxelSystem\.rebuildRequested/);
 assert.doesNotMatch(main, /cpuInput\.voxelPreviewEnabled \|\| cpuInput\.voxelWireframeEnabled[\s\S]*voxelSystem\.rebuildRequested/);
-assert.match(main, /cpuInput\.encoderStreaming &&[\s\S]*cpuInput\.fieldVoxelizeEnabled/);
-assert.match(main, /cpuInput\.encoderStreaming &&[\s\S]*cpuInput\.splatVoxelizeEnabled/);
+assert.match(main, /cpuInput\.encoderStreaming && encodingSourceSelected\(\)/);
+assert.match(main, /clearEncoding\(\{ clearXYZ: false, refresh: false \}\);[\s\S]*requestEncodingBlit\(\)/);
+assert.match(main, /fieldVoxelize: cpuInput\.fieldVoxelizeEnabled/);
+assert.match(main, /voxelize: cpuInput\.splatVoxelizeEnabled/);
 assert.match(main, /subgroup\("adaptive fps"/);
 assert.match(main, /field\("enable", "adaptiveFpsEnabled"/);
 assert.match(main, /field\("target fps", "adaptiveFpsTarget"/);
@@ -260,36 +275,58 @@ assert.match(main, /function renderPresetList\(\)/);
 assert.match(main, /encoderBlitOnLoad: false/);
 assert.match(main, /field\(\"blit on load\", \"encoderBlitOnLoad\"/);
 assert.match(main, /blitOnLoad: cpuInput\.encoderBlitOnLoad/);
-assert.match(main, /cpuInput\.encoderStreaming \|\| cpuInput\.encoderBlitOnLoad/);
 assert.match(main, /const blitOnLoadRequested = encoding\.blitOnLoad === true/);
+assert.doesNotMatch(main, /restoreEncodingSources/);
+assert.match(main, /cpuInput\.fieldVoxelizeEnabled = sources\.fieldVoxelize/);
 assert.match(main, /consumeBlitOnLoad = true/);
-assert.match(main, /!cpuInput\.encoderBlitOnLoad/);
 assert.match(main, /function reorderPreset\(draggedId, targetId, placeAfter = false\)/);
 assert.match(main, /row\.draggable = true/);
 assert.match(main, /row\.addEventListener\(\"dragstart\"/);
 assert.match(main, /row\.addEventListener\(\"dragover\"/);
 assert.match(main, /row\.addEventListener\(\"drop\"/);
-assert.match(main, /writePresetStore\(presets\);[\s\S]*syncDemoPresetOrder\(presets\)/);
+assert.match(main, /if \(!writePresetStore\(presets\)\) return false;[\s\S]*syncDemoPresetOrder\(presets\)/);
 assert.match(html, /\.preset-row\.dragging/);
 assert.match(html, /\.preset-row\.drop-before/);
 assert.match(html, /\.preset-row\.drop-after/);
-assert.match(main, /localStorage\.setItem\(CONFIG_STORAGE_KEY, JSON\.stringify\(normalized\)\)/);
+assert.match(main, /persistCurrent = false/);
+assert.match(main, /const persistAppliedConfig = \(\) => \{/);
+assert.match(main, /queueMicrotask\(\(\) => \{/);
+assert.match(main, /if \(!splatNeedsLoad\) persistAppliedConfig\(\)/);
+assert.match(main, /applyConfig\(preset\.config, \{[\s\S]*persistCurrent: true/);
+assert.doesNotMatch(main, /JSON\.stringify\(normalized\)/);
 assert.doesNotMatch(main, /preset\.config = normalized/);
 assert.match(main, /window\.prompt\("Preset name"\)/);
-assert.match(html, /id="presets-config">Presets<\/button>/);
-assert.match(html, /id="export-config">Export<\/button>/);
-assert.match(main, /function exportEverything\(\)/);
-assert.match(main, /kind: "fox-state-export"/);
-assert.match(main, /currentConfig: liveConfig/);
-assert.match(main, /savedConfig/);
-assert.match(main, /presetStore/);
-assert.match(main, /exportConfigButton\.addEventListener\("click", exportEverything\)/);
-assert.match(html, /id="config-preset-spacer"/);
+assert.doesNotMatch(html, /id="presets-config"/);
+assert.doesNotMatch(html, /id="export-config"/);
+assert.doesNotMatch(html, /id="config-preset-spacer"/);
+assert.match(html, /id="config-footer"/);
+assert.match(html, /id="control-scroll"/);
+assert.match(main, /CONFIG_LIBRARY_STORAGE_KEY = "fox\.configuration\.library"/);
+assert.match(main, /function renderConfigPanelMode\(\)/);
+assert.match(main, /function setConfigPanelMode\(mode\)/);
+assert.match(main, /function bindConfigModeDropdown\(details, path, defaultOpen = false\)/);
+assert.match(main, /configModeDropdownState\[path\] = details\.open/);
+assert.match(main, /bindConfigModeDropdown\(details, "tree:" \+ path/);
+assert.match(main, /bindConfigModeDropdown\(root, "root", true\)/);
+assert.match(main, /bindConfigModeDropdown\(demos, "demos", true\)/);
+assert.match(main, /bindConfigModeDropdown\(quicks, "quicks", true\)/);
+assert.match(main, /configModeDropdownState = \{\};[\s\S]*closePrecisionPanel\(\)/);
+assert.doesNotMatch(main, /configModeDropdownState = configDropdownStateSnapshot\(\)/);
+assert.match(main, /function captureSubConfiguration\(path\)/);
+assert.match(main, /function applySubConfiguration\(values, label\)/);
+assert.match(main, /function quickSaveConfiguration\(\)/);
+assert.match(main, /function quickLoadConfiguration\(\)/);
+assert.match(main, /function exportConfigurationBundle/);
+assert.match(main, /function importConfigurationBundle/);
+assert.match(main, /kind: "fox-configuration-library"/);
+assert.match(main, /exportConfigurationBundle\("fox-before-import"\)/);
 assert.match(html, /id="preset-modal" hidden/);
-assert.match(html, /id="save-preset"[^>]*>Save as preset<\/button>/);
+assert.doesNotMatch(html, /id="save-preset"/);
 assert.match(html, /id="preset-list"/);
-assert.match(main, /"\u25fc"/);
-assert.match(main, /"\u25fb"/);
+assert.match(main, /onLabel: options\.onLabel \?\? "on"/);
+assert.match(main, /offLabel: options\.offLabel \?\? "off"/);
+assert.match(main, /button\.classList\.toggle\("active", active\)/);
+assert.match(main, /button\.setAttribute\("aria-pressed", String\(active\)\)/);
 assert.doesNotMatch(main, /name: "scene sources"/);
 assert.doesNotMatch(main, /name: "voxel prototype"/);
 
@@ -308,7 +345,54 @@ const softShadow = shader.slice(
 );
 assert.ok(softShadow.length > 0);
 assert.doesNotMatch(softShadow, /config\.reserved\.w/);
-assert.match(softShadow, /length\(config\.light\.xyz - p\)/);
+assert.match(softShadow, /length\(config\.light\.xyz - origin\)/);
+assert.match(softShadow, /surfaceEnvelope = max/);
+assert.doesNotMatch(softShadow, /config\.march\.z/);
+assert.match(softShadow, /let conservativeAdvance = select/);
+assert.match(softShadow, /shadowSample\.lowerBound/);
+
+assert.match(softShadow, /max\(hitEpsilon\(distance\), normalEpsilon\(distance\)\)/);
+assert.doesNotMatch(softShadow, /activeCameraPosition\(\)/);
+assert.doesNotMatch(softShadow, /config\.farPlane/);
+assert.match(softShadow, /i < 64u/);
+assert.match(softShadow, /softnessK/);
+assert.doesNotMatch(shader, /effectEnabled\(EFFECT_SHADOWS\) && NoL > 0\.0/);
+assert.match(shader, /let shadowNormal = select\(-n, n, dot\(n, l\) >= 0\.0\)/);
+
+const shadowProbe = shader.slice(
+  shader.indexOf("fn shadowProbeScale("),
+  shader.indexOf("fn ambientOcclusion(", shader.indexOf("fn shadowProbeScale("))
+);
+assert.ok(shadowProbe.length > 0);
+assert.doesNotMatch(shadowProbe, /pixelFootprint/);
+
+const fieldNormalBlock = shader.slice(
+  shader.indexOf("fn fieldNormalWithEpsilon("),
+  shader.indexOf("fn voxelNormal(", shader.indexOf("fn fieldNormalWithEpsilon("))
+);
+assert.match(fieldNormalBlock, /return normalize\(n\)/);
+
+const visualShadeBlock = shader.slice(
+  shader.indexOf("fn shade("),
+  shader.indexOf("fn cameraRay(", shader.indexOf("fn shade("))
+);
+assert.match(visualShadeBlock, /let diffuseNoL = select\(1\.0, NoL, effectEnabled\(EFFECT_DIFFUSE\)\)/);
+assert.match(visualShadeBlock, /let surfaceColor = select\(vec3<f32>\(1\.0\), materialColor, materialEnabled\)/);
+assert.match(visualShadeBlock, /if \(effectEnabled\(EFFECT_LIGHT\)\) \{/);
+assert.match(visualShadeBlock, /ambientContribution =[\s\S]*config\.atmosphere\.x[\s\S]*config\.ambientColor\.rgb[\s\S]*\* ao/);
+assert.match(main, /field\("light", "lightEnabled"/);
+assert.match(main, /field\("ambient and occlusion", "ambientOcclusionEnabled"/);
+assert.match(main, /if \(cpuInput\.lightEnabled\) mask \|= EFFECT_LIGHT/);
+assert.doesNotMatch(main, /ambientEnabled|albedoEnabled/);
+assert.match(shader, /let effort = clamp\(f32\(hit\.steps\) \/ max\(config\.field\.x, 1\.0\), 0\.0, 1\.0\)/);
+
+const colorSpecBlock = main.slice(
+  main.indexOf("function setColorSpec("),
+  main.indexOf("function syncNumericControl(", main.indexOf("function setColorSpec("))
+);
+assert.match(colorSpecBlock, /current\.slice\(3\)/);
+
+assert.doesNotMatch(visualShadeBlock, /baseColor[\s\S]{0,80}config\.atmosphere\.x[\s\S]{0,80}config\.ambientColor\.rgb/);
 
 const snapshot = main.slice(
   main.indexOf("function configSnapshot()"),
@@ -335,6 +419,34 @@ assert.match(main, /details\.dataset\.configCategory = group\.name/);
 assert.match(main, /tints: \{/);
 assert.match(main, /const savedTints = saved\.ui\?\.tints \?\? \{\}/);
 
+const voxelFieldMain = shader.slice(
+  shader.indexOf("fn voxelFieldMain"),
+  shader.indexOf("@compute @workgroup_size(8, 8, 1)\nfn fieldMain")
+);
+assert.match(voxelFieldMain, /let voxelWins =/);
+assert.match(voxelFieldMain, /voxelHit\.distance < analyticHit\.distance/);
+assert.match(voxelFieldMain, /color = shade\(hit, direction, voxelSurface\)/);
+assert.doesNotMatch(
+  voxelFieldMain,
+  /if \(useVoxel\) \{\s*hit = traceVoxel/
+);
+
+
+const displayVisibilityStart = main.indexOf("function applyDisplayVisibility()");
+const displayVisibilityEnd = main.indexOf("\nlet demoRunning", displayVisibilityStart);
+const displayVisibility = main.slice(displayVisibilityStart, displayVisibilityEnd);
+assert.match(displayVisibility, /hud\.hidden = !cpuInput\.telemetryUiEnabled/);
+assert.match(displayVisibility, /kernelHud\.hidden = !cpuInput\.kernelsUiEnabled/);
+assert.match(displayVisibility, /presetModal\.hidden = presetsHidden/);
+assert.match(displayVisibility, /refreshCameraStatus\(\)/);
+assert.match(displayVisibility, /refreshPanelVisibility\(\)/);
+assert.match(html, /#hud\[hidden\], #kernel-hud\[hidden\] \{ display:none; \}/);
+assert.match(html, /<button id="speed-minus">\[ - \]<\/button>/);
+assert.match(html, /<button id="speed-plus">\[ \+ \]<\/button>/);
+assert.match(html, /class="speed-velocity-label">velocity<\/span>/);
+assert.doesNotMatch(html, /id="speed-value"/);
+assert.match(main, /CAMERA_SPEED_HUD_LABELS = \["slowest", "slow", "mid", "fast", "fastest"\]/);
+assert.match(main, /cameraSpeedGear\.textContent = CAMERA_SPEED_HUD_LABELS\[gearIndex\]/);
 console.log("Fox QoL, shading, and configuration tests passed");
 
 assert.doesNotMatch(main, /particles\.fields\.splice\([\s\S]*particleRenderEnabled/);
@@ -356,13 +468,17 @@ assert.match(main, /applyConfigDropdownState\(saved\.ui\?\.dropdowns\)/);
 assert.match(main, /field\("star number", "starControl", 0/);
 assert.match(main, /field\("star scale", "starControl", 1/);
 assert.match(main, /field\("x", "starRotationVelocity", 0/);
+assert.match(main, /field\("x", "lightRotationVelocity", 0/);
+assert.match(main, /rotationAnimation: \[\.\.\.state\.lightRotationVelocity\]/);
+assert.match(main, /assignVector\(state\.lightRotationVelocity, light\.rotationAnimation\)/);
+assert.match(main, /rotateSplatEulerPoint\(state\.light, lightPhase\)/);
 assert.match(shader, /let count = max\(config\.starControl\.x/);
 assert.match(shader, /let size = max\(config\.starControl\.y/);
 assert.match(shader, /let rawRotationPhase = config\.starRotationVelocity\.xyz \* config\.time/);
 assert.match(shader, /if \(count <= 0\.0\) \{ return vec3<f32>\(0\.0\); \}/);
 assert.match(shader, /mix\(0\.075, 0\.34, rarity\) \* size/);
-assert.match(main, /subgroup\("preset demo"/);
-assert.match(main, /actionField\("start", "startPresetDemo", "Start preset demo"\)/);
+assert.match(main, /subgroup\("demos"/);
+assert.match(main, /actionField\("start", "startPresetDemo", "Start demo"\)/);
 assert.match(main, /if \(action === "startPresetDemo"\)/);
 assert.match(main, /field\("active", "demoModeEnabled"/);
 assert.match(main, /field\(\s*"duration coefficient \(seconds\)",\s*"demoDurationSeconds"/);
@@ -371,13 +487,13 @@ assert.match(main, /function stopDemoMode\(\)/);
 assert.match(main, /function updateDemoMode\(now\)/);
 assert.match(main, /collapseControlsForDemo/);
 assert.match(main, /stopDemoButton\.addEventListener\("click"/);
-assert.match(main, /field\("camera status", "cameraStatusEnabled"/);
+assert.match(main, /field\("motion", "cameraStatusEnabled"/);
 assert.match(main, /cameraStatus\.hidden = !cpuInput\.cameraStatusEnabled/);
 assert.match(html, /id="stop-demo"[^>]*hidden>Stop Demo<\/button>/);
 assert.match(html, /#camera-status \{/);
 assert.match(html, /bottom:12px/);
 assert.match(html, /id="demo-preset-status" hidden/);
-assert.match(html, /#demo-preset-status \{ top:12px; \}/);
+assert.match(html, /#demo-preset-status \{[^}]*top:12px/);
 assert.match(main, /document\.body\.append\(cameraStatus, demoPresetStatus\)/);
 assert.match(main, /demoPresetStatus\.textContent = preset\.name/);
 assert.match(main, /demoPresetStatus\.hidden = false/);
@@ -397,7 +513,7 @@ assert.match(html, /\.move-to-indicator/);
 assert.match(main, /<svg viewBox="0 0 48 64"/);
 assert.match(main, /M24 58V10M9 25L24 10L39 25/);
 assert.match(html, /stroke-width:1\.4/);
-assert.match(html, /width:52px; height:68px/);
+assert.match(html, /width:26px; height:34px/);
 assert.match(main, /function sculptBottomPlaneFallback\(clientX, clientY\)/);
 assert.match(main, /voxelSystem\.volumeMin\[1\]/);
 assert.match(main, /hit\?\.position \?\? sculptBottomPlaneFallback\(clientX, clientY\)/);
@@ -420,7 +536,11 @@ assert.match(main, /subgroup\("asteroid"/);
 assert.match(main, /field\("roughness", "render", 3/);
 assert.match(main, /field\("refractive index", "paletteB", 3/);
 assert.doesNotMatch(main, /field\("intensity", "paletteB", 3/);
-assert.match(main, /String.fromCharCode\(183\) \+ " " \+ mode\.toUpperCase\(\)/);
+assert.match(html, /data-view-mode="locked"/);
+assert.match(html, /data-view-mode="orbit"/);
+assert.match(html, /data-view-mode="free"/);
+assert.match(main, /button\.dataset\.viewMode === mode/);
+assert.match(main, /button\.disabled = travelling/);
 assert.doesNotMatch(main, /mode === "locked" \? "free"/);
 assert.match(shader, /select\(config\.paletteB\.a, config\.voxelMaterial\.a, voxelSurface\)/);
 assert.match(shader, /let fresnel0 =/);
@@ -431,8 +551,10 @@ assert.ok(shadeBlock.length > 0);
 assert.doesNotMatch(shadeBlock, /faceNormalToRay\(surfaceNormal, ray\)/);
 assert.match(shadeBlock, /let n = normalize\(surfaceNormal\)/);
 assert.match(shadeBlock, /let NoV = clamp\(dot\(n, v\), 0\.0, 1\.0\) \+ 1e-5/);
-assert.match(shadeBlock, /let Fr = baseColor \* \(\(D \* V\) \* F\.x\)/);
-assert.match(shadeBlock, /ambientSpecular =[\s\S]*baseColor[\s\S]*F_Schlick\(NoV, f0\)\.x/);
+assert.match(shadeBlock, /let Fr = surfaceColor \* \(\(D \* V\) \* F\.x\)/);
+assert.match(shadeBlock, /let toLight = config\.light\.xyz - hit\.position/);
+assert.match(shadeBlock, /let l = toLight \/ lightDistance/);
+assert.doesNotMatch(shadeBlock, /activeCameraPosition\(\)/);
 
 assert.match(main, /likelyPrematureNormalization/);
 assert.doesNotMatch(main, /localStorage\.setItem\(CONFIG_STORAGE_KEY, JSON\.stringify\(\{[\s\S]*configSnapshot\(\)[\s\S]*savedAt: migrated\.savedAt/);
@@ -442,6 +564,22 @@ assert.match(main, /function interactionClientPoint\(\)/);
 assert.match(main, /function updateInteractionPointer\(event\)/);
 assert.match(main, /function canvasUvFromClient\(clientX, clientY\)/);
 assert.match(main, /async function sculptPickAt\(clientX, clientY\)/);
+assert.match(main, /async function readTerrainPickAt\(clientX, clientY\)/);
+assert.match(main, /if \(sculptPickBusy\) return undefined/);
+assert.match(main, /if \(fieldHit === undefined\) return undefined/);
+assert.match(main, /if \(hit === undefined\) return undefined/);
+assert.match(main, /voxelHit\.distance < analyticHit\.distance/);
+assert.match(main, /const MOVE_TO_HOVER_MS = 1500/);
+assert.match(main, /moveToReady = stableFor >= MOVE_TO_HOVER_MS/);
+assert.match(main, /cpuInput\.sculptEnabled \|\| !moveToReady \|\| !interactionPickHit/);
+assert.match(main, /interactionCrosshair\.classList\.toggle\("travel-ready", moveToReady\)/);
+assert.match(main, /if \(overControls\) return/);
+assert.match(html, /id="sculpt-hud" hidden/);
+assert.match(html, /id="velocity-value"/);
+assert.match(main, /refreshConfigHistoryButtons\(\);[\s\S]*?let cameraMeasuredVelocity = 0;[\s\S]*?refreshCameraStatus\(\);/);
+assert.match(html, /class="travel-ready-arrow"/);
+assert.match(html, /#camera-status\.travelling/);
+assert.match(main, /sculptHud\.hidden = !cpuInput\.voxelPreviewEnabled/);
 assert.match(main, /interactionCrosshair\.style\.left = x \+ "px"/);
 assert.match(main, /interactionCrosshair\.style\.top = y \+ "px"/);
 assert.match(main, /const \[clientX, clientY\] = interactionClientPoint\(\)/);
@@ -469,3 +607,85 @@ assert.match(
   main,
   /const demoOnReload = cpuInput\.demoModeOnReload;[\s\S]*loadPreset\(id, \{ recordHistory: false \}\);[\s\S]*cpuInput\.demoModeOnReload = demoOnReload/
 );
+
+// Lifecycle/resource regression coverage.
+assert.match(main, /function releaseTransientInputState\(\)[\s\S]*keys\.clear\(\)/);
+assert.match(main, /addEventListener\("blur", releaseTransientInputState\)/);
+assert.match(
+  main,
+  /visibilitychange[\s\S]*document\.hidden[\s\S]*releaseTransientInputState\(\)[\s\S]*stopRendering\(\)/
+);
+assert.match(main, /controlsTitle\.addEventListener\("pointercancel"[\s\S]*panelDrag = null/);
+assert.match(main, /controlsTitle\.addEventListener\("lostpointercapture"[\s\S]*panelDrag = null/);
+assert.match(main, /controlsPanel\.addEventListener\("pointercancel"[\s\S]*panelResize = null/);
+assert.match(main, /controlsPanel\.addEventListener\("lostpointercapture"[\s\S]*panelResize = null/);
+assert.match(main, /presetHeader\.addEventListener\("lostpointercapture"[\s\S]*presetPanelDrag = null/);
+assert.match(
+  main,
+  /window\.addEventListener\("resize"[\s\S]*applyPanelGeometry\(panelGeometrySnapshot\(\)\)[\s\S]*refreshControls\(\)/
+);
+assert.match(main, /cpuInput\.presetsPanelPosition = \[presetLeft, presetTop\]/);
+assert.match(main, /WASDQE \/ Z reset \/ right faster/);
+assert.match(
+  main,
+  /function writeLocalStorageJson\(key, value, label = "state"\)[\s\S]*try \{[\s\S]*localStorage\.setItem\(key, JSON\.stringify\(value\)\)[\s\S]*catch/
+);
+assert.match(main, /function writePresetStore\(presets\)[\s\S]*return writeLocalStorageJson/);
+assert.match(main, /function writeConfigLibrary\(entries\)[\s\S]*return writeLocalStorageJson/);
+assert.doesNotMatch(main, /localStorage\.setItem\(PRESET_STORAGE_KEY/);
+assert.doesNotMatch(main, /localStorage\.setItem\(CONFIG_LIBRARY_STORAGE_KEY/);
+
+assert.match(main, /function releaseTransientInputState\(\)[\s\S]*camera\.velocity\.fill\(0\)/);
+assert.match(
+  main,
+  /sessionStorage\.setItem\("fox\.encodingRestart"[\s\S]*catch \(error\)[\s\S]*restart save failed/
+);
+
+// Successful Save-menu actions should return to the main configuration UI;
+// cancelled/failed saves remain in the Save browser because the transition is
+// guarded by each save function's boolean result.
+assert.match(
+  main,
+  /if \(promptSaveLibraryEntry\(entry\.kind, entry\.path, entry\)\) \{\s*setConfigPanelMode\("configuration"\)/
+);
+assert.match(
+  main,
+  /if \(promptSaveLibraryEntry\("sub", path\)\) \{\s*setConfigPanelMode\("configuration"\)/
+);
+assert.match(
+  main,
+  /if \(promptSaveLibraryEntry\("full", CONFIG_LIBRARY_FULL_PATH\)\) \{\s*setConfigPanelMode\("configuration"\)/
+);
+assert.match(
+  main,
+  /if \(saveDemoConfiguration\(preset\)\) \{\s*setConfigPanelMode\("configuration"\)/
+);
+assert.match(
+  main,
+  /if \(saveDemoConfiguration\(\)\) \{\s*setConfigPanelMode\("configuration"\)/
+);
+assert.match(
+  main,
+  /if \(quickSaveConfiguration\(\)\) \{\s*setConfigPanelMode\("configuration"\)/
+);
+
+// Fractal material coordinates must remain spatially stable under tiny
+// camera-dependent ray-march hit-position differences. Raw deep iterates grow
+// exponentially with fractal scale, so material functions normalize each orbit
+// sample and never feed the raw final iterate into procedural color.
+const fractalMaterialStart = shader.indexOf("fn materialFractalFunction");
+const fractalMaterialEnd = shader.indexOf("fn materialFractalBFunction", fractalMaterialStart);
+const fractalMaterial = shader.slice(fractalMaterialStart, fractalMaterialEnd);
+assert.match(fractalMaterial, /let scaleMagnitude = max\(abs\(scale\), 1e-4\)/);
+assert.match(fractalMaterial, /inverseScale = inverseScale \/ scaleMagnitude/);
+assert.match(fractalMaterial, /let stableOrbit = abs\(p\) \* inverseScale/);
+assert.match(fractalMaterial, /let weight = 1\.0 \/ \(fi \* fi\)/);
+assert.match(fractalMaterial, /let source = orbit \/ max\(orbitWeight, 1e-6\)/);
+assert.doesNotMatch(fractalMaterial, /mix\(abs\(p\), orbit/);
+
+const fractalBMaterialStart = shader.indexOf("fn materialFractalBFunction");
+const fractalBMaterialEnd = shader.indexOf("fn materialAsteroidFunction", fractalBMaterialStart);
+const fractalBMaterial = shader.slice(fractalBMaterialStart, fractalBMaterialEnd);
+assert.match(fractalBMaterial, /let stableOrbit = abs\(p\) \* inverseScale/);
+assert.match(fractalBMaterial, /branches = branches \+ branch \* weight/);
+assert.doesNotMatch(fractalBMaterial, /mix\(abs\(p\), orbit/);

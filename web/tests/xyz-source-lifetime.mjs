@@ -8,7 +8,7 @@ const field = await readFile(new URL("../src/shaders/field.wgsl", import.meta.ur
 
 const flagStart = splat.indexOf("  function syncVoxelSourceFlag() {");
 const flagEnd = splat.indexOf("  async function loadArrayBuffer(", flagStart);
-const controlsStart = splat.indexOf("    setVoxelizeEnabled(enabled, invalidate = true) {");
+const controlsStart = splat.indexOf("    setVoxelizeEnabled(_enabled, invalidate = true) {");
 const controlsEnd = splat.indexOf("    setFieldDepthView(view)", controlsStart);
 assert(flagStart > 0 && flagEnd > flagStart);
 assert(controlsStart > 0 && controlsEnd > controlsStart);
@@ -33,7 +33,7 @@ const script = [
 ].join("\n");
 vm.runInNewContext(script, context);
 context.controls.setVoxelizeEnabled(true, false);
-assert.equal(writes.at(-1), 1, "ordinary Gaussian source turns on");
+assert.equal(writes.at(-1), 0, "direct Gaussian optical source stays retired");
 context.controls.setVoxelizeEnabled(false, false);
 assert.equal(writes.at(-1), 0, "ordinary Gaussian source turns off independently");
 
@@ -43,4 +43,4 @@ assert.doesNotMatch(main,/setXYZSourceActive/);
 assert.match(field,/xyzIndependentPages\[XYZ_VOXEL_COUNT\] != 0u/);
 assert.match(field,/return opUnion\(conventional, xyz\)/);
 assert.match(main,/field\("resident bricks", "xyzBrickStatus"/);
-console.log("Gaussian and camera TSDF lifecycles are independent and union only at field sampling");
+console.log("Gaussian geometry remains TSDF-only while analytic and camera TSDF sources union at field sampling");

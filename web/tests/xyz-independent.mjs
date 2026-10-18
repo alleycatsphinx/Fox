@@ -41,7 +41,7 @@ const control={
   splatVoxelizeEnabled:false,
   encoderStreaming:false,
 };
-const context={cpuInput:control,xyzMerged:true,
+const context={cpuInput:control,xyzMerged:true,encodingRequested:false,
   currentVoxelMode(){return 1;},
   encodingSourceSelected(){return true;},
   voxelSystem:{writeConfig(...args){lastArgs=args;}}};
@@ -62,7 +62,7 @@ control.fieldVoxelizeEnabled=true;
 assert.equal(check(),false,"analytic source selection disables XYZ-only restriction");
 control.fieldVoxelizeEnabled=false;
 control.splatVoxelizeEnabled=true;
-assert.equal(check(),false,"Gaussian source selection permits source union");
+assert.equal(check(),true,"Gaussian selection still materializes the TSDF-only source");
 control.splatVoxelizeEnabled=false;
 context.xyzMerged=false;
 assert.equal(check(),false,"no captured XYZ source never activates XYZ-only");
@@ -115,9 +115,12 @@ assert.match(page,/if \(xyzOnly\) \{\s*generate = xyzPage;/,
   "camera-only allocations must be limited to XYZ pages");
 assert.match(page,/if \(xyzPage\) \{\s*generate = true;/,
   "XYZ pages must still union with a deliberately selected field");
-assert.match(page,/if \(splatPageSupported\(pageCoord\)\) \{\s*generate = true;/,
-  "conventional Gaussian page allocation must remain supported");
-assert.match(page,/generate = config\.sourceControl\.y != 0u/);
+assert.match(
+  page,
+  /generate = splatPageSupported\(pageCoord\);/,
+  "unified conventional source-grid support mask must drive page allocation"
+);
+assert.doesNotMatch(page,/generate = config\.sourceControl\.y != 0u/);
 assert.match(xyz,/fn xyzClearSurfaceMain/);
 assert.doesNotMatch(xyz,/fn xyzComposeMain/);
 assert.match(xyz,/xyzSplatField\[index\]/);
@@ -133,11 +136,17 @@ assert.match(field,/let xyz = xyzStandaloneSample\(p\)/);
 assert.match(field,/return opUnion\(conventional, xyz\)/);
 assert.match(xyzHost,/function encodeMerge\(encoder\)/);
 assert.doesNotMatch(host,/replaceBaseline:/);
-assert.match(host,/state\.sourceControl\[3\] = cpuInput\.splatVoxelizeEnabled/);
+assert.match(host,/state\.sourceControl\[3\] = 0/);
 assert.doesNotMatch(xyz,/fn xyzResetCompositeMain/);
 assert.doesNotMatch(xyzHost,/composePipeline/);
 assert.match(xyzHost,/merge\.setPipeline\(mergePipeline\)/);
-assert.match(host,/splatSystem\.voxelSourceEnabled/);
+assert.doesNotMatch(
+  host.slice(
+    host.indexOf('name: "source-grid-conventional-clear"'),
+    host.indexOf('name: "voxelize"')
+  ),
+  /splatSystem\.voxelSourceEnabled/
+);
 assert.doesNotMatch(host,/xyzRestorePending/);
 assert.doesNotMatch(host,/xyzRestorePending/);
 assert.doesNotMatch(host,/setXYZSourceActive/);

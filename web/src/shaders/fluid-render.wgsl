@@ -84,6 +84,8 @@ struct FluidConfig {
   colorPressureNegative: vec4<f32>,
   colorPressurePositive: vec4<f32>,
   colorVorticity: vec4<f32>,
+  renderFeatureA: vec4<f32>,
+  renderFeatureB: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> config: Config;
@@ -275,6 +277,42 @@ fn fluidTestVisual(world: vec3<f32>, segment: f32) -> FluidVisual {
   return FluidVisual(color, clamp(alpha, 0.0, 0.80));
 }
 
+fn fluidFeatureEnabled(bit: u32) -> bool {
+  return (fluidConfig.control.w & bit) != 0u;
+}
+
+fn fluidBump3y(x: vec3<f32>, yoffset: vec3<f32>) -> vec3<f32> {
+  let y = vec3<f32>(1.0) - x * x - yoffset;
+  return clamp(y, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn fluidSpectralZucconi6(x0: f32) -> vec3<f32> {
+  let x = clamp(x0, 0.0, 1.0);
+  let c1 = vec3<f32>(3.54585104, 2.93225262, 2.41593945);
+  let x1 = vec3<f32>(0.69549072, 0.49228336, 0.27699880);
+  let y1 = vec3<f32>(0.02312639, 0.15225084, 0.52607955);
+  let c2 = vec3<f32>(3.90307140, 3.21182957, 3.96587128);
+  let x2 = vec3<f32>(0.11748627, 0.86755042, 0.66077860);
+  let y2 = vec3<f32>(0.84897130, 0.88445281, 0.73949448);
+  return fluidBump3y(c1 * (x - x1), y1)
+    + fluidBump3y(c2 * (x - x2), y2);
+}
+
+fn fluidVorticityGradient(value0: f32) -> vec3<f32> {
+  let signedGain = fluidConfig.renderFeatureB.w;
+  var value = value0;
+  if (signedGain < 0.0) {
+    value = 1.0 - value;
+  }
+  value = clamp(value * abs(signedGain), 0.0, 1.0);
+  value = mix(
+    fluidConfig.colorVorticity.x,
+    fluidConfig.colorVorticity.y,
+    value
+  );
+  return fluidSpectralZucconi6(clamp(value, 0.0, 1.0));
+}
+
 fn fluidVisual(coord: vec3<u32>, segment: f32) -> FluidVisual {
   let index = fluidIndex(coord);
   let value = fluidValue(index);
@@ -283,125 +321,93 @@ fn fluidVisual(coord: vec3<u32>, segment: f32) -> FluidVisual {
   let speed = length(velocity);
   let u = fluidAcousticU(index);
   let v = fluidAcousticV(index);
-  let acousticEnergy = dot(u,u) + dot(v,v);
+  let acousticEnergy = dot(u, u) + dot(v, v);
   let pressure = u.x;
-  let divergence =
-    fluidRenderSafeScalar(fluidDivergence[index], 128.0);
-  let mode = fluidConfig.control.w;
-  let densityGain = max(fluidConfig.render.x, 0.0);
-  let acousticGain = max(fluidConfig.render.y, 0.0);
 
-  var color = fluidConfig.colorLow.rgb;
-  var scalar = 0.0;
-  var opacityScale = 1.0;
+  var colorSum = vec3<f32>(0.0);
+  var weightSum = 0.0;
 
-  if (mode == 1u) {
-    scalar = dye;
-    opacityScale = clamp(fluidConfig.colorDye.a, 0.0, 1.0);
-    color = mix(
-      fluidConfig.colorLow.rgb,
-      fluidConfig.colorDye.rgb,
-      clamp(dye * opacityScale, 0.0, 1.0)
-    );
-  } else if (mode == 2u) {
-    scalar = acousticEnergy * acousticGain;
-    let uWeight =
-      abs(u.x) * clamp(fluidConfig.colorAcousticU.a, 0.0, 1.0);
-    let vWeight =
-      (abs(u.y) + 0.5 * length(v)) *
-      clamp(fluidConfig.colorAcousticV.a, 0.0, 1.0);
-    let weight = max(uWeight + vWeight, 1e-6);
-    color = (
-      fluidConfig.colorAcousticU.rgb * uWeight +
-      fluidConfig.colorAcousticV.rgb * vWeight
-    ) / weight;
-    opacityScale = clamp(weight, 0.0, 1.0);
-  } else if (mode == 3u) {
-    scalar = abs(pressure) * acousticGain;
-    opacityScale = pressureAlpha(pressure);
-    color = pressureColor(pressure);
-  } else if (mode == 4u) {
-    scalar = speed;
-    opacityScale = clamp(fluidConfig.colorSpeed.a, 0.0, 1.0);
-    var direction = vec3<f32>(0.5);
-    if (speed > 1e-6) {
-      direction = normalize(velocity) * 0.5 + vec3<f32>(0.5);
-    }
-    color = direction * fluidConfig.colorSpeed.rgb;
-  } else if (mode == 5u) {
-    let vort = fluidCurlMagnitude(vec3<i32>(coord));
-    scalar = vort;
-    opacityScale = clamp(fluidConfig.colorVorticity.a, 0.0, 1.0);
-    color = mix(
-      fluidConfig.colorLow.rgb,
-      fluidConfig.colorVorticity.rgb,
-      clamp(vort * opacityScale, 0.0, 1.0)
-    );
-  } else if (mode == 6u) {
-    scalar = abs(divergence);
-    opacityScale = pressureAlpha(divergence);
-    color = pressureColor(divergence);
-  } else {
-    let dyeMix = clamp(dye, 0.0, 1.0);
-    let acousticAmplitude = sqrt(max(acousticEnergy, 0.0));
-    let acousticMix = clamp(acousticAmplitude * acousticGain, 0.0, 1.0);
-    let pressureMix = clamp(abs(pressure) * 0.65, 0.0, 1.0);
-
-    let uWeight =
-      abs(u.x) * clamp(fluidConfig.colorAcousticU.a, 0.0, 1.0);
-    let vWeight =
-      (abs(u.y) + 0.5 * length(v)) *
-      clamp(fluidConfig.colorAcousticV.a, 0.0, 1.0);
-    let waveWeight = max(uWeight + vWeight, 1e-6);
-    let waveColor = (
-      fluidConfig.colorAcousticU.rgb * uWeight +
-      fluidConfig.colorAcousticV.rgb * vWeight
-    ) / waveWeight;
-
-    var combinedColor = mix(
-      fluidConfig.colorLow.rgb,
-      fluidConfig.colorDye.rgb,
-      dyeMix * clamp(fluidConfig.colorDye.a, 0.0, 1.0)
-    );
-    combinedColor = mix(
-      combinedColor,
-      waveColor,
-      acousticMix * 0.65 * clamp(waveWeight, 0.0, 1.0)
-    );
-    // Pressure is a global projection field, not fluid density. Let it tint
-    // visible fluid, but never allow low-amplitude pressure across the whole
-    // box to create opacity and black out the frame.
-    color = mix(
-      combinedColor,
-      pressureColor(pressure),
-      pressureMix * 0.25 * pressureAlpha(pressure)
-    );
-
-    let acousticOpacity = max(
-      acousticEnergy * 0.25 * acousticGain *
-      max(
-        clamp(fluidConfig.colorAcousticU.a, 0.0, 1.0),
-        clamp(fluidConfig.colorAcousticV.a, 0.0, 1.0)
-      ) - 1e-5,
-      0.0
-    );
-    scalar = max(
-      dye * clamp(fluidConfig.colorDye.a, 0.0, 1.0),
-      acousticOpacity
-    );
+  if (fluidFeatureEnabled(1u)) {
+    let weight = max(dye * max(fluidConfig.render.x, 0.0), 0.0);
+    colorSum += fluidConfig.colorDye.rgb * weight;
+    weightSum += weight;
   }
 
-  // Integrate opacity in world distance. Multiplying by grid resolution made
-  // the same physical volume 64x denser at the default 64^3 resolution and
-  // quickly turned low-amplitude acoustic state into a nearly opaque blanket.
+  if (fluidFeatureEnabled(2u)) {
+    let opacity = clamp(fluidConfig.renderFeatureA.x, 0.0, 1.0);
+    let gain = max(fluidConfig.renderFeatureA.y, 0.0);
+    let weight = clamp(abs(pressure) * gain, 0.0, 1.0) * opacity;
+    let pressureColorValue = select(
+      fluidConfig.colorPressureNegative.rgb,
+      fluidConfig.colorPressurePositive.rgb,
+      pressure >= 0.0
+    );
+    colorSum += pressureColorValue * weight;
+    weightSum += weight;
+  }
+
+  if (fluidFeatureEnabled(4u)) {
+    let opacity = clamp(fluidConfig.renderFeatureA.z, 0.0, 1.0);
+    let gain = max(fluidConfig.renderFeatureA.w, 0.0);
+    let amplitude = sqrt(max(acousticEnergy, 0.0));
+    let weight = clamp(amplitude * gain, 0.0, 1.0) * opacity;
+    let uWeight = abs(u.x);
+    let vWeight = abs(u.y) + 0.5 * length(v);
+    let total = max(uWeight + vWeight, 1e-6);
+    let uvColor =
+      (fluidConfig.colorAcousticU.rgb * uWeight
+      + fluidConfig.colorAcousticV.rgb * vWeight) / total;
+    colorSum += uvColor * weight;
+    weightSum += weight;
+  }
+
+  if (fluidFeatureEnabled(8u)) {
+    let opacity = clamp(fluidConfig.renderFeatureB.x, 0.0, 1.0);
+    let signedGain = fluidConfig.renderFeatureB.y;
+    let gain = abs(signedGain);
+    var amount = clamp(speed * gain, 0.0, 1.0);
+    if (signedGain < 0.0) {
+      amount = 1.0 - amount;
+    }
+    var directionColor = fluidConfig.colorSpeed.rgb;
+    if (speed > 1e-8) {
+      directionColor = normalize(abs(velocity));
+    }
+    let velocityColor = clamp(
+      mix(fluidConfig.colorSpeed.rgb, directionColor, amount),
+      vec3<f32>(0.0),
+      vec3<f32>(1.0)
+    );
+    let weight = amount * opacity;
+    colorSum += velocityColor * weight;
+    weightSum += weight;
+  }
+
+  if (fluidFeatureEnabled(16u)) {
+    let opacity = clamp(fluidConfig.renderFeatureB.z, 0.0, 1.0);
+    let vort = fluidCurlMagnitude(vec3<i32>(coord));
+    let amount = clamp(
+      vort * abs(fluidConfig.renderFeatureB.w),
+      0.0,
+      1.0
+    );
+    let weight = amount * opacity;
+    colorSum += fluidVorticityGradient(vort) * weight;
+    weightSum += weight;
+  }
+
+  let color = select(
+    fluidConfig.colorLow.rgb,
+    colorSum / max(weightSum, 1e-6),
+    weightSum > 1e-6
+  );
+
   let opticalDepth =
-    densityGain *
-    max(scalar, 0.0) *
-    max(segment, 1e-6) *
-    clamp(fluidConfig.colorLow.a, 0.0, 1.0) *
-    opacityScale;
+    weightSum
+    * max(segment, 1e-6)
+    * clamp(fluidConfig.colorLow.a, 0.0, 1.0);
   let alpha = 1.0 - exp(-opticalDepth);
-  return FluidVisual(color, clamp(alpha,0.0,0.98));
+  return FluidVisual(color, clamp(alpha, 0.0, 0.98));
 }
 
 struct VertexOut {

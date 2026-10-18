@@ -8,7 +8,7 @@ const splatJS = await readFile(new URL("../src/splat.js", import.meta.url), "utf
 const main = await readFile(new URL("../src/main.js", import.meta.url), "utf8");
 
 assert.match(shader,/weighted\.xyz \/ coverage/);
-assert.match(shader,/atomicOr\(&occupancy\[index\], 1u\)/);
+assert.match(shader,/atomicOr\(&capturePages\[pageIndex\], 1u\)/);
 assert.match(shader,/atomicAdd\(&counts\[0\], 1u\)/);
 assert.match(shader,/world - settings\.boundsMin\.xyz/);
 assert.match(splatShader,/fn compositedSplatPosition\(in: VertexOut\) -> vec4<f32>/);
@@ -52,6 +52,16 @@ const device={
   createCommandEncoder() {
     return {
       clearBuffer(){passes.push("device-clear");},
+      beginComputePass(args) {
+        const call={label:args.label};
+        passes.push(call);
+        return {
+          setPipeline(){},
+          setBindGroup(){},
+          dispatchWorkgroups(x,y){passes.push([x,y]);},
+          end(){},
+        };
+      },
       finish(){return {kind:"clear"};},
     };
   },
@@ -61,8 +71,8 @@ const device={
   }
 };
 try {
-  const xyz=await createXYZOccupancyEncoder(device,128);
-  assert.equal(pipelines.length,1);
+  const xyz=await createXYZOccupancyEncoder(device,128,{id:"shared-source"},128);
+  assert.equal(pipelines.length,4);
   assert.equal(xyz.hasPositionView,false);
   xyz.setPositionView({name:"weighted_xyz"});
   assert.equal(xyz.hasPositionView,true);
@@ -87,7 +97,15 @@ try {
     width:60,height:35,boundsMin:[-0.5,-0.5,-0.5],boundsMax:[0.5,0.5,0.5],
   }),false);
   const result=await xyz.poll();
-  assert.deepEqual(result,{occupied:2,coveredPixels:4,dimension:128,width:60,height:35,captureNumber:1});
+  assert.deepEqual(result,{
+    occupied:2,
+    coveredPixels:4,
+    accumulated:true,
+    dimension:128,
+    width:60,
+    height:35,
+    captureNumber:1,
+  });
   assert.equal(xyz.pending,false);
   assert.equal(xyz.clear(),true);
   assert.equal(xyz.result,null);
@@ -96,6 +114,7 @@ try {
   assert.equal(uniforms[8],128);
   assert(Math.abs(uniforms[9]-0.2)<1e-5);
   assert.equal(uniforms[10],3);
+  assert.equal(uniforms[11],1);
   assert.deepEqual(Array.from(uniforms.slice(12,15)),[0,0,-1]);
   assert.deepEqual(Array.from(uniforms.slice(16,19)),[0,0,1]);
   assert.deepEqual(Array.from(uniforms.slice(20,23)),[1,0,0]);

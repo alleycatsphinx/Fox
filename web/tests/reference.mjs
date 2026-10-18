@@ -129,7 +129,7 @@ function fractalDistance(point) {
   }
 
   const norm = Math.pow(Math.abs(rs[3]), -(state.fractalIterations + 1));
-  return Math.max(p[0], p[1], p[2]) * norm - norm * state.field[0];
+  return Math.max(p[0], p[1], p[2]) * norm;
 }
 
 const golden = [

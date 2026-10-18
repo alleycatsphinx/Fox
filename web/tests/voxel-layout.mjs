@@ -100,15 +100,27 @@ const mainHost = await readFile(
   "utf8"
 );
 
-assert.match(shader, /let fieldEnabled = config\.sourceControl\.y != 0u/);
-assert.match(shader, /let gaussianEnabled = splatVoxelEnabled\(\)/);
+assert.match(shader, /fn sourceGridFieldMain/);
+assert.match(shader, /fn conventionalVoxelSourceSample/);
+assert.match(shader, /generate = splatPageSupported\(pageCoord\)/);
+const conventionalStart = shader.indexOf("fn conventionalVoxelSourceSample");
+const conventionalEnd = shader.indexOf(
+  "@compute @workgroup_size(256)",
+  conventionalStart
+);
+assert.ok(conventionalStart >= 0 && conventionalEnd > conventionalStart);
+assert.doesNotMatch(
+  shader.slice(conventionalStart, conventionalEnd),
+  /mapScene\(p\)/
+);
 assert.match(voxelHost, /VOXEL_CONFIG_BYTES = 64/);
 assert.match(mainHost, /cpuInput\.fieldVoxelizeEnabled/);
 assert.match(mainHost, /cpuInput\.splatVoxelizeEnabled/);
-assert.match(mainHost, /field\("streaming", "encoderStreaming"/);
-assert.match(mainHost, /actionField\("clear", "clearEncoding", "Clear"\)/);
+assert.match(mainHost, /field\("mode", "encoderStreaming"/);
+assert.match(mainHost, /actionField\("data", "clearEncoding", "\[clear\]"\)/);
+assert.match(mainHost, /actionField\("data", "encodeEncoding", "\[encode\]"\)/);
 assert.match(mainHost, /function requestEncodingBlit\(\)/);
-assert.match(mainHost, /function clearEncoding\(\)/);
+assert.match(mainHost, /function clearEncoding\(\{ clearXYZ = true, refresh = true \} = \{\}\)/);
 assert.match(voxelHost, /let hasEncoding = false/);
 assert.match(voxelHost, /hasEncoding = true/);
 assert.match(voxelHost, /hasEncoding = false/);
@@ -116,9 +128,9 @@ assert.match(voxelHost, /get hasEncoding\(\) \{ return hasEncoding; \}/);
 assert.match(mainHost, /!cpuInput\.voxelPreviewEnabled/);
 assert.match(mainHost, /!voxelSystem\.hasEncoding/);
 assert.match(mainHost, /voxelSystem\.rebuildRequested/);
-assert.match(mainHost, /voxelEncodedThisFrame[\s\S]*!cpuInput\.encoderStreaming[\s\S]*!cpuInput\.encoderBlitOnLoad/);
-assert.match(mainHost, /cpuInput\.fieldVoxelizeEnabled = false/);
-assert.match(mainHost, /cpuInput\.splatVoxelizeEnabled = false/);
+assert.match(mainHost, /fieldVoxelize: cpuInput\.fieldVoxelizeEnabled/);
+assert.match(mainHost, /voxelize: cpuInput\.splatVoxelizeEnabled/);
+assert.doesNotMatch(mainHost, /voxelEncodedThisFrame[\s\S]{0,500}cpuInput\.fieldVoxelizeEnabled = false/);
 assert.match(mainHost, /cpuInput\.encoderStreaming && encodingSourceSelected\(\)/);
 assert.match(mainHost, /syncVoxelSourceRevision\(\);\s*writeCurrentVoxelConfig\(\)/);
 assert.match(mainHost, /function cameraFreeLookActive\(\)/);
@@ -150,7 +162,7 @@ assert.match(voxelHost, /function applySculptStroke/);
 assert.match(voxelHost, /function writeSculptState/);
 assert.match(mainHost, /subgroup\("sculpt"/);
 assert.match(mainHost, /field\("enabled", "sculptEnabled"/);
-assert.match(mainHost, /field\("add \(off = remove\)", "sculptAdd"/);
+assert.match(mainHost, /field\("mode", "sculptAdd"/);
 assert.match(mainHost, /field\("radius", "sculptRadius"/);
 assert.match(mainHost, /async function sculptPickAt\(clientX, clientY\)/);
 assert.match(mainHost, /function stampSculpt/);

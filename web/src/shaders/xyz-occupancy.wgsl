@@ -15,7 +15,7 @@ struct XyzSettings {
 };
 @group(0) @binding(0) var weightedPositions: texture_2d<f32>;
 @group(0) @binding(1) var<uniform> settings: XyzSettings;
-@group(0) @binding(2) var<storage, read_write> occupancy: array<atomic<u32>>;
+@group(0) @binding(2) var<storage, read_write> capturePages: array<atomic<u32>>;
 @group(0) @binding(3) var<storage, read_write> counts: array<atomic<u32>>;
 
 @compute @workgroup_size(8, 8)
@@ -37,11 +37,16 @@ fn xyzCaptureMain(@builtin(global_invocation_id) id: vec3<u32>) {
   }
   let dimension = u32(settings.params.x);
   if (dimension == 0u) { return; }
-  // Match the 128-sample Gaussian distance lattice (N-1 intervals).
-  let voxel = vec3<u32>(round(normalized * f32(dimension - 1u)));
-  let index = voxel.x + dimension * (voxel.y + dimension * voxel.z);
+  // Capture diagnostics only need a compact 16^3 support map. Persistent
+  // high-resolution TSDF data lives in xyzSplatField and is never overwritten
+  // by this surface-observation pass.
+  let page = min(
+    vec3<u32>(floor(normalized * 16.0)),
+    vec3<u32>(15u)
+  );
+  let pageIndex = page.x + 16u * (page.y + 16u * page.z);
   atomicAdd(&counts[1], 1u);
-  if (atomicOr(&occupancy[index], 1u) == 0u) {
+  if (atomicOr(&capturePages[pageIndex], 1u) == 0u) {
     atomicAdd(&counts[0], 1u);
   }
 }
@@ -60,13 +65,34 @@ fn xyzLinearDispatchIndex(id: vec3<u32>) -> u32 {
   return id.x + id.y * XYZ_DISPATCH_ROW_INVOCATIONS;
 }
 
-fn xyzOrderedEncode(value: f32) -> u32 {
-  let bits = bitcast<u32>(value);
-  return select(~bits, bits ^ 0x80000000u, value >= 0.0);
+const XYZ_PACKED_DISTANCE_RANGE: f32 = 0.125;
+const XYZ_MAX_FUSION_WEIGHT: u32 = 256u;
+
+fn xyzPackedWeight(bits: u32) -> u32 {
+  return bits >> 16u;
 }
-fn xyzOrderedDecode(bits: u32) -> f32 {
-  return bitcast<f32>(select(~bits, bits ^ 0x80000000u, (bits & 0x80000000u) != 0u));
+
+fn xyzPackedDistance(bits: u32) -> f32 {
+  let signedBits = bitcast<i32>((bits & 0xffffu) << 16u) >> 16;
+  return
+    f32(signedBits) /
+    32767.0 *
+    XYZ_PACKED_DISTANCE_RANGE;
 }
+
+fn xyzPackDistanceWeight(distance: f32, weight: u32) -> u32 {
+  let normalized = clamp(
+    distance / XYZ_PACKED_DISTANCE_RANGE,
+    -1.0,
+    1.0
+  );
+  let signedDistance = i32(round(normalized * 32767.0));
+  let distanceBits = bitcast<u32>(signedDistance) & 0xffffu;
+  return
+    (min(weight, XYZ_MAX_FUSION_WEIGHT) << 16u) |
+    distanceBits;
+}
+
 @compute @workgroup_size(256)
 fn xyzMergeMain(@builtin(global_invocation_id) id: vec3<u32>) {
   let index = xyzLinearDispatchIndex(id);
@@ -134,9 +160,56 @@ fn xyzMergeMain(@builtin(global_invocation_id) id: vec3<u32>) {
     max(settings.params.z, 1.0) * length(cell);
   if (abs(signedDistance) > truncation) { return; }
 
+  let candidate = clamp(
+    signedDistance,
+    -truncation,
+    truncation
+  );
+
+  // Confidence is strongest near the measured zero surface, while still
+  // retaining lower-weight free-space/behind-surface TSDF samples.
+  let surfaceConfidence = clamp(
+    1.0 - abs(candidate) / max(truncation, 1e-8),
+    0.0,
+    1.0
+  );
+  let candidateConfidence = clamp(
+    coverage * (0.25 + 0.75 * surfaceConfidence),
+    0.0,
+    1.0
+  );
+  let candidateWeight = max(
+    1u,
+    u32(round(candidateConfidence * 15.0)) + 1u
+  );
+
+  var fused = candidate;
+  var fusedWeight = candidateWeight;
+  if (settings.params.w >= 0.5) {
+    let previousBits = atomicLoad(&xyzSplatField[index]);
+    let previousWeight = xyzPackedWeight(previousBits);
+    if (previousWeight > 0u) {
+      let previous = xyzPackedDistance(previousBits);
+      let effectivePreviousWeight = min(
+        previousWeight,
+        XYZ_MAX_FUSION_WEIGHT
+      );
+      let totalWeight =
+        effectivePreviousWeight + candidateWeight;
+      fused =
+        (previous * f32(effectivePreviousWeight) +
+         candidate * f32(candidateWeight)) /
+        max(f32(totalWeight), 1.0);
+      fusedWeight = min(
+        totalWeight,
+        XYZ_MAX_FUSION_WEIGHT
+      );
+    }
+  }
+
   atomicStore(
     &xyzSplatField[index],
-    xyzOrderedEncode(clamp(signedDistance, -truncation, truncation))
+    xyzPackDistanceWeight(fused, fusedWeight)
   );
 
   let tile = min(q * 16u / (dim - 1u), vec3<u32>(15u));
@@ -148,7 +221,7 @@ fn xyzMergeMain(@builtin(global_invocation_id) id: vec3<u32>) {
 fn xyzClearSurfaceMain(@builtin(global_invocation_id) id: vec3<u32>) {
   let index = xyzLinearDispatchIndex(id);
   if (index < XYZ_COUNT) {
-    atomicStore(&xyzSplatField[index], xyzOrderedEncode(1e6));
+    atomicStore(&xyzSplatField[index], 0u);
   } else if (index < XYZ_COUNT + 1u + 4096u) {
     atomicStore(&xyzSplatField[index], 0u);
   }

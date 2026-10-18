@@ -25,7 +25,7 @@ export const CONFIG = Object.freeze({
   paletteB:                    176,  // material color rgb, refractive index a
   atmosphere:                  192,  // ambient, haze, brightness, gamma
   render:                      208,  // renderScale, exposure, metallic, roughness
-  field:                       224,  // threshold, hit footprint, normal footprint, shadow footprint
+  field:                       224,  // tint steps, hit footprint, normal footprint, shadow footprint
   reserved:                    240,  // collision radius, AO strength, AO footprint, curvature weight
   marchDifficulty:             256,  // field tint rgb, field density w
   lightingExtra:               272,  // curvature min, max, spread, star intensity
@@ -103,11 +103,12 @@ export function createDefaultState() {
     // Keep march conservatism explicit and independent of field value.
     march: [1e-8, 1e-8, 0.58, 0.25],
     light: [-4.0, 8.0, -4.0, 2.2],
+    lightRotationVelocity: [0, 0, 0, 0],
     paletteA: [1.0, 0.95, 0.82, 1],
     paletteB: [0.76, 0.70, 0.42, 1.5],
     atmosphere: [0.055, 0.08, 1.0, 1.9],
     render: [0.65, 1.0, 0.0, 0.6],
-    field: [0, 0.05, 0.5, 0.5],
+    field: [192, 0.05, 0.5, 0.5],
     reserved: [0.002, 0.35, 1.0, 0.65],
     marchDifficulty: [0.04, 0.012, 0.0, 1.0],
     lightingExtra: [0.0, 1.0, 0.75, 0.75],

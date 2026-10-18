@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import {readFile} from "node:fs/promises";
 import {
   GAUSSIAN_ENCODING_DIM,
+  SOURCE_GRID_DIM,
   XYZ_CAPTURE_DIM,
   XYZ_CAPTURE_RESOLUTIONS,
   xyzCaptureResolution,
@@ -11,8 +12,9 @@ const main=await readFile(new URL("../src/main.js",import.meta.url),"utf8");
 const host=await readFile(new URL("../src/xyz-occupancy.js",import.meta.url),"utf8");
 
 assert.deepEqual(XYZ_CAPTURE_RESOLUTIONS,[256,384,512]);
-assert.equal(GAUSSIAN_ENCODING_DIM,256);
-assert.equal(XYZ_CAPTURE_DIM,256);
+assert.equal(SOURCE_GRID_DIM,256);
+assert.equal(GAUSSIAN_ENCODING_DIM,SOURCE_GRID_DIM);
+assert.equal(XYZ_CAPTURE_DIM,SOURCE_GRID_DIM);
 assert.equal(xyzCaptureResolution("?xyz=384"),384);
 assert.equal(xyzCaptureResolution("?xyz=512"),512);
 assert.equal(xyzCaptureResolution("?xyz=999"),256);
@@ -30,12 +32,14 @@ assert.match(main,/field\("source grid \(restart\)", "xyzCaptureResolution"/);
 assert.match(main,/action === "restartXYZEncoding"/);
 assert.match(main,/target\.searchParams\.set\(\s*"xyz"/);
 
-// The 3D uniqueness map and TSDF source share one allocation. 512^3 is
-// therefore one ~512 MiB dense field rather than two.
-assert.doesNotMatch(host,/createBuffer\(\{[\s\S]{0,160}label: "XYZ Capture \/ Occupancy"/);
-assert.match(host,/binding: 2, resource: \{buffer: xyzSurfaceBuffer\}/);
-assert.match(host,/clearBuffer\(xyzSurfaceBuffer, 0, cellCount \* 4\)/);
-assert.match(host,/get occupancyBuffer\(\) \{ return xyzSurfaceBuffer; \}/);
+// Multi-view capture uses one persistent dense TSDF plus only a compact
+// per-capture 16^3 page-support scratch buffer.
+assert.match(host,/label: "XYZ Capture \/ Independent Distance Source"/);
+assert.match(host,/label: "XYZ Capture \/ Per-Capture Page Support"/);
+assert.match(host,/size: 4096 \* 4/);
+assert.match(host,/binding: 2, resource: \{buffer: capturePagesBuffer\}/);
+assert.doesNotMatch(host,/clearBuffer\(xyzSurfaceBuffer, 0, cellCount \* 4\)/);
+assert.match(host,/get occupancyBuffer\(\) \{ return capturePagesBuffer; \}/);
 
 // 512^3 still tiles into legal two-dimensional compute dispatches.
 const groups=Math.ceil(512**3/256);
@@ -44,4 +48,4 @@ const y=Math.ceil(groups/x);
 assert.deepEqual([groups,x,y],[524288,256,2048]);
 assert(x<=65535&&y<=65535);
 
-console.log("Camera TSDF supports hardware-filtered 256/384/512^3 sources with one dense buffer");
+console.log("Unified 256/384/512^3 source grids keep TSDF persistent with compact capture scratch");

@@ -23,6 +23,8 @@ struct FluidConfig {
   colorPressureNegative: vec4<f32>,
   colorPressurePositive: vec4<f32>,
   colorVorticity: vec4<f32>,
+  renderFeatureA: vec4<f32>,
+  renderFeatureB: vec4<f32>,
 };
 
 @group(0) @binding(41) var<uniform> fluidConfig: FluidConfig;
@@ -399,8 +401,11 @@ fn fluidAdvectMain(@builtin(global_invocation_id) id: vec3<u32>) {
     var dir = fluidConfig.laminar.xyz;
     if (length(dir) > 1e-8) { dir = normalize(dir); }
     else { dir = vec3<f32>(0.0, 0.0, 1.0); }
-    advected = vec4<f32>(advected.xyz + dir * fluidConfig.injection.w, advected.w);
-    advected.w += max(fluidConfig.laminar.w, 0.0);
+    advected = vec4<f32>(
+      advected.xyz + dir * fluidConfig.injection.w * dt,
+      advected.w
+    );
+    advected.w += max(fluidConfig.laminar.w, 0.0) * dt;
   }
 
   fluidStoreNext(index, advected);
@@ -423,41 +428,55 @@ fn fluidRayBox(origin: vec3<f32>, direction: vec3<f32>) -> vec2<f32> {
 
 @compute @workgroup_size(4,4,4)
 fn fluidInjectMain(@builtin(global_invocation_id) id: vec3<u32>) {
-  if (any(id >= vec3<u32>(fluidDim())) || fluidConfig.control.x == 0u || fluidConfig.flags.x == 0u) { return; }
+  if (
+    any(id >= vec3<u32>(fluidDim())) ||
+    fluidConfig.control.x == 0u ||
+    fluidConfig.flags.x == 0u
+  ) {
+    return;
+  }
+
   let ro = activeCameraPosition();
   let rd = cameraRay(fluidConfig.mouse.xy);
   let interval = fluidRayBox(ro, rd);
-  if (interval.y < max(interval.x, 0.0)) { return; }
-  let cell = max(fluidConfig.volumeMaxCell.w, 1e-6);
-  let stepLength = cell * 0.75;
   let start = max(interval.x, 0.0);
-  let span = max(interval.y - start, 0.0);
-  let maxSteps = min(u32(ceil(span / stepLength)) + 1u, 256u);
-  let radius = clamp(fluidConfig.injection.z, 0.25, 4.0);
+  if (interval.y < start) { return; }
+
+  let radiusCells = clamp(fluidConfig.injection.z, 0.25, 4.0);
+  let cell = max(fluidConfig.volumeMaxCell.w, 1e-6);
   let world = fluidWorldPosition(id);
-  let cellExtent = (fluidConfig.volumeMaxCell.xyz - fluidConfig.volumeMinDt.xyz) / f32(fluidDim());
-  let reach = (radius + 1.732051) * max(max(cellExtent.x, cellExtent.y), cellExtent.z);
-  let along = dot(world - ro, rd);
-  if (length(world - (ro + rd * clamp(along, start, interval.y))) > reach) { return; }
-  let first = u32(max(floor((along - reach - start) / stepLength), 0.0));
-  let last = min(u32(max(ceil((along + reach - start) / stepLength), 0.0)), maxSteps - 1u);
+  let along = clamp(dot(world - ro, rd), start, interval.y);
+  let closest = ro + rd * along;
+  let distanceCells = length(world - closest) / cell;
+  if (distanceCells > radiusCells) { return; }
+
+  // Apply one continuous ray impulse per voxel. The previous discrete ray
+  // sampling loop could add the same force 4-12 times to one voxel depending
+  // on radius/alignment, causing intermittent velocity/pressure explosions.
+  let weight = exp(
+    -(distanceCells * distanceCells) /
+    max(radiusCells * radiusCells, 1e-5)
+  );
+
   let index = fluidIndex(id);
   var value = fluidLatest(index);
-  let phase = normalize(vec2<f32>(rd.x + rd.z, rd.y) + vec2<f32>(1e-6,0.0));
-  for (var step = first; step <= last; step++) {
-    let t = min(start + f32(step) * stepLength, interval.y);
-    let center = vec3<i32>(floor(fluidGridPosition(ro + rd * t)));
-    let offset = vec3<i32>(id) - center;
-    if (any(abs(offset) > vec3<i32>(4))) { continue; }
-    let d = length(vec3<f32>(offset));
-    if (d > radius) { continue; }
-    let weight = exp(-(d*d) / max(radius*radius, 1e-5));
-    value = fluidSanitizeState(vec4<f32>(value.xyz + rd * fluidConfig.injection.x * weight, value.w + fluidConfig.injection.y * weight));
-    fluidAddAcousticCurrent(index,
-      fluidConfig.acousticInput.x * weight * vec2<f32>(-phase.y, phase.x),
-      fluidConfig.acousticInput.y * weight * phase);
-  }
+  value = fluidSanitizeState(vec4<f32>(
+    value.xyz + rd * fluidConfig.injection.x * weight,
+    value.w + fluidConfig.injection.y * weight
+  ));
   fluidStoreLatest(index, value);
+
+  let phase = normalize(
+    vec2<f32>(rd.x + rd.z, rd.y) +
+    vec2<f32>(1e-6, 0.0)
+  );
+  fluidAddAcousticCurrent(
+    index,
+    fluidConfig.acousticInput.x *
+      weight *
+      vec2<f32>(-phase.y, phase.x),
+    fluidConfig.acousticInput.y * weight * phase
+  );
 }
 
 
@@ -624,9 +643,22 @@ fn fluidAcousticStep(id: vec3<u32>, fromA: bool) {
     fluidAcousticUReflective(q + vec3<i32>(0,0,-1), u, fromA) +
     fluidAcousticUReflective(q + vec3<i32>(0,0, 1), u, fromA) -
     6.0 * u;
-  let dt = max(fluidConfig.acoustic.x, 0.0);
-  let nonlinear = fluidConfig.acoustic.w * (1.0 - dot(u,u)) * u;
-  let nextV = v + dt * (fluidConfig.acoustic.y * lap + nonlinear);
+  let waveC2 = max(fluidConfig.acoustic.y, 0.0);
+  let requestedDt = max(fluidConfig.acoustic.x, 0.0);
+  // Explicit 3-D wave integration requires c*dt <= 1/sqrt(3).
+  // Stay inside that CFL boundary even when UI values request an unstable
+  // dt / wave-speed combination.
+  let cflDt = select(
+    requestedDt,
+    0.9 / sqrt(3.0 * waveC2),
+    waveC2 > 1e-8
+  );
+  let dt = min(requestedDt, cflDt);
+  let nonlinear =
+    fluidConfig.acoustic.w *
+    (1.0 - dot(u,u)) *
+    u;
+  let nextV = v + dt * (waveC2 * lap + nonlinear);
   let nextU = u + dt * (nextV - fluidConfig.acoustic.z * u);
   fluidStoreAcoustic(index, nextU, nextV, !fromA);
 }
@@ -670,9 +702,19 @@ fn fluidCoupleAcoustic(id: vec3<u32>, fromA: bool) {
       ).x
   );
   let energy = dot(u,u) + dot(v,v);
+  let fluidDt =
+    min(max(fluidConfig.volumeMinDt.w, 0.0), 0.05) *
+    max(fluidConfig.dynamics.z, 0.0);
   var value = fluidLatest(index);
-  value = vec4<f32>(value.xyz - fluidConfig.coupling.z * grad, value.w);
-  value.w += max(fluidConfig.coupling.w, 0.0) * energy;
+  value = vec4<f32>(
+    value.xyz -
+      fluidConfig.coupling.z * grad * fluidDt,
+    value.w
+  );
+  value.w +=
+    max(fluidConfig.coupling.w, 0.0) *
+    energy *
+    fluidDt;
   fluidStoreLatest(index, value);
 }
 
@@ -713,7 +755,12 @@ fn fluidCollisionMain(@builtin(global_invocation_id) id: vec3<u32>) {
   let normal = fluidObstacles[index].xyz;
   let inward = dot(value.xyz, normal);
   if (inward < 0.0) {
-    value = vec4<f32>(value.xyz - normal * inward * (1.0 + clamp(fluidConfig.collision.x, 0.0, 1.5)), value.w);
+    value = vec4<f32>(
+      value.xyz -
+        normal * inward *
+        (1.0 + clamp(fluidConfig.collision.x, 0.0, 1.0)),
+      value.w
+    );
   }
   value = vec4<f32>(value.xyz * (1.0 - clamp(fluidConfig.collision.y, 0.0, 1.0)), value.w);
   fluidStoreLatest(index, value);

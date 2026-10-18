@@ -1,9 +1,10 @@
 const PARTICLE_MAX_COUNT = 262144;
 const PARTICLE_CELL_DIM = 64;
 const PARTICLE_CELL_COUNT = PARTICLE_CELL_DIM ** 3;
-const PARTICLE_NEIGHBOR_SLOTS = 8;
+const PARTICLE_NEIGHBOR_SLOTS = 24;
+const PARTICLE_NEIGHBOR_RELAXATIONS = 2;
 const PARTICLE_STATE_BYTES = 32;
-const PARTICLE_CONFIG_BYTES = 160;
+const PARTICLE_CONFIG_BYTES = 384;
 
 const blend = {
   color: {
@@ -17,6 +18,31 @@ const blend = {
     operation: "add",
   },
 };
+
+function fract(value) {
+  return value - Math.floor(value);
+}
+
+function localityQuaternion(index) {
+  // Low-discrepancy R3 sequence -> Shoemake map -> uniform SO(3).
+  // Successive locality rebuilds therefore see well-separated orientations
+  // without Euler-angle bias or slow temporal drift.
+  const g = 1.2207440846057595;
+  const n = Number(index >>> 0) + 0.5;
+  const u1 = fract(n / g + 0.5);
+  const u2 = fract(n / (g * g) + 0.5);
+  const u3 = fract(n / (g * g * g) + 0.5);
+  const a = Math.sqrt(Math.max(1 - u1, 0));
+  const b = Math.sqrt(Math.max(u1, 0));
+  const theta0 = Math.PI * 2 * u2;
+  const theta1 = Math.PI * 2 * u3;
+  return [
+    a * Math.sin(theta0),
+    a * Math.cos(theta0),
+    b * Math.sin(theta1),
+    b * Math.cos(theta1),
+  ];
+}
 
 function normalized3(value, fallback = [0, 0, 1]) {
   const x = Number(value?.[0] ?? 0);
@@ -82,12 +108,38 @@ export function createParticleSystem(
     size: PARTICLE_MAX_COUNT * PARTICLE_NEIGHBOR_SLOTS * 4,
     usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
   });
-  const steeringBuffer = device.createBuffer({
-    label: "Particles / Boids Steering",
+  const neighborScratchBuffer = device.createBuffer({
+    label: "Particles / Neighbor Relaxation Scratch",
+    size: PARTICLE_MAX_COUNT * PARTICLE_NEIGHBOR_SLOTS * 4,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+  });
+  const graphForceBuffer = device.createBuffer({
+    label: "Particles / Graph Material Force",
+    size: PARTICLE_MAX_COUNT * 16,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+  });
+  const agentStateBuffer = device.createBuffer({
+    label: "Particles / Agent State",
+    size: PARTICLE_MAX_COUNT * 16,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+  });
+  const agentScratchBuffer = device.createBuffer({
+    label: "Particles / Agent State Scratch",
+    size: PARTICLE_MAX_COUNT * 16,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+  });
+  const intrinsicIdentityBuffer = device.createBuffer({
+    label: "Particles / Intrinsic Agent Identity",
+    size: PARTICLE_MAX_COUNT * 16,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+  });
+  const topologyBuffer = device.createBuffer({
+    label: "Particles / Topology Normal + Confidence",
     size: PARTICLE_MAX_COUNT * 16,
     usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
   });
   const renderPositionBuffer = device.createBuffer({ label: "Particles / Render Positions", size: PARTICLE_MAX_COUNT * 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+  const renderColorBuffer = device.createBuffer({ label: "Particles / Render Colors", size: PARTICLE_MAX_COUNT * 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
   const shadowVisibilityBuffer = device.createBuffer({ label: "Particles / Shadow Visibility", size: PARTICLE_MAX_COUNT * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
   const shadowResetValues = new Float32Array(PARTICLE_MAX_COUNT);
   shadowResetValues.fill(1);
@@ -122,10 +174,35 @@ export function createParticleSystem(
     layout: "auto",
     compute: { module: fieldModule, entryPoint: "particleResetMain" },
   });
-  const flockingPipeline = device.createComputePipeline({
-    label: "Particles / Boids Steering",
+  const graphDynamicsPipeline = device.createComputePipeline({
+    label: "Particles / Graph Material Dynamics",
     layout: "auto",
-    compute: { module: fieldModule, entryPoint: "particleFlockingMain" },
+    compute: { module: fieldModule, entryPoint: "particleGraphDynamicsMain" },
+  });
+  const topologyPipeline = device.createComputePipeline({
+    label: "Particles / Topology",
+    layout: "auto",
+    compute: { module: fieldModule, entryPoint: "particleTopologyMain" },
+  });
+  const agentCommunicatePipeline = device.createComputePipeline({
+    label: "Particles / Agent Communication",
+    layout: "auto",
+    compute: { module: fieldModule, entryPoint: "particleAgentCommunicateMain" },
+  });
+  const agentInjectPipeline = device.createComputePipeline({
+    label: "Particles / Agent Injection",
+    layout: "auto",
+    compute: { module: fieldModule, entryPoint: "particleAgentInjectMain" },
+  });
+  const lightTransportPipeline = device.createComputePipeline({
+    label: "Particles / Light Transport",
+    layout: "auto",
+    compute: { module: fieldModule, entryPoint: "particleLightTransportMain" },
+  });
+  const agentCommitPipeline = device.createComputePipeline({
+    label: "Particles / Agent State Commit",
+    layout: "auto",
+    compute: { module: fieldModule, entryPoint: "particleAgentCommitMain" },
   });
   const simulatePipeline = device.createComputePipeline({
     label: "Particles / Simulate",
@@ -137,10 +214,30 @@ export function createParticleSystem(
     layout: "auto",
     compute: { module: fieldModule, entryPoint: "particleBuildCellsMain" },
   });
+  const depthBuildPipeline = device.createComputePipeline({
+    label: "Particles / Build Depth Order",
+    layout: "auto",
+    compute: { module: fieldModule, entryPoint: "particleBuildDepthCellsMain" },
+  });
+  const depthScatterPipeline = device.createComputePipeline({
+    label: "Particles / Scatter Depth Order",
+    layout: "auto",
+    compute: { module: fieldModule, entryPoint: "particleScatterDepthCellsMain" },
+  });
   const neighborPipeline = device.createComputePipeline({
     label: "Particles / Nearest Neighbors",
     layout: "auto",
     compute: { module: fieldModule, entryPoint: "particleNeighborsMain" },
+  });
+  const neighborRelaxPipeline = device.createComputePipeline({
+    label: "Particles / Neighbor Graph Relaxation",
+    layout: "auto",
+    compute: { module: fieldModule, entryPoint: "particleNeighborRelaxMain" },
+  });
+  const neighborCommitPipeline = device.createComputePipeline({
+    label: "Particles / Neighbor Graph Commit",
+    layout: "auto",
+    compute: { module: fieldModule, entryPoint: "particleNeighborCommitMain" },
   });
 
   const resetBindGroup = device.createBindGroup({
@@ -150,7 +247,9 @@ export function createParticleSystem(
       { binding: 35, resource: { buffer: particleConfigBuffer } },
       { binding: 36, resource: { buffer: particleBuffer } },
       { binding: 39, resource: { buffer: neighborBuffer } },
-      { binding: 41, resource: { buffer: steeringBuffer } },
+      { binding: 63, resource: { buffer: agentStateBuffer } },
+      { binding: 65, resource: { buffer: topologyBuffer } },
+      { binding: 66, resource: { buffer: intrinsicIdentityBuffer } },
     ],
   });
 
@@ -172,7 +271,9 @@ export function createParticleSystem(
         { binding: 25, resource: { buffer: voxelResources.grandchildDistanceBuffer } },
         { binding: 35, resource: { buffer: particleConfigBuffer } },
         { binding: 36, resource: { buffer: particleBuffer } },
-        { binding: 41, resource: { buffer: steeringBuffer } },
+        { binding: 62, resource: { buffer: graphForceBuffer } },
+        { binding: 63, resource: { buffer: agentStateBuffer } },
+        { binding: 66, resource: { buffer: intrinsicIdentityBuffer } },
         { binding: 53, resource: { buffer: fluidBuffer } },
         { binding: 54, resource: { buffer: fluidConfigBuffer } },
       ],
@@ -187,16 +288,68 @@ export function createParticleSystem(
     "Particles / Simulation Fluid B"
   );
 
-  const flockingBindGroup = device.createBindGroup({
-    label: "Particles / Boids Steering Bind Group",
-    layout: flockingPipeline.getBindGroupLayout(0),
+  const graphDynamicsBindGroup = device.createBindGroup({
+    label: "Particles / Graph Material Dynamics Bind Group",
+    layout: graphDynamicsPipeline.getBindGroupLayout(0),
     entries: [
       { binding: 35, resource: { buffer: particleConfigBuffer } },
       { binding: 36, resource: { buffer: particleBuffer } },
-      { binding: 37, resource: { buffer: cellHeadBuffer } },
-      { binding: 38, resource: { buffer: nextBuffer } },
-      { binding: 41, resource: { buffer: steeringBuffer } },
-      { binding: 58, resource: { buffer: cellOffsetBuffer } },
+      { binding: 39, resource: { buffer: neighborBuffer } },
+      { binding: 62, resource: { buffer: graphForceBuffer } },
+    ],
+  });
+
+  const topologyBindGroup = device.createBindGroup({
+    label: "Particles / Topology Bind Group",
+    layout: topologyPipeline.getBindGroupLayout(0),
+    entries: [
+      { binding: 35, resource: { buffer: particleConfigBuffer } },
+      { binding: 39, resource: { buffer: neighborBuffer } },
+      { binding: 43, resource: { buffer: renderPositionBuffer } },
+      { binding: 65, resource: { buffer: topologyBuffer } },
+    ],
+  });
+  const agentCommunicateBindGroup = device.createBindGroup({
+    label: "Particles / Agent Communication Bind Group",
+    layout: agentCommunicatePipeline.getBindGroupLayout(0),
+    entries: [
+      { binding: 35, resource: { buffer: particleConfigBuffer } },
+      { binding: 39, resource: { buffer: neighborBuffer } },
+      { binding: 63, resource: { buffer: agentStateBuffer } },
+      { binding: 64, resource: { buffer: agentScratchBuffer } },
+      { binding: 66, resource: { buffer: intrinsicIdentityBuffer } },
+    ],
+  });
+  const agentInjectBindGroup = device.createBindGroup({
+    label: "Particles / Agent Injection Bind Group",
+    layout: agentInjectPipeline.getBindGroupLayout(0),
+    entries: [
+      { binding: 35, resource: { buffer: particleConfigBuffer } },
+      { binding: 36, resource: { buffer: particleBuffer } },
+      { binding: 63, resource: { buffer: agentStateBuffer } },
+    ],
+  });
+  const lightTransportBindGroup = device.createBindGroup({
+    label: "Particles / Light Transport Bind Group",
+    layout: lightTransportPipeline.getBindGroupLayout(0),
+    entries: [
+      { binding: 0, resource: { buffer: configBuffer } },
+      { binding: 35, resource: { buffer: particleConfigBuffer } },
+      { binding: 36, resource: { buffer: particleBuffer } },
+      { binding: 39, resource: { buffer: neighborBuffer } },
+      { binding: 44, resource: { buffer: shadowVisibilityBuffer } },
+      { binding: 63, resource: { buffer: agentStateBuffer } },
+      { binding: 64, resource: { buffer: agentScratchBuffer } },
+      { binding: 65, resource: { buffer: topologyBuffer } },
+    ],
+  });
+  const agentCommitBindGroup = device.createBindGroup({
+    label: "Particles / Agent Communication Commit Bind Group",
+    layout: agentCommitPipeline.getBindGroupLayout(0),
+    entries: [
+      { binding: 35, resource: { buffer: particleConfigBuffer } },
+      { binding: 63, resource: { buffer: agentStateBuffer } },
+      { binding: 64, resource: { buffer: agentScratchBuffer } },
     ],
   });
 
@@ -209,6 +362,29 @@ export function createParticleSystem(
       { binding: 37, resource: { buffer: cellHeadBuffer } },
     ],
   });
+  const depthBuildBindGroup = device.createBindGroup({
+    label: "Particles / Depth Order Build Bind Group",
+    layout: depthBuildPipeline.getBindGroupLayout(0),
+    entries: [
+      { binding: 0, resource: { buffer: configBuffer } },
+      { binding: 30, resource: { buffer: activeCameraBuffer } },
+      { binding: 35, resource: { buffer: particleConfigBuffer } },
+      { binding: 37, resource: { buffer: cellHeadBuffer } },
+      { binding: 43, resource: { buffer: renderPositionBuffer } },
+    ],
+  });
+  const depthScatterBindGroup = device.createBindGroup({
+    label: "Particles / Depth Order Scatter Bind Group",
+    layout: depthScatterPipeline.getBindGroupLayout(0),
+    entries: [
+      { binding: 0, resource: { buffer: configBuffer } },
+      { binding: 30, resource: { buffer: activeCameraBuffer } },
+      { binding: 35, resource: { buffer: particleConfigBuffer } },
+      { binding: 37, resource: { buffer: cellHeadBuffer } },
+      { binding: 38, resource: { buffer: nextBuffer } },
+      { binding: 43, resource: { buffer: renderPositionBuffer } },
+    ],
+  });
 
   const neighborBindGroup = device.createBindGroup({
     label: "Particles / Neighbor Bind Group",
@@ -216,10 +392,27 @@ export function createParticleSystem(
     entries: [
       { binding: 35, resource: { buffer: particleConfigBuffer } },
       { binding: 36, resource: { buffer: particleBuffer } },
-      { binding: 37, resource: { buffer: cellHeadBuffer } },
       { binding: 38, resource: { buffer: nextBuffer } },
       { binding: 39, resource: { buffer: neighborBuffer } },
-      { binding: 58, resource: { buffer: cellOffsetBuffer } },
+    ],
+  });
+  const neighborRelaxBindGroup = device.createBindGroup({
+    label: "Particles / Neighbor Relaxation Bind Group",
+    layout: neighborRelaxPipeline.getBindGroupLayout(0),
+    entries: [
+      { binding: 35, resource: { buffer: particleConfigBuffer } },
+      { binding: 36, resource: { buffer: particleBuffer } },
+      { binding: 39, resource: { buffer: neighborBuffer } },
+      { binding: 59, resource: { buffer: neighborScratchBuffer } },
+    ],
+  });
+  const neighborCommitBindGroup = device.createBindGroup({
+    label: "Particles / Neighbor Commit Bind Group",
+    layout: neighborCommitPipeline.getBindGroupLayout(0),
+    entries: [
+      { binding: 35, resource: { buffer: particleConfigBuffer } },
+      { binding: 39, resource: { buffer: neighborBuffer } },
+      { binding: 59, resource: { buffer: neighborScratchBuffer } },
     ],
   });
 
@@ -237,10 +430,14 @@ export function createParticleSystem(
 
   const renderResetPipeline = device.createComputePipeline({ label: "Particles / Render Position Reset", layout: "auto", compute: { module: fieldModule, entryPoint: "particleRenderResetMain" } });
   const renderSmoothPipeline = device.createComputePipeline({ label: "Particles / Render Position Smooth", layout: "auto", compute: { module: fieldModule, entryPoint: "particleRenderSmoothMain" } });
+  const colorResetPipeline = device.createComputePipeline({ label: "Particles / Render Color Reset", layout: "auto", compute: { module: renderModule, entryPoint: "particleColorResetMain" } });
+  const colorSmoothPipeline = device.createComputePipeline({ label: "Particles / Render Color Smooth", layout: "auto", compute: { module: renderModule, entryPoint: "particleColorSmoothMain" } });
   const shadowPipeline = device.createComputePipeline({ label: "Particles / SDF Shadows", layout: "auto", compute: { module: fieldModule, entryPoint: "particleShadowMain" } });
 
   const renderResetBindGroup = device.createBindGroup({ label: "Particles / Render Position Reset Bind Group", layout: renderResetPipeline.getBindGroupLayout(0), entries: [{ binding: 35, resource: { buffer: particleConfigBuffer } }, { binding: 36, resource: { buffer: particleBuffer } }, { binding: 43, resource: { buffer: renderPositionBuffer } }] });
   const renderSmoothBindGroup = device.createBindGroup({ label: "Particles / Render Position Smooth Bind Group", layout: renderSmoothPipeline.getBindGroupLayout(0), entries: [{ binding: 35, resource: { buffer: particleConfigBuffer } }, { binding: 36, resource: { buffer: particleBuffer } }, { binding: 39, resource: { buffer: neighborBuffer } }, { binding: 43, resource: { buffer: renderPositionBuffer } }] });
+  const colorResetBindGroup = device.createBindGroup({ label: "Particles / Render Color Reset Bind Group", layout: colorResetPipeline.getBindGroupLayout(0), entries: [{ binding: 35, resource: { buffer: particleConfigBuffer } }, { binding: 36, resource: { buffer: particleBuffer } }, { binding: 39, resource: { buffer: neighborBuffer } }, { binding: 61, resource: { buffer: renderColorBuffer } }, { binding: 63, resource: { buffer: agentStateBuffer } }, { binding: 66, resource: { buffer: intrinsicIdentityBuffer } }] });
+  const colorSmoothBindGroup = device.createBindGroup({ label: "Particles / Render Color Smooth Bind Group", layout: colorSmoothPipeline.getBindGroupLayout(0), entries: [{ binding: 35, resource: { buffer: particleConfigBuffer } }, { binding: 36, resource: { buffer: particleBuffer } }, { binding: 39, resource: { buffer: neighborBuffer } }, { binding: 61, resource: { buffer: renderColorBuffer } }, { binding: 63, resource: { buffer: agentStateBuffer } }, { binding: 66, resource: { buffer: intrinsicIdentityBuffer } }] });
   const shadowBindGroup = device.createBindGroup({ label: "Particles / SDF Shadow Bind Group", layout: shadowPipeline.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: configBuffer } }, { binding: 35, resource: { buffer: particleConfigBuffer } }, { binding: 36, resource: { buffer: particleBuffer } }, { binding: 43, resource: { buffer: renderPositionBuffer } }, { binding: 44, resource: { buffer: shadowVisibilityBuffer } }] });
 
   const pointPipeline = device.createRenderPipeline({
@@ -271,6 +468,7 @@ export function createParticleSystem(
 
   let fieldDepthView = null;
   let splatCoverageView = fallbackSplatCoverageView;
+  let splatSurfaceView = fallbackSplatCoverageView;
   let pointBindGroupA = null;
   let pointBindGroupB = null;
   let edgeBindGroup = null;
@@ -316,9 +514,14 @@ export function createParticleSystem(
           { binding: 40, resource: fieldDepthView },
           { binding: 42, resource: splatCoverageView },
           { binding: 43, resource: { buffer: renderPositionBuffer } },
+          { binding: 45, resource: splatSurfaceView },
           { binding: 44, resource: { buffer: shadowVisibilityBuffer } },
           { binding: 53, resource: { buffer: fluidBuffer } },
           { binding: 54, resource: { buffer: fluidConfigBuffer } },
+          { binding: 60, resource: { buffer: renderColorBuffer } },
+          { binding: 63, resource: { buffer: agentStateBuffer } },
+          { binding: 65, resource: { buffer: topologyBuffer } },
+          { binding: 66, resource: { buffer: intrinsicIdentityBuffer } },
         ],
       });
     pointBindGroupA = createPointBindGroup(
@@ -338,10 +541,16 @@ export function createParticleSystem(
         { binding: 30, resource: { buffer: activeCameraBuffer } },
         { binding: 35, resource: { buffer: particleConfigBuffer } },
         { binding: 36, resource: { buffer: particleBuffer } },
+        { binding: 38, resource: { buffer: nextBuffer } },
         { binding: 39, resource: { buffer: neighborBuffer } },
         { binding: 40, resource: fieldDepthView },
         { binding: 42, resource: splatCoverageView },
         { binding: 43, resource: { buffer: renderPositionBuffer } },
+        { binding: 44, resource: { buffer: shadowVisibilityBuffer } },
+        { binding: 45, resource: splatSurfaceView },
+        { binding: 60, resource: { buffer: renderColorBuffer } },
+        { binding: 63, resource: { buffer: agentStateBuffer } },
+        { binding: 65, resource: { buffer: topologyBuffer } },
       ],
     });
   }
@@ -352,10 +561,24 @@ export function createParticleSystem(
   let edgeEnabled = false;
   let shadowsEnabled = false;
   let fluidStateUseA = true;
-  let neighborCount = 8;
+  let neighborCount = 16;
+  let renderNeighborCount = 16;
   let renderModeValue = 0;
   let initializationModeValue = 0;
-  let flockingActive = false;
+  let initializationSettleFrames = 8;
+  let initializationSettleRemaining = 0;
+  let initializationLightingWarmupFrames = 8;
+  let initializationLightingWarmupRemaining = 0;
+  let graphDynamicsActive = false;
+  let surfaceAttractionNeighborGraphActive = false;
+  let agentCommunicationActive = false;
+  let agentInjectionActive = false;
+  let lightingActive = false;
+  let topologyActive = false;
+  let simulationSpeed = 1;
+  let physicsPasses = 1;
+  let communicationPasses = 1;
+  let lightingPasses = 1;
   let resetRequested = true;
   let spatialDirty = true;
   let capsuleMouseWasDown = false;
@@ -363,17 +586,24 @@ export function createParticleSystem(
   let capsulePrevious = [0, 0, 0];
   let capsuleCurrent = [0, 0, 0];
   let capsuleVelocityVector = [0, 0, 0];
-  let capsuleTravelRemaining = 0;
+  let capsuleLength = 0;
+  let localityRotationIndex = 0;
 
   function updateFrame({
     particleCount = PARTICLE_MAX_COUNT,
     initializationMode = 0,
+    initializationSettle = 8,
+    initializationLightingWarmup = 8,
     simulate = false,
     render = false,
+    renderSplats = true,
     renderEdges = false,
+    renderEdgeCount = 16,
     edgeOpacity = 0.22,
+    edgeMaxLength = 0.25,
     receiveShadows = false,
     visualSmoothing = 0,
+    colorSmoothing = 0,
     haze = 1,
     fluidInfluence = 1,
     fluidVisual = 1,
@@ -396,16 +626,59 @@ export function createParticleSystem(
     restitution = 0.5,
     wallRestitution = 1,
     surfaceAttraction = 0,
+    graphCompression = 0,
+    graphTension = 0,
+    graphNormalDamping = 0,
+    graphSpacing = 0.006,
+    agentCommunication = true,
+    agentRate = 0,
+    agentSelfWeight = 0.5,
+    agentSource = 0,
+    agentLoss = 0,
+    agentInjection = false,
+    agentInjectionColor = [1, 0, 0],
+    agentInjectionAmount = 1,
+    agentInjectionRadius = 0.05,
+    simulationRate = 1,
+    physicsUpdates = 1,
+    communicationUpdates = 1,
+    lightingUpdates = 1,
+    diagnosticNormal = false,
+    lighting = false,
+    lightIntensity = 1,
+    lightTransport = 5,
+    lightAbsorption = 1,
+    lightBoundaryGain = 2,
+    lightSmoothing = 0.35,
+    roughness = 0.55,
+    refractiveIndex = 1.45,
+    ambientLight = 0.08,
     radius = 0.002,
     neighborRadius = 0.015,
     renderMode = 0,
-    boidsSeparation = 1,
-    boidsAlignment = 0.5,
-    boidsCohesion = 0.35,
+    renderColor = [1, 1, 1, 0.95],
+    velocityOpacity = 0.95,
+    velocityGain = 1,
+    velocityMinimum = 0,
+    velocityMaximum = 1,
+    velocityReverse = false,
+    directionOpacity = 0.95,
+    directionGain = 1,
+    deltaOpacity = 0.95,
+    deltaGain = 1,
+    deltaMinimum = 0,
+    deltaMaximum = 1,
+    deltaReverse = false,
+    densityOpacity = 0.95,
+    densityGain = 1,
+    densityPower = 1,
+    densityMinimum = 0,
+    densityMaximum = 1,
+    densityReverse = false,
     time = 0,
     volumeMin = [-0.5, -0.5, -0.5],
     volumeMax = [0.5, 0.5, 0.5],
-    nearestNeighbors = 8,
+    nearestNeighbors = 16,
   } = {}) {
     const nextCount = Math.min(
       Math.max(Math.floor(particleCount), 1),
@@ -427,6 +700,15 @@ export function createParticleSystem(
       spatialDirty = true;
     }
 
+    initializationSettleFrames = Math.min(
+      Math.max(Math.round(Number(initializationSettle) || 0), 0),
+      120
+    );
+    initializationLightingWarmupFrames = Math.min(
+      Math.max(Math.round(Number(initializationLightingWarmup) || 0), 0),
+      120
+    );
+
     const nextEnabled = !!simulate;
     if (nextEnabled && !enabled) {
       // Starting simulation is a deterministic initialization boundary. This
@@ -436,10 +718,15 @@ export function createParticleSystem(
       spatialDirty = true;
     }
     enabled = nextEnabled;
-    renderEnabled = !!render;
-    edgeEnabled = !!renderEdges;
+    renderEnabled = !!render && !!renderSplats;
+    edgeEnabled = !!render && !!renderEdges;
     const nextShadowsEnabled = !!receiveShadows;
-    if (nextShadowsEnabled && !shadowsEnabled) {
+    const nextLightingActive =
+      !!lighting && !!render && (!!renderSplats || !!renderEdges);
+    if (
+      (nextShadowsEnabled || nextLightingActive) &&
+      !(shadowsEnabled || lightingActive)
+    ) {
       device.queue.writeBuffer(
         shadowVisibilityBuffer,
         0,
@@ -448,15 +735,55 @@ export function createParticleSystem(
     }
     shadowsEnabled = nextShadowsEnabled;
     fluidStateUseA = !!fluidUseA;
-    neighborCount = Math.min(Math.max(Math.floor(nearestNeighbors), 1), 8);
-    renderModeValue = Math.min(Math.max(Math.floor(renderMode), 0), 3);
-    flockingActive =
-      Math.abs(boidsSeparation) +
-      Math.abs(boidsAlignment) +
-      Math.abs(boidsCohesion) > 1e-6;
+    neighborCount = Math.min(Math.max(Math.floor(nearestNeighbors), 1), PARTICLE_NEIGHBOR_SLOTS);
+    renderNeighborCount = Math.min(
+      Math.max(Math.floor(Number(renderEdgeCount) || 1), 1),
+      PARTICLE_NEIGHBOR_SLOTS
+    );
+    renderModeValue = Math.min(Math.max(Math.floor(renderMode), 0), 6);
+    graphDynamicsActive =
+      Math.abs(graphCompression) +
+      Math.abs(graphTension) +
+      Math.abs(graphNormalDamping) > 1e-6;
+    surfaceAttractionNeighborGraphActive =
+      Math.abs(Number(surfaceAttraction) || 0) > 1e-6;
+    agentCommunicationActive =
+      !!agentCommunication &&
+      Math.abs(agentRate) + Math.abs(agentSource) > 1e-6;
+    lightingActive = nextLightingActive;
+    topologyActive =
+      edgeEnabled || lightingActive || (!!diagnosticNormal && renderEnabled);
+    const requestedSimulationSpeed = Number(simulationRate);
+    simulationSpeed = Number.isFinite(requestedSimulationSpeed)
+      ? Math.min(Math.max(requestedSimulationSpeed, 0.1), 16)
+      : 1;
+    physicsPasses = Math.min(
+      Math.max(Math.round(Number(physicsUpdates) || 1), 1),
+      16
+    );
+    const requestedCommunicationPasses = Math.min(
+      Math.max(Math.round(Number(communicationUpdates) || 1), 1),
+      16
+    );
+    const rateDrivenCommunicationPasses = Math.min(
+      Math.max(Math.ceil(Math.max(Number(agentRate) || 0, 0) / 4), 1),
+      16
+    );
+    communicationPasses = Math.max(
+      requestedCommunicationPasses,
+      rateDrivenCommunicationPasses
+    );
+    lightingPasses = Math.min(
+      Math.max(Math.round(Number(lightingUpdates) || 1), 1),
+      16
+    );
 
     const safeCapsuleRadius = Math.min(
       Math.max(Number(capsuleRadius) || 0, 0.001),
+      1
+    );
+    const safeAgentInjectionRadius = Math.min(
+      Math.max(Number(agentInjectionRadius) || 0, 0.001),
       1
     );
     const safeCapsuleRestitution = Math.min(
@@ -467,59 +794,69 @@ export function createParticleSystem(
       Math.max(Number(capsuleVelocity) || 0, 0.01),
       20
     );
-    const capsuleTrigger = !!mouseInjection && !!mouseDown;
+    const physicalCapsuleTrigger = !!mouseInjection && !!mouseDown;
+    const agentCapsuleTrigger =
+      !!agentInjection &&
+      !!mouseDown &&
+      Math.max(Number(agentInjectionAmount) || 0, 0) > 0;
+    const capsuleTrigger = physicalCapsuleTrigger || agentCapsuleTrigger;
+    const direction = normalized3(cameraForward);
+    const interactionRadius = Math.max(
+      physicalCapsuleTrigger ? safeCapsuleRadius : 0,
+      agentCapsuleTrigger ? safeAgentInjectionRadius : 0
+    );
+    const expandedMin = [
+      volumeMin[0] - interactionRadius,
+      volumeMin[1] - interactionRadius,
+      volumeMin[2] - interactionRadius,
+    ];
+    const expandedMax = [
+      volumeMax[0] + interactionRadius,
+      volumeMax[1] + interactionRadius,
+      volumeMax[2] + interactionRadius,
+    ];
 
-    if (capsuleTrigger && (!capsuleMouseWasDown || !capsuleActive)) {
-      const direction = normalized3(cameraForward);
-      const expandedMin = [
-        volumeMin[0] - safeCapsuleRadius,
-        volumeMin[1] - safeCapsuleRadius,
-        volumeMin[2] - safeCapsuleRadius,
-      ];
-      const expandedMax = [
-        volumeMax[0] + safeCapsuleRadius,
-        volumeMax[1] + safeCapsuleRadius,
-        volumeMax[2] + safeCapsuleRadius,
-      ];
+    if (capsuleTrigger) {
       const interval = rayBoxInterval(
         cameraPosition,
         direction,
         expandedMin,
         expandedMax
       );
-
       if (interval && interval[1] >= Math.max(interval[0], 0)) {
         const start = Math.max(interval[0], 0);
-        capsuleCurrent = [
+        const maxLength =
+          Math.max(interval[1] - start, 0) + interactionRadius * 2;
+        if (!capsuleMouseWasDown) capsuleLength = 0;
+        const frameDt = Math.min(Math.max(Number(dt) || 0, 0), 0.05);
+        capsuleLength = Math.min(
+          capsuleLength + safeCapsuleSpeed * frameDt,
+          maxLength
+        );
+        capsulePrevious = [
           cameraPosition[0] + direction[0] * start,
           cameraPosition[1] + direction[1] * start,
           cameraPosition[2] + direction[2] * start,
         ];
-        capsulePrevious = [...capsuleCurrent];
+        capsuleCurrent = [
+          capsulePrevious[0] + direction[0] * capsuleLength,
+          capsulePrevious[1] + direction[1] * capsuleLength,
+          capsulePrevious[2] + direction[2] * capsuleLength,
+        ];
         capsuleVelocityVector = direction.map(
           (component) => component * safeCapsuleSpeed
         );
-        capsuleTravelRemaining =
-          Math.max(interval[1] - start, 0) + safeCapsuleRadius * 2;
         capsuleActive = true;
+      } else {
+        capsuleActive = false;
       }
+    } else {
+      capsuleActive = false;
+      capsuleLength = 0;
     }
     capsuleMouseWasDown = capsuleTrigger;
-
-    let capsuleActiveForFrame = capsuleActive;
-    if (capsuleActive) {
-      capsulePrevious = [...capsuleCurrent];
-      const frameDt = Math.min(Math.max(Number(dt) || 0, 0), 0.05);
-      const travel = safeCapsuleSpeed * frameDt;
-      capsuleCurrent = [
-        capsuleCurrent[0] + capsuleVelocityVector[0] * frameDt,
-        capsuleCurrent[1] + capsuleVelocityVector[1] * frameDt,
-        capsuleCurrent[2] + capsuleVelocityVector[2] * frameDt,
-      ];
-      capsuleTravelRemaining -= travel;
-      capsuleActiveForFrame = true;
-      if (capsuleTravelRemaining <= 0) capsuleActive = false;
-    }
+    const capsuleActiveForFrame = capsuleActive && physicalCapsuleTrigger;
+    agentInjectionActive = capsuleActive && agentCapsuleTrigger;
 
     const buffer = new ArrayBuffer(PARTICLE_CONFIG_BYTES);
     const u32 = new Uint32Array(buffer);
@@ -535,9 +872,21 @@ export function createParticleSystem(
       (capsuleActiveForFrame ? 8 : 0) |
       (initializationModeValue << 4) |
       (receiveShadows ? 32 : 0) |
+      (lightingActive ? 64 : 0) |
       (renderModeValue << 8);
 
-    f32[4] = Math.min(Math.max(dt, 0), 0.05);
+    const frameDt = Math.min(Math.max(Number(dt) || 0, 0), 0.05);
+    const simulatedDt = frameDt * simulationSpeed;
+    const physicsDt = Math.min(simulatedDt / physicsPasses, 0.05);
+    // Communication passes are graph hops, not numerical substeps. Give each
+    // hop the full frame interval so a high rate can actually carry a message
+    // across the graph; source/loss use a divided decay interval below.
+    const communicationDt = Math.min(frameDt, 0.05);
+    const communicationDecayDt =
+      Math.min(frameDt / communicationPasses, 0.05);
+    const lightingDt = Math.min(frameDt / lightingPasses, 0.05);
+
+    f32[4] = physicsDt;
     f32[5] = gravity;
     f32[6] = Math.max(damping, 0);
     f32[7] = Math.min(Math.max(restitution, 0), 1);
@@ -561,9 +910,9 @@ export function createParticleSystem(
       16
     );
     f32.set([
-      Math.max(boidsSeparation, 0),
-      Math.max(boidsAlignment, 0),
-      Math.max(boidsCohesion, 0),
+      Math.max(Number(edgeMaxLength) || 0, 0),
+      0,
+      0,
       Math.max(surfaceAttraction, 0),
     ], 20);
     f32.set([
@@ -588,8 +937,91 @@ export function createParticleSystem(
       Math.min(Math.max(Number(haze) || 0, 0), 1),
       Math.max(Number(fluidInfluence) || 0, 0),
       Math.max(Number(fluidVisual) || 0, 0),
-      0,
+      Math.min(Math.max(Number(colorSmoothing) || 0, 0), 1),
     ], 36);
+    const safeRenderColor = Array.isArray(renderColor) ? renderColor : [1, 1, 1, 0.95];
+    f32.set([
+      Math.min(Math.max(Number(safeRenderColor[0]) || 0, 0), 1),
+      Math.min(Math.max(Number(safeRenderColor[1]) || 0, 0), 1),
+      Math.min(Math.max(Number(safeRenderColor[2]) || 0, 0), 1),
+      Math.min(Math.max(Number(safeRenderColor[3]) || 0, 0), 1),
+    ], 40);
+    f32.set([
+      (velocityReverse ? -1 : 1) * Math.max(Number(velocityGain) || 0, 0),
+      Math.min(Math.max(Number(velocityOpacity) || 0, 0), 1),
+      Math.min(Math.max(Number(velocityMinimum) || 0, 0), 1),
+      Math.min(Math.max(Number(velocityMaximum) || 0, 0), 1),
+    ], 44);
+    f32.set([
+      Math.max(Number(directionGain) || 0, 0),
+      Math.min(Math.max(Number(directionOpacity) || 0, 0), 1),
+      0,
+      0,
+    ], 48);
+    f32.set([
+      (deltaReverse ? -1 : 1) * Math.max(Number(deltaGain) || 0, 0),
+      Math.min(Math.max(Number(deltaOpacity) || 0, 0), 1),
+      Math.min(Math.max(Number(deltaMinimum) || 0, 0), 1),
+      Math.min(Math.max(Number(deltaMaximum) || 0, 0), 1),
+    ], 52);
+    f32.set([
+      (densityReverse ? -1 : 1) * Math.max(Number(densityGain) || 0, 0),
+      Math.min(Math.max(Number(densityOpacity) || 0, 0), 1),
+      Math.min(Math.max(Number(densityMinimum) || 0, 0), 1),
+      Math.min(Math.max(Number(densityMaximum) || 0, 0), 1),
+    ], 56);
+
+    // Equidistribute locality-frame orientations per graph rebuild. Morton
+    // binning sees this quaternion; physical particle state remains world-space.
+    f32.set(localityQuaternion(localityRotationIndex), 60);
+    f32.set([
+      Math.max(Number(graphCompression) || 0, 0),
+      Math.max(Number(graphTension) || 0, 0),
+      Math.max(Number(graphNormalDamping) || 0, 0),
+      Math.max(Number(graphSpacing) || 0, 1e-6),
+    ], 64);
+    f32.set([
+      Math.max(Number(agentRate) || 0, 0),
+      Math.min(Math.max(Number(agentSelfWeight) || 0, 0), 1),
+      Math.max(Number(agentSource) || 0, 0),
+      Math.max(Number(agentLoss) || 0, 0),
+    ], 68);
+    f32.set([
+      Math.max(Number(lightIntensity) || 0, 0),
+      Math.max(Number(lightTransport) || 0, 0),
+      Math.max(Number(lightAbsorption) || 0, 0),
+      Math.max(Number(lightBoundaryGain) || 0, 0),
+    ], 72);
+    f32.set([
+      Math.min(Math.max(Number(roughness) || 0.55, 0.045), 1),
+      Math.min(Math.max(Number(refractiveIndex) || 1.45, 1), 3),
+      Math.min(Math.max(Number(ambientLight) || 0, 0), 1),
+      Math.min(Math.max(Number(lightSmoothing) || 0, 0), 1),
+    ], 76);
+    f32.set([
+      Math.min(Math.max(Number(densityPower) || 1, 0.05), 8),
+      communicationDt,
+      lightingDt,
+      communicationDecayDt,
+    ], 80);
+    u32.set([
+      renderNeighborCount,
+      0,
+      0,
+      0,
+    ], 84);
+    f32.set([
+      0,
+      Math.min(Math.max(Number(agentInjectionAmount) || 0, 0), 1),
+      safeAgentInjectionRadius,
+      agentInjectionActive ? 1 : 0,
+    ], 88);
+    f32.set([
+      Math.min(Math.max(Number(agentInjectionColor?.[0]) || 0, 0), 1),
+      Math.min(Math.max(Number(agentInjectionColor?.[1]) || 0, 0), 1),
+      Math.min(Math.max(Number(agentInjectionColor?.[2]) || 0, 0), 1),
+      0,
+    ], 92);
 
     device.queue.writeBuffer(particleConfigBuffer, 0, buffer);
   }
@@ -610,22 +1042,77 @@ export function createParticleSystem(
     }
   }
 
+  function encodeDepthOrder(encoder, workgroups) {
+    encoder.clearBuffer(cellHeadBuffer);
+
+    const build = encoder.beginComputePass({
+      label: "Particles / Build Camera Depth Order",
+    });
+    build.setPipeline(depthBuildPipeline);
+    build.setBindGroup(0, depthBuildBindGroup);
+    build.dispatchWorkgroups(workgroups);
+    build.end();
+
+    for (const [index, stage] of localityStages.slice(0, 3).entries()) {
+      const pass = encoder.beginComputePass({
+        label: "Particles / Depth " + stage.entryPoint,
+      });
+      pass.setPipeline(stage.pipeline);
+      pass.setBindGroup(0, stage.bindGroup);
+      pass.dispatchWorkgroups(
+        index === 1 ? 1 : PARTICLE_CELL_COUNT / 256
+      );
+      pass.end();
+    }
+
+    const scatter = encoder.beginComputePass({
+      label: "Particles / Scatter Camera Depth Order",
+    });
+    scatter.setPipeline(depthScatterPipeline);
+    scatter.setBindGroup(0, depthScatterBindGroup);
+    scatter.dispatchWorkgroups(workgroups);
+    scatter.end();
+  }
+
   function encodeNeighborGraph(encoder, workgroups) {
     encodeCellGrid(
       encoder,
       workgroups,
-      "Particles / Build 64^3 Locality"
+      "Particles / Build 64^3 Morton Locality"
     );
 
     const neighbors = encoder.beginComputePass({
-      label: "Particles / Nearest Neighbor Graph",
+      label: "Particles / Morton Local KNN",
     });
     neighbors.setPipeline(neighborPipeline);
     neighbors.setBindGroup(0, neighborBindGroup);
-    neighbors.dispatchWorkgroups(workgroups);
+    neighbors.dispatchWorkgroups(Math.ceil(count / 64));
     neighbors.end();
 
+    for (
+      let iteration = 0;
+      iteration < PARTICLE_NEIGHBOR_RELAXATIONS;
+      iteration++
+    ) {
+      const relax = encoder.beginComputePass({
+        label: `Particles / Neighbor Relax ${iteration + 1}`,
+      });
+      relax.setPipeline(neighborRelaxPipeline);
+      relax.setBindGroup(0, neighborRelaxBindGroup);
+      relax.dispatchWorkgroups(workgroups);
+      relax.end();
+
+      const commit = encoder.beginComputePass({
+        label: `Particles / Neighbor Commit ${iteration + 1}`,
+      });
+      commit.setPipeline(neighborCommitPipeline);
+      commit.setBindGroup(0, neighborCommitBindGroup);
+      commit.dispatchWorkgroups(workgroups);
+      commit.end();
+    }
+
     spatialDirty = false;
+    localityRotationIndex = (localityRotationIndex + 1) >>> 0;
   }
 
   function encodeSimulation(encoder) {
@@ -644,10 +1131,17 @@ export function createParticleSystem(
       renderReset.setBindGroup(0, renderResetBindGroup);
       renderReset.dispatchWorkgroups(workgroups);
       renderReset.end();
+      const colorReset = encoder.beginComputePass({ label: "Particles / Reset Render Colors" });
+      colorReset.setPipeline(colorResetPipeline);
+      colorReset.setBindGroup(0, colorResetBindGroup);
+      colorReset.dispatchWorkgroups(workgroups);
+      colorReset.end();
       resetRequested = false;
       spatialDirty = true;
+      initializationSettleRemaining = initializationSettleFrames;
+      initializationLightingWarmupRemaining = initializationLightingWarmupFrames;
 
-      if (renderEnabled && shadowsEnabled) {
+      if ((renderEnabled || edgeEnabled) && shadowsEnabled) {
         const shadows = encoder.beginComputePass({ label: "Particles / Reset SDF Shadows" });
         shadows.setPipeline(shadowPipeline);
         shadows.setBindGroup(0, shadowBindGroup);
@@ -655,62 +1149,269 @@ export function createParticleSystem(
         shadows.end();
       }
 
-      // Preserve the original FOX initialization boundary: render the freshly
-      // seeded particles for one frame before integration starts.
+      // Preserve the initialization boundary: render freshly seeded particles
+      // before integration starts. The configured neighborhood-settle phase
+      // begins on the following frame.
       return true;
     }
 
-    if (enabled) {
-      if (flockingActive) {
-        // Boids uses the compact cell ranges directly. It does not depend
-        // on the render/diagnostic nearest-neighbor graph.
-        encodeCellGrid(
-          encoder,
-          workgroups,
-          "Particles / Build Boids Locality"
-        );
+    if (initializationSettleRemaining > 0) {
+      // Rebuild + relax the graph once per rendered frame while positions are
+      // frozen. Each encodeNeighborGraph call advances the locality rotation,
+      // so N settle frames genuinely refine the neighborhood instead of merely
+      // waiting N frames before simulation.
+      encodeNeighborGraph(encoder, workgroups);
+      initializationSettleRemaining--;
 
-        const flocking = encoder.beginComputePass({
-          label: "Particles / Boids Steering",
+      if (topologyActive) {
+        const topology = encoder.beginComputePass({
+          label: "Particles / Initialization Topology",
         });
-        flocking.setPipeline(flockingPipeline);
-        flocking.setBindGroup(0, flockingBindGroup);
-        flocking.dispatchWorkgroups(workgroups);
-        flocking.end();
+        topology.setPipeline(topologyPipeline);
+        topology.setBindGroup(0, topologyBindGroup);
+        topology.dispatchWorkgroups(workgroups);
+        topology.end();
       }
 
-      const simulate = encoder.beginComputePass({
-        label: "Particles / Simulate",
-      });
-      simulate.setPipeline(simulatePipeline);
-      simulate.setBindGroup(
-        0, fluidStateUseA ? simulateBindGroupA : simulateBindGroupB
-      );
-      simulate.dispatchWorkgroups(workgroups);
-      simulate.end();
+      if (renderEnabled || edgeEnabled) {
+        const smooth = encoder.beginComputePass({
+          label: "Particles / Initialization Render Positions",
+        });
+        smooth.setPipeline(renderSmoothPipeline);
+        smooth.setBindGroup(0, renderSmoothBindGroup);
+        smooth.dispatchWorkgroups(workgroups);
+        smooth.end();
+
+        const colorSmooth = encoder.beginComputePass({
+          label: "Particles / Initialization Render Colors",
+        });
+        colorSmooth.setPipeline(colorSmoothPipeline);
+        colorSmooth.setBindGroup(0, colorSmoothBindGroup);
+        colorSmooth.dispatchWorkgroups(workgroups);
+        colorSmooth.end();
+      }
+
+      if (edgeEnabled) {
+        encodeDepthOrder(encoder, workgroups);
+      }
+
+      return true;
+    }
+
+    if (initializationLightingWarmupRemaining > 0) {
+      if (!lightingActive) {
+        initializationLightingWarmupRemaining = 0;
+      } else {
+        if (spatialDirty) {
+          encodeNeighborGraph(encoder, workgroups);
+        }
+
+        if (topologyActive) {
+          const topology = encoder.beginComputePass({
+            label: "Particles / Initialization Lighting Topology",
+          });
+          topology.setPipeline(topologyPipeline);
+          topology.setBindGroup(0, topologyBindGroup);
+          topology.dispatchWorkgroups(workgroups);
+          topology.end();
+        }
+
+        if ((renderEnabled || edgeEnabled) && shadowsEnabled) {
+          const shadows = encoder.beginComputePass({
+            label: "Particles / Initialization Lighting Shadows",
+          });
+          shadows.setPipeline(shadowPipeline);
+          shadows.setBindGroup(0, shadowBindGroup);
+          shadows.dispatchWorkgroups(workgroups);
+          shadows.end();
+        }
+
+        for (let iteration = 0; iteration < lightingPasses; iteration++) {
+          const lighting = encoder.beginComputePass({
+            label: `Particles / Initialization Light Transport ${iteration + 1}`,
+          });
+          lighting.setPipeline(lightTransportPipeline);
+          lighting.setBindGroup(0, lightTransportBindGroup);
+          lighting.dispatchWorkgroups(workgroups);
+          lighting.end();
+
+          const commitLight = encoder.beginComputePass({
+            label: `Particles / Initialization Light Commit ${iteration + 1}`,
+          });
+          commitLight.setPipeline(agentCommitPipeline);
+          commitLight.setBindGroup(0, agentCommitBindGroup);
+          commitLight.dispatchWorkgroups(workgroups);
+          commitLight.end();
+        }
+
+        initializationLightingWarmupRemaining--;
+
+        if (renderEnabled || edgeEnabled) {
+          const smooth = encoder.beginComputePass({
+            label: "Particles / Initialization Lighting Render Positions",
+          });
+          smooth.setPipeline(renderSmoothPipeline);
+          smooth.setBindGroup(0, renderSmoothBindGroup);
+          smooth.dispatchWorkgroups(workgroups);
+          smooth.end();
+
+          const colorSmooth = encoder.beginComputePass({
+            label: "Particles / Initialization Lighting Render Colors",
+          });
+          colorSmooth.setPipeline(colorSmoothPipeline);
+          colorSmooth.setBindGroup(0, colorSmoothBindGroup);
+          colorSmooth.dispatchWorkgroups(workgroups);
+          colorSmooth.end();
+        }
+
+        if (edgeEnabled) {
+          encodeDepthOrder(encoder, workgroups);
+        }
+
+        return true;
+      }
+    }
+
+    let graphBuiltForSimulation = false;
+    if (enabled) {
+      if (
+        (graphDynamicsActive || surfaceAttractionNeighborGraphActive) &&
+        spatialDirty
+      ) {
+        encodeNeighborGraph(encoder, workgroups);
+        graphBuiltForSimulation = true;
+      }
+
+      for (let iteration = 0; iteration < physicsPasses; iteration++) {
+        if (graphDynamicsActive || surfaceAttractionNeighborGraphActive) {
+          const graphDynamics = encoder.beginComputePass({
+            label: `Particles / Graph Material Dynamics ${iteration + 1}`,
+          });
+          graphDynamics.setPipeline(graphDynamicsPipeline);
+          graphDynamics.setBindGroup(0, graphDynamicsBindGroup);
+          graphDynamics.dispatchWorkgroups(workgroups);
+          graphDynamics.end();
+        }
+
+        const simulate = encoder.beginComputePass({
+          label: `Particles / Simulate ${iteration + 1}`,
+        });
+        simulate.setPipeline(simulatePipeline);
+        simulate.setBindGroup(
+          0, fluidStateUseA ? simulateBindGroupA : simulateBindGroupB
+        );
+        simulate.dispatchWorkgroups(workgroups);
+        simulate.end();
+      }
       spatialDirty = true;
     }
 
     if (renderEnabled || edgeEnabled) {
-      const smooth = encoder.beginComputePass({ label: "Particles / Smooth Render Positions" });
+      const smooth = encoder.beginComputePass({
+        label: "Particles / Smooth Render Positions",
+      });
       smooth.setPipeline(renderSmoothPipeline);
       smooth.setBindGroup(0, renderSmoothBindGroup);
       smooth.dispatchWorkgroups(workgroups);
       smooth.end();
     }
 
-    if (renderEnabled && shadowsEnabled) {
-      const shadows = encoder.beginComputePass({ label: "Particles / SDF Shadows" });
+    if ((renderEnabled || edgeEnabled) && shadowsEnabled) {
+      const shadows = encoder.beginComputePass({
+        label: "Particles / SDF Shadows",
+      });
       shadows.setPipeline(shadowPipeline);
       shadows.setBindGroup(0, shadowBindGroup);
       shadows.dispatchWorkgroups(workgroups);
       shadows.end();
     }
 
-    // Restore original FOX behavior: this graph only exists for edge/density
-    // rendering, never as a prerequisite for simulation.
-    if ((edgeEnabled || renderModeValue === 1) && spatialDirty) {
+    // Reuse one persistent graph per rendered frame. Physics substeps update
+    // forces against that stable neighborhood; expensive KNN reconstruction
+    // does not multiply with the requested physics pass count.
+    if (
+      (agentCommunicationActive || lightingActive || topologyActive ||
+       renderModeValue === 3 || renderModeValue === 4) &&
+      spatialDirty &&
+      !graphBuiltForSimulation
+    ) {
       encodeNeighborGraph(encoder, workgroups);
+    }
+
+    if (topologyActive) {
+      const topology = encoder.beginComputePass({
+        label: "Particles / Topology",
+      });
+      topology.setPipeline(topologyPipeline);
+      topology.setBindGroup(0, topologyBindGroup);
+      topology.dispatchWorkgroups(workgroups);
+      topology.end();
+    }
+
+    if (agentInjectionActive) {
+      const inject = encoder.beginComputePass({
+        label: "Particles / Agent Injection",
+      });
+      inject.setPipeline(agentInjectPipeline);
+      inject.setBindGroup(0, agentInjectBindGroup);
+      inject.dispatchWorkgroups(workgroups);
+      inject.end();
+    }
+
+    if (agentCommunicationActive) {
+      for (
+        let iteration = 0;
+        iteration < communicationPasses;
+        iteration++
+      ) {
+        const communicate = encoder.beginComputePass({
+          label: `Particles / Agent Communication ${iteration + 1}`,
+        });
+        communicate.setPipeline(agentCommunicatePipeline);
+        communicate.setBindGroup(0, agentCommunicateBindGroup);
+        communicate.dispatchWorkgroups(workgroups);
+        communicate.end();
+
+        const commitMessages = encoder.beginComputePass({
+          label: `Particles / Agent Communication Commit ${iteration + 1}`,
+        });
+        commitMessages.setPipeline(agentCommitPipeline);
+        commitMessages.setBindGroup(0, agentCommitBindGroup);
+        commitMessages.dispatchWorkgroups(workgroups);
+        commitMessages.end();
+      }
+    }
+
+    if (lightingActive) {
+      for (let iteration = 0; iteration < lightingPasses; iteration++) {
+        const lighting = encoder.beginComputePass({
+          label: `Particles / Light Transport ${iteration + 1}`,
+        });
+        lighting.setPipeline(lightTransportPipeline);
+        lighting.setBindGroup(0, lightTransportBindGroup);
+        lighting.dispatchWorkgroups(workgroups);
+        lighting.end();
+
+        const commitLight = encoder.beginComputePass({
+          label: `Particles / Light Transport Commit ${iteration + 1}`,
+        });
+        commitLight.setPipeline(agentCommitPipeline);
+        commitLight.setBindGroup(0, agentCommitBindGroup);
+        commitLight.dispatchWorkgroups(workgroups);
+        commitLight.end();
+      }
+    }
+
+    if (renderEnabled || edgeEnabled) {
+      const colorSmooth = encoder.beginComputePass({ label: "Particles / Smooth Render Colors" });
+      colorSmooth.setPipeline(colorSmoothPipeline);
+      colorSmooth.setBindGroup(0, colorSmoothBindGroup);
+      colorSmooth.dispatchWorkgroups(workgroups);
+      colorSmooth.end();
+    }
+
+    if (edgeEnabled) {
+      encodeDepthOrder(encoder, workgroups);
     }
 
     return true;
@@ -753,7 +1454,7 @@ export function createParticleSystem(
     if (edgeEnabled) {
       pass.setPipeline(edgePipeline);
       pass.setBindGroup(0, edgeBindGroup);
-      pass.draw(2, count * neighborCount);
+      pass.draw(2, count * renderNeighborCount);
     }
 
     pass.end();
@@ -784,10 +1485,12 @@ export function createParticleSystem(
     encodeRender,
     requestReset() {
       resetRequested = true;
+      initializationSettleRemaining = 0;
+      initializationLightingWarmupRemaining = 0;
       spatialDirty = true;
       capsuleActive = false;
       capsuleMouseWasDown = false;
-      capsuleTravelRemaining = 0;
+      capsuleLength = 0;
     },
     setRenderSize,
     setFluidResources,
@@ -800,6 +1503,12 @@ export function createParticleSystem(
       const next = view || fallbackSplatCoverageView;
       if (next === splatCoverageView) return;
       splatCoverageView = next;
+      rebuildRenderBindGroups();
+    },
+    setSplatSurfaceView(view) {
+      const next = view || fallbackSplatCoverageView;
+      if (next === splatSurfaceView) return;
+      splatSurfaceView = next;
       rebuildRenderBindGroups();
     },
     get count() { return count; },

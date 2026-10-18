@@ -97,8 +97,10 @@ export async function createVoxelSystem(
     selector.deepRefinementSupported ?? true;
   const splatVoxelSourceBuffer = selector.splatVoxelSourceBuffer;
   if (!splatVoxelSourceBuffer) {
-    throw new Error("Voxel system requires splat voxel source buffer");
+    throw new Error("Voxel system requires unified source-grid buffer");
   }
+  const sourceDimension = selector.sourceDimension || selector.xyzDimension || 256;
+  const sourceCellCount = sourceDimension ** 3;
   // XYZ captures have independent source-page ownership. Create an empty
   // read-only-compatible fallback if XYZ initialization was unavailable.
   const xyzDimension = selector.xyzDimension || 128;
@@ -386,13 +388,18 @@ export async function createVoxelSystem(
       { binding: 7, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
       { binding: 8, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
       { binding: 9, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
-      { binding: 33, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+      { binding: 33, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
       { binding: 56, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
     ],
   });
   const materializePipelineLayout = device.createPipelineLayout({
     label: "Voxel / Shared Materialization Pipeline Layout",
     bindGroupLayouts: [materializeBindGroupLayout],
+  });
+  const sourceGridFieldPipeline = device.createComputePipeline({
+    label: "Source Grid / Rasterize Analytic Field",
+    layout: "auto",
+    compute: { module: fieldModule, entryPoint: "sourceGridFieldMain" },
   });
   const voxelizePipeline = device.createComputePipeline({
     label: "Voxel / Materialize",
@@ -560,6 +567,15 @@ export async function createVoxelSystem(
   let errorReadbackBuffer = null;
   let benchmarkResidencyReadback = null;
 
+  const sourceGridFieldBindGroup = device.createBindGroup({
+    label: "Source Grid / Analytic Field Bind Group",
+    layout: sourceGridFieldPipeline.getBindGroupLayout(0),
+    entries: [
+      { binding: 0, resource: { buffer: configBuffer } },
+      { binding: 33, resource: { buffer: splatVoxelSourceBuffer } },
+    ],
+  });
+
   const materializeEntries = [
     { binding: 0, resource: { buffer: configBuffer } },
     { binding: 6, resource: { buffer: voxelConfigBuffer } },
@@ -626,7 +642,6 @@ export async function createVoxelSystem(
     label: "Voxel / Refine Classification", 
     layout: refineClassifyPipeline.getBindGroupLayout(0),
     entries: [
-      { binding: 0, resource: { buffer: configBuffer } },
       { binding: 5, resource: { buffer: navigationStateBuffer } },
       { binding: 6, resource: { buffer: voxelConfigBuffer } },
       { binding: 7, resource: { buffer: pageTableBuffer } },
@@ -698,7 +713,6 @@ export async function createVoxelSystem(
     label: "Voxel / Fine Child Materialization",
     layout: refineBuildPipeline.getBindGroupLayout(0),
     entries: [
-      { binding: 0, resource: { buffer: configBuffer } },
       { binding: 6, resource: { buffer: voxelConfigBuffer } },
       { binding: 13, resource: { buffer: refinedChildBuffer } },
       { binding: 15, resource: { buffer: refinedDistanceBuffer } },
@@ -731,7 +745,6 @@ export async function createVoxelSystem(
     label: "Voxel / Grandchild Classification",
     layout: grandchildClassifyPipeline.getBindGroupLayout(0),
     entries: [
-      { binding: 0, resource: { buffer: configBuffer } },
       { binding: 5, resource: { buffer: navigationStateBuffer } },
       { binding: 6, resource: { buffer: voxelConfigBuffer } },
       { binding: 15, resource: { buffer: refinedDistanceBuffer } },
@@ -812,7 +825,6 @@ export async function createVoxelSystem(
     label: "Voxel / Grandchild Materialization",
     layout: grandchildBuildPipeline.getBindGroupLayout(0),
     entries: [
-      { binding: 0, resource: { buffer: configBuffer } },
       { binding: 6, resource: { buffer: voxelConfigBuffer } },
       { binding: 21, resource: { buffer: refinedWorklistBuffer } },
       { binding: 23, resource: { buffer: grandchildLookupBuffer } },
@@ -862,7 +874,6 @@ export async function createVoxelSystem(
       label: `Voxel / Deep Materialize L${levelIndex + 2}`,
       layout: deepBuildPipeline.getBindGroupLayout(0),
       entries: [
-        { binding: 0, resource: { buffer: configBuffer } },
         { binding: 6, resource: { buffer: voxelConfigBuffer } },
         { binding: 21, resource: { buffer: refinedWorklistBuffer } },
         { binding: 23, resource: { buffer: grandchildLookupBuffer } },
@@ -1107,10 +1118,10 @@ export async function createVoxelSystem(
     });
   }
 
-  function setSourceRevision(next) {
+  function setSourceRevision(next, allowRebuild = true) {
     if (next === sourceRevision) return;
     sourceRevision = next;
-    rebuildRequested = true;
+    if (allowRebuild) rebuildRequested = true;
   }
 
   function requestRebuild() {
@@ -1169,6 +1180,20 @@ export async function createVoxelSystem(
     frontierPass.setBindGroup(0, options.dispatchArgsBindGroup);
     frontierPass.dispatchWorkgroups(1);
     frontierPass.end();
+  }
+
+  function encodeFieldSourceGrid(encoder) {
+    const groups = Math.ceil(sourceCellCount / 256);
+    const x = Math.min(groups, 256);
+    const y = Math.ceil(groups / Math.max(x, 1));
+    const pass = encoder.beginComputePass({
+      label: "source grid analytic field",
+    });
+    pass.setPipeline(sourceGridFieldPipeline);
+    pass.setBindGroup(0, sourceGridFieldBindGroup);
+    pass.dispatchWorkgroups(x, y);
+    pass.end();
+    return true;
   }
 
   function encodeRebuild(encoder) {
@@ -1648,922 +1673,4 @@ export async function createVoxelSystem(
       benchmarkTimingReadbackBuffer = device.createBuffer({
         label: "Voxel / Traversal Benchmark Timing Readback",
         size: BENCHMARK_TIMING_BYTES,
-        usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
-      });
-    }
-
-    benchmarkBindGroup = device.createBindGroup({
-      label: "Voxel / Traversal Benchmark Bind Group",
-      layout: benchmarkPipeline.getBindGroupLayout(0),
-      entries: [
-        { binding: 0, resource: { buffer: configBuffer } },
-        { binding: 6, resource: { buffer: voxelConfigBuffer } },
-        { binding: 7, resource: { buffer: pageTableBuffer } },
-        { binding: 9, resource: { buffer: brickDistanceBuffer } },
-        { binding: 10, resource: { buffer: traversalStatsBuffer } },
-        { binding: 11, resource: { buffer: macroOccupancyBuffer } },
-        { binding: 12, resource: { buffer: directionalSkipBuffer } },
-        { binding: 15, resource: { buffer: refinedDistanceBuffer } },
-        { binding: 20, resource: { buffer: refinedNodeBuffer } },
-        { binding: 25, resource: { buffer: grandchildDistanceBuffer } },
-        { binding: 30, resource: { buffer: navigationStateBuffer } },
-        { binding: 17, resource: { buffer: benchmarkConfigBuffer } },
-      ],
-    });
-  }
-
-  const median = (values) => {
-    const sorted = [...values].sort((a, b) => a - b);
-    if (!sorted.length) return Number.NaN;
-    const middle = Math.floor(sorted.length / 2);
-    return sorted.length % 2
-      ? sorted[middle]
-      : (sorted[middle - 1] + sorted[middle]) * 0.5;
-  };
-
-  async function runTraversalBenchmarkBatch(
-    traversalMode,
-    width,
-    height,
-    repeats,
-    collectTiming = true,
-    refinement = { enabled: false, threshold: 0.15, budget: 8192, grandchildBudget: 0 }
-  ) {
-    writeConfig(
-      1, false, false, 0, [1, 1, 1], traversalMode,
-      refinement.enabled, refinement.threshold, refinement.budget,
-      refinement.grandchildBudget ?? 0
-    );
-    benchmarkConfig[0] = width;
-    benchmarkConfig[1] = height;
-    device.queue.writeBuffer(benchmarkConfigBuffer, 0, benchmarkConfig);
-
-    const encoder = device.createCommandEncoder({
-      label: "voxel traversal benchmark batch",
-    });
-    encoder.clearBuffer(traversalStatsBuffer);
-
-    const useGpuTiming =
-      timestampQuerySupported &&
-      collectTiming &&
-      repeats <= BENCHMARK_REPEATS;
-
-    for (let repeat = 0; repeat < repeats; repeat++) {
-      const descriptor = {
-        label: "voxel traversal benchmark",
-      };
-      if (useGpuTiming) {
-        descriptor.timestampWrites = {
-          querySet: benchmarkTimingQuerySet,
-          beginningOfPassWriteIndex: repeat * 2,
-          endOfPassWriteIndex: repeat * 2 + 1,
-        };
-      }
-
-      const pass = encoder.beginComputePass(descriptor);
-      pass.setPipeline(benchmarkPipeline);
-      pass.setBindGroup(0, benchmarkBindGroup);
-      pass.dispatchWorkgroups(
-        Math.ceil(width / 8),
-        Math.ceil(height / 8),
-        1
-      );
-      pass.end();
-    }
-
-    if (useGpuTiming) {
-      encoder.resolveQuerySet(
-        benchmarkTimingQuerySet,
-        0,
-        repeats * 2,
-        benchmarkTimingResolveBuffer,
-        0
-      );
-      encoder.copyBufferToBuffer(
-        benchmarkTimingResolveBuffer,
-        0,
-        benchmarkTimingReadbackBuffer,
-        0,
-        repeats * 16
-      );
-    }
-
-    encoder.copyBufferToBuffer(
-      traversalStatsBuffer,
-      0,
-      benchmarkStatsReadbackBuffer,
-      0,
-      TRAVERSAL_STATS_BYTES
-    );
-
-    const commandBuffer = encoder.finish();
-    const wallStart = performance.now();
-    device.queue.submit([commandBuffer]);
-    await device.queue.onSubmittedWorkDone();
-    const wallMs = (performance.now() - wallStart) / repeats;
-
-    await benchmarkStatsReadbackBuffer.mapAsync(GPUMapMode.READ);
-    const stats = new Uint32Array(
-      benchmarkStatsReadbackBuffer.getMappedRange().slice(0)
-    );
-    benchmarkStatsReadbackBuffer.unmap();
-
-    let ms = wallMs;
-    let timingSource = "queue wall";
-
-    if (useGpuTiming) {
-      await benchmarkTimingReadbackBuffer.mapAsync(GPUMapMode.READ);
-      const timestamps = new BigUint64Array(
-        benchmarkTimingReadbackBuffer.getMappedRange().slice(
-          0,
-          repeats * 16
-        )
-      );
-      benchmarkTimingReadbackBuffer.unmap();
-
-      let totalNs = 0;
-      let valid = 0;
-      for (let repeat = 0; repeat < repeats; repeat++) {
-        const begin = timestamps[repeat * 2];
-        const end = timestamps[repeat * 2 + 1];
-        if (end >= begin) {
-          totalNs += Number(end - begin);
-          valid++;
-        }
-      }
-      if (valid > 0) {
-        ms = totalNs / valid / 1e6;
-        timingSource = "GPU timestamp";
-      }
-    }
-
-    const rays = Math.max(stats[0], 1);
-    return {
-      ms,
-      timingSource,
-      stepsPerRay: stats[1] / rays,
-      hitRate: stats[2] / rays,
-      skipsPerRay: stats[3] / rays,
-    };
-  }
-
-  async function runTraversalBakeoff(options = {}) {
-    await ensureBenchmarkResources();
-    await device.queue.onSubmittedWorkDone();
-
-    const width = options.width ?? BENCHMARK_WIDTH;
-    const height = options.height ?? BENCHMARK_HEIGHT;
-    const repeats = Math.min(
-      options.repeats ?? BENCHMARK_REPEATS,
-      BENCHMARK_REPEATS
-    );
-    const samples = options.samples ?? BENCHMARK_SAMPLES;
-    const refinement = options.refinement ?? {
-      enabled: false, threshold: 0.15, budget: 8192, grandchildBudget: 0,
-    };
-    const modes = [
-      { mode: 0, label: "MultiDDA" },
-      { mode: 1, label: "Macro 4x4x4" },
-      { mode: 2, label: "Six-direction" },
-    ];
-
-    writeConfig(
-      1, false, false, 0, [1, 1, 1], 0,
-      refinement.enabled, refinement.threshold, refinement.budget,
-      refinement.grandchildBudget ?? 0
-    );
-    if (rebuildRequested) {
-      const rebuildEncoder = device.createCommandEncoder({
-        label: "voxel benchmark rebuild",
-      });
-      encodeRebuild(rebuildEncoder);
-      device.queue.submit([rebuildEncoder.finish()]);
-      await device.queue.onSubmittedWorkDone();
-    }
-
-    // Warm all backends once before measurement.
-    for (const entry of modes) {
-      await runTraversalBenchmarkBatch(
-        entry.mode,
-        width,
-        height,
-        repeats,
-        false,
-        refinement
-      );
-    }
-
-    const sampleSets = new Map(
-      modes.map((entry) => [entry.mode, []])
-    );
-
-    // Interleave backends each round to reduce thermal/order bias.
-    for (let sample = 0; sample < samples; sample++) {
-      for (const entry of modes) {
-        const result = await runTraversalBenchmarkBatch(
-          entry.mode,
-          width,
-          height,
-          repeats,
-          true,
-          refinement
-        );
-        sampleSets.get(entry.mode).push(result);
-      }
-    }
-
-    const results = modes.map((entry) => {
-      const rows = sampleSets.get(entry.mode);
-      const timings = rows.map((row) => row.ms);
-      const ms = median(timings);
-      const deviations = timings.map((value) => Math.abs(value - ms));
-      return {
-        mode: entry.mode,
-        label: entry.label,
-        ms,
-        madMs: median(deviations),
-        stepsPerRay: median(rows.map((row) => row.stepsPerRay)),
-        hitRate: median(rows.map((row) => row.hitRate)),
-        skipsPerRay: median(rows.map((row) => row.skipsPerRay)),
-        samples: timings,
-      };
-    });
-
-    const baselineMs = results[0].ms;
-    for (const result of results) {
-      result.speedVsBaseline = baselineMs / result.ms;
-    }
-
-    const ranked = [...results].sort((a, b) => a.ms - b.ms);
-    const best = ranked[0];
-    const second = ranked[1];
-    const tieTolerance = Math.max(
-      best.ms * 0.03,
-      best.madMs + second.madMs
-    );
-
-    return {
-      width,
-      height,
-      repeats,
-      samples,
-      timingSource: timestampQuerySupported
-        ? "GPU timestamp"
-        : "queue wall",
-      results,
-      ranked,
-      practicalTie:
-        Math.abs(second.ms - best.ms) <= tieTolerance,
-      tieToleranceMs: tieTolerance,
-    };
-  }
-
-  async function sampleReconstructionError() {
-    const encoder = device.createCommandEncoder({
-      label: "voxel out-of-sample error",
-    });
-    encoder.clearBuffer(errorStatsBuffer);
-    const pass = encoder.beginComputePass({ label: "voxel error probe" });
-    pass.setPipeline(errorPipeline);
-    pass.setBindGroup(0, errorBindGroup);
-    pass.dispatchWorkgroups(Math.ceil(VOXEL_PAGE_COUNT / 64));
-    pass.end();
-    encoder.copyBufferToBuffer(
-      errorStatsBuffer, 0, errorReadbackBuffer, 0, 32
-    );
-    device.queue.submit([encoder.finish()]);
-    await errorReadbackBuffer.mapAsync(GPUMapMode.READ);
-    const samples = new Uint32Array(
-      errorReadbackBuffer.getMappedRange().slice(0)
-    );
-    errorReadbackBuffer.unmap();
-    const count = samples[1];
-    return {
-      count,
-      meanAbsCell: count ? samples[0] / count / 4096 : 0,
-      maxAbsCell: samples[2] / 4096,
-      nearSurfaceCount: samples[4],
-      nearSurfaceMeanAbsCell: samples[4]
-        ? samples[3] / samples[4] / 4096 : Number.NaN,
-    };
-  }
-
-  async function sampleResidency() {
-    const encoder = device.createCommandEncoder({
-      label: "voxel benchmark residency",
-    });
-    encoder.copyBufferToBuffer(
-      brickCounterBuffer, 0, benchmarkResidencyReadback, 0, 4
-    );
-    encoder.copyBufferToBuffer(
-      refinedCounterBuffer, 0, benchmarkResidencyReadback, 4, 4
-    );
-    encoder.copyBufferToBuffer(
-      grandchildCounterBuffer, 0, benchmarkResidencyReadback, 8, 4
-    );
-    device.queue.submit([encoder.finish()]);
-    await benchmarkResidencyReadback.mapAsync(GPUMapMode.READ);
-    const values = new Uint32Array(
-      benchmarkResidencyReadback.getMappedRange().slice(0)
-    );
-    benchmarkResidencyReadback.unmap();
-    return {
-      bricks: Math.min(values[0], VOXEL_MAX_BRICKS),
-      candidates: values[1],
-      grandchildCandidates: values[2],
-    };
-  }
-
-  async function runSubdivisionScaling(options = {}) {
-    await ensureBenchmarkResources();
-    await device.queue.onSubmittedWorkDone();
-    const width = options.width ?? BENCHMARK_WIDTH;
-    const height = options.height ?? BENCHMARK_HEIGHT;
-    const threshold = options.threshold ?? 0.15;
-    const traversalMode = options.traversalMode ?? 0;
-    const warmRepeats = Math.max(1, options.warmRepeats ?? 2);
-    const timingRepeats = Math.max(1, options.timingRepeats ?? 4);
-    const timingSamples = Math.max(1, options.timingSamples ?? 5);
-    const measureTraversal = options.measureTraversal ?? true;
-    const setups = options.setups ?? [
-      { label: "Coarse 8^3", enabled: false, budget: 0, grandchildBudget: 0 },
-      { label: "Selective L1 2048", enabled: true, budget: 2048, grandchildBudget: 0 },
-      { label: "Selective L1 8192", enabled: true, budget: 8192, grandchildBudget: 0 },
-      { label: "Selective L1 8192 + L2 128", enabled: true, budget: 8192, grandchildBudget: 128 },
-      { label: "Selective L1 8192 + L2 256", enabled: true, budget: 8192, grandchildBudget: 256 },
-      { label: "Selective L1 8192 + L2 512", enabled: true, budget: 8192, grandchildBudget: 512 },
-      { label: "Selective L1 8192 + L2 2048", enabled: true, budget: 8192, grandchildBudget: 2048 },
-    ];
-    const results = [];
-
-    for (const setup of setups) {
-      const refinement = {
-        enabled: setup.enabled,
-        threshold,
-        budget: setup.budget,
-        grandchildBudget: setup.grandchildBudget,
-      };
-      writeConfig(
-        1, false, false, 0, [1, 1, 1], traversalMode,
-        setup.enabled, threshold, setup.budget, setup.grandchildBudget
-      );
-      const rebuildStart = performance.now();
-      const rebuildEncoder = device.createCommandEncoder({
-        label: "voxel scaling rebuild",
-      });
-      encodeRebuild(rebuildEncoder);
-      device.queue.submit([rebuildEncoder.finish()]);
-      await device.queue.onSubmittedWorkDone();
-      const rebuildWallMs = performance.now() - rebuildStart;
-      const residency = await sampleResidency();
-      const error = await sampleReconstructionError();
-      const timings = [];
-      let work = {
-        timingSource: "not measured",
-        stepsPerRay: Number.NaN,
-        hitRate: Number.NaN,
-      };
-      if (measureTraversal) {
-        // Warm without timing then take GPU-timestamp samples.
-        await runTraversalBenchmarkBatch(
-          traversalMode, width, height, warmRepeats, false, refinement
-        );
-        for (let i = 0; i < timingSamples; i++) {
-          work = await runTraversalBenchmarkBatch(
-            traversalMode, width, height, timingRepeats, true, refinement
-          );
-          timings.push(work.ms);
-        }
-      }
-      const selectedChildren = setup.enabled
-        ? Math.min(residency.candidates, setup.budget) : 0;
-      const selectedGrandchildren = setup.enabled
-        ? Math.min(residency.grandchildCandidates, setup.grandchildBudget) : 0;
-      const coarseBytes =
-        residency.bricks * VOXEL_SAMPLES_PER_BRICK * 4;
-      const childBytes =
-        selectedChildren * VOXEL_SAMPLES_PER_BRICK * 4;
-      const grandchildBytes =
-        selectedGrandchildren * VOXEL_SAMPLES_PER_BRICK * 4;
-      results.push({
-        ...setup, ...error,
-        ms: measureTraversal ? median(timings) : Number.NaN,
-        rebuildWallMs,
-        timingSource: work.timingSource,
-        stepsPerRay: work.stepsPerRay,
-        hitRate: work.hitRate,
-        fineBricks: selectedChildren,
-        candidates: residency.candidates,
-        grandchildBricks: selectedGrandchildren,
-        grandchildCandidates: residency.grandchildCandidates,
-        bricks: residency.bricks,
-        memoryMiB:
-          (coarseBytes + childBytes + grandchildBytes) / (1024 * 1024),
-      });
-    }
-    return {
-      width, height, threshold,
-      results,
-      timingSource: results[0].timingSource,
-      selectionBackend: refinementSelectionBackend,
-    };
-  }
-
-  async function pollStats() {
-    if (!statsPending || statsBusy) return;
-    statsBusy = true;
-    statsPending = false;
-    const capturedGeneration = statsSnapshotGeneration;
-    try {
-      await statsReadbackBuffer.mapAsync(GPUMapMode.READ);
-      const copy = statsReadbackBuffer.getMappedRange();
-      const values = new Uint32Array(copy.slice(0));
-      statsReadbackBuffer.unmap();
-
-      if (capturedGeneration === statsGeneration) {
-        brickCount = Math.min(values[0], VOXEL_MAX_BRICKS);
-        allocatedPages = 0;
-        xyzMaskPages = 0;
-        allocatedOutsideXYZ = 0;
-        unallocatedXYZ = 0;
-        const dispatchStart = STATS_XYZ_DISPATCH_OFFSET / 4;
-        xyzKernelVisited = values[dispatchStart + 1];
-        xyzKernelAccepted = values[dispatchStart + 2];
-        xyzKernelRejected = values[dispatchStart + 3];
-        const pageStart = STATS_PAGE_TABLE_OFFSET / 4;
-        const xyzStart = STATS_XYZ_PAGE_OFFSET / 4;
-        for (let i = 0; i < VOXEL_PAGE_COUNT; i++) {
-          const allocated = values[pageStart + i] !== 0;
-          const supported = values[xyzStart + i] !== 0;
-          if (allocated) allocatedPages++;
-          if (supported) xyzMaskPages++;
-          if (allocated && !supported) allocatedOutsideXYZ++;
-          if (!allocated && supported) unallocatedXYZ++;
-        }
-        refinedCandidates = values[1];
-        grandchildCandidates = values[2];
-
-        const childStart = STATS_REFINED_LOOKUP_OFFSET / 4;
-        const nodeStart = STATS_REFINED_NODE_OFFSET / 4;
-        const worklistStart = STATS_REFINED_WORKLIST_OFFSET / 4;
-
-        const l1Slots = new Uint8Array(VOXEL_MAX_REFINED_CHILDREN);
-        const l1Masks = new Uint8Array(VOXEL_PAGE_COUNT);
-        const l1Bases = new Uint32Array(VOXEL_PAGE_COUNT);
-        let l1Selected = 0;
-        let l1InvalidSlots = 0;
-        let l1WorklistMismatches = 0;
-
-        for (let child = 0; child < VOXEL_CHILD_COUNT; child++) {
-          const entry = values[childStart + child];
-          if (entry === 0) continue;
-          l1Selected++;
-          const parent = Math.floor(child / 8);
-          l1Masks[parent] |= 1 << (child & 7);
-          if (l1Bases[parent] === 0) l1Bases[parent] = entry;
-          if (
-            entry > refinementBudget ||
-            entry > VOXEL_MAX_REFINED_CHILDREN ||
-            l1Slots[entry - 1] !== 0
-          ) {
-            l1InvalidSlots++;
-          } else {
-            l1Slots[entry - 1] = 1;
-            if (values[worklistStart + entry - 1] !== child + 1) {
-              l1WorklistMismatches++;
-            }
-          }
-        }
-
-        let l1ParentCount = 0;
-        let l1NodeMismatches = 0;
-        for (let parent = 0; parent < VOXEL_PAGE_COUNT; parent++) {
-          const nodeOffset = nodeStart + parent * 2;
-          const mask = values[nodeOffset] & 0xff;
-          const baseEntry = values[nodeOffset + 1];
-          if (mask !== 0) l1ParentCount++;
-          if (mask !== l1Masks[parent] || baseEntry !== l1Bases[parent]) {
-            l1NodeMismatches++;
-          }
-          if (mask === 0 || baseEntry === 0) continue;
-
-          let lowerCount = 0;
-          const childBase = parent * 8;
-          for (let child = 0; child < 8; child++) {
-            const bit = 1 << child;
-            if ((mask & bit) === 0) continue;
-            if (
-              values[childStart + childBase + child] !==
-              baseEntry + lowerCount
-            ) {
-              l1NodeMismatches++;
-            }
-            lowerCount++;
-          }
-        }
-
-        let l1WorklistEntries = 0;
-        for (let slot = 0; slot < refinementBudget; slot++) {
-          const encodedChild = values[worklistStart + slot];
-          if (encodedChild === 0) continue;
-          l1WorklistEntries++;
-          const child = encodedChild - 1;
-          if (
-            child >= VOXEL_CHILD_COUNT ||
-            values[childStart + child] !== slot + 1
-          ) {
-            l1WorklistMismatches++;
-          }
-        }
-
-        refinedChildren = l1Selected;
-        refinedParents = l1ParentCount;
-        classifiedChildren = refinedCandidates;
-        const expectedL1 = refinementEnabled
-          ? Math.min(refinedCandidates, refinementBudget)
-          : 0;
-        const l1Faults = [];
-        if (l1Selected !== expectedL1) l1Faults.push("selection incomplete");
-        if (l1InvalidSlots > 0) l1Faults.push("invalid or duplicate slots");
-        if (l1NodeMismatches > 0) l1Faults.push("recursive node mismatch");
-        if (l1WorklistEntries !== l1Selected) l1Faults.push("worklist incomplete");
-        if (l1WorklistMismatches > 0) l1Faults.push("worklist mismatch");
-
-        const metaStart = STATS_REFINE_META_OFFSET / 4;
-        refinementCutoffScore = values[metaStart];
-        refinementHigherCount = values[metaStart + 1];
-        refinementCutoffQuota = values[metaStart + 2];
-        if (values[metaStart + 3] !== refinedCandidates) {
-          l1Faults.push("selector candidate count mismatch");
-        }
-        refinementAuditIssue = l1Faults.join(", ");
-
-        const gcLookupStart = STATS_GRANDCHILD_LOOKUP_OFFSET / 4;
-        const gcWorklistStart = STATS_GRANDCHILD_WORKLIST_OFFSET / 4;
-        const gcSlots = new Uint8Array(VOXEL_MAX_REFINED_GRANDCHILDREN);
-        const gcMasks = new Uint8Array(VOXEL_MAX_REFINED_CHILDREN);
-        const gcBases = new Uint32Array(VOXEL_MAX_REFINED_CHILDREN);
-        let gcSelected = 0;
-        let gcInvalidSlots = 0;
-        let gcWorklistMismatches = 0;
-
-        const auditedDepth = Math.max(
-          2, Math.min(refinementDepth, VOXEL_MAX_REFINEMENT_DEPTH)
-        );
-        const auditedTargetBase =
-          (auditedDepth - 2) * VOXEL_DEEP_LEVEL_CAPACITY;
-        const auditedSourceBase =
-          auditedDepth > 2
-            ? (auditedDepth - 3) * VOXEL_DEEP_LEVEL_CAPACITY
-            : 0;
-
-        for (
-          let candidate = 0;
-          candidate < VOXEL_GRANDCHILD_CANDIDATE_COUNT;
-          candidate++
-        ) {
-          const entry = values[gcLookupStart + candidate];
-          if (entry === 0) continue;
-          gcSelected++;
-          const parentSlot = Math.floor(candidate / 8);
-          gcMasks[parentSlot] |= 1 << (candidate & 7);
-          if (gcBases[parentSlot] === 0) {
-            gcBases[parentSlot] = auditedTargetBase + entry;
-          }
-          if (
-            entry > grandchildBudget ||
-            entry > VOXEL_MAX_REFINED_GRANDCHILDREN ||
-            gcSlots[entry - 1] !== 0
-          ) {
-            gcInvalidSlots++;
-          } else {
-            gcSlots[entry - 1] = 1;
-            if (values[gcWorklistStart + entry - 1] !== candidate + 1) {
-              gcWorklistMismatches++;
-            }
-          }
-        }
-
-        let gcParentCount = 0;
-        let gcNodeMismatches = 0;
-        const auditedParentCapacity =
-          auditedDepth === 2
-            ? VOXEL_MAX_REFINED_CHILDREN
-            : VOXEL_DEEP_LEVEL_CAPACITY;
-        for (
-          let parentSlot = 0;
-          parentSlot < auditedParentCapacity;
-          parentSlot++
-        ) {
-          const nodeIndex =
-            auditedDepth === 2
-              ? VOXEL_PAGE_COUNT + parentSlot
-              : VOXEL_PAGE_COUNT +
-                VOXEL_MAX_REFINED_CHILDREN +
-                auditedSourceBase +
-                parentSlot;
-          const nodeOffset = nodeStart + nodeIndex * 2;
-          const mask = values[nodeOffset] & 0xff;
-          const baseEntry = values[nodeOffset + 1];
-          if (mask !== 0) gcParentCount++;
-          if (
-            mask !== gcMasks[parentSlot] ||
-            baseEntry !== gcBases[parentSlot]
-          ) {
-            gcNodeMismatches++;
-          }
-          if (mask === 0 || baseEntry === 0) continue;
-
-          let lowerCount = 0;
-          const lookupBase = parentSlot * 8;
-          for (let child = 0; child < 8; child++) {
-            const bit = 1 << child;
-            if ((mask & bit) === 0) continue;
-            if (
-              auditedTargetBase +
-                values[gcLookupStart + lookupBase + child] !==
-              baseEntry + lowerCount
-            ) {
-              gcNodeMismatches++;
-            }
-            lowerCount++;
-          }
-        }
-
-        let gcWorklistEntries = 0;
-        for (let slot = 0; slot < grandchildBudget; slot++) {
-          const encodedCandidate = values[gcWorklistStart + slot];
-          if (encodedCandidate === 0) continue;
-          gcWorklistEntries++;
-          const candidate = encodedCandidate - 1;
-          if (
-            candidate >= VOXEL_GRANDCHILD_CANDIDATE_COUNT ||
-            values[gcLookupStart + candidate] !== slot + 1
-          ) {
-            gcWorklistMismatches++;
-          }
-        }
-
-        refinedGrandchildren = gcSelected;
-        grandchildParents = gcParentCount;
-        const expectedL2 =
-          refinementEnabled && grandchildBudget > 0
-            ? Math.min(grandchildCandidates, grandchildBudget)
-            : 0;
-        const gcFaults = [];
-        if (gcSelected !== expectedL2) gcFaults.push("selection incomplete");
-        if (gcInvalidSlots > 0) gcFaults.push("invalid or duplicate slots");
-        if (gcNodeMismatches > 0) gcFaults.push("recursive node mismatch");
-        if (gcWorklistEntries !== gcSelected) gcFaults.push("worklist incomplete");
-        if (gcWorklistMismatches > 0) gcFaults.push("worklist mismatch");
-
-        const gcMetaStart = STATS_GRANDCHILD_META_OFFSET / 4;
-        grandchildCutoffScore = values[gcMetaStart];
-        grandchildHigherCount = values[gcMetaStart + 1];
-        grandchildCutoffQuota = values[gcMetaStart + 2];
-        if (values[gcMetaStart + 3] !== grandchildCandidates) {
-          gcFaults.push("selector candidate count mismatch");
-        }
-        grandchildAuditIssue = gcFaults.join(", ");
-        statsCurrent = true;
-      } else {
-        statsSnapshotNeeded = true;
-      }
-    } catch (error) {
-      console.warn("Voxel stats readback failed", error);
-      statsSnapshotNeeded = true;
-    } finally {
-      statsBusy = false;
-    }
-  }
-
-  function clearEncoding() {
-    const encoder = device.createCommandEncoder({
-      label: "Voxel Clear Encoding",
-    });
-    for (const buffer of [
-      pageTableBuffer,
-      brickCounterBuffer,
-      macroOccupancyBuffer,
-      directionalSkipBuffer,
-      refinedChildBuffer,
-      refinedNodeBuffer,
-      refinedWorklistBuffer,
-      refinedCounterBuffer,
-      refineScoreBuffer,
-      refineHistogramBuffer,
-      refineSelectionMetaBuffer,
-      refineDispatchArgsBuffer,
-      grandchildDispatchArgsBuffer,
-      grandchildLookupBuffer,
-      grandchildWorklistBuffer,
-      grandchildCounterBuffer,
-      grandchildScoreBuffer,
-      grandchildHistogramBuffer,
-      grandchildSelectionMetaBuffer,
-      deepDescriptorBuffer,
-      traversalStatsBuffer,
-    ]) {
-      encoder.clearBuffer(buffer);
-    }
-    device.queue.submit([encoder.finish()]);
-
-    rebuildRequested = false;
-    hasEncoding = false;
-    sourceRevision = "";
-    statsGeneration++;
-    statsSnapshotNeeded = false;
-    statsCurrent = true;
-    brickCount = 0;
-    allocatedPages = 0;
-    xyzMaskPages = 0;
-    allocatedOutsideXYZ = 0;
-    unallocatedXYZ = 0;
-    xyzKernelVisited = 0;
-    xyzKernelAccepted = 0;
-    xyzKernelRejected = 0;
-    refinedChildren = 0;
-    refinedParents = 0;
-    refinedCandidates = 0;
-    classifiedChildren = 0;
-    refinedGrandchildren = 0;
-    grandchildParents = 0;
-    grandchildCandidates = 0;
-    refinementAuditIssue = "";
-    grandchildAuditIssue = "";
-    refinementCutoffScore = 0;
-    refinementHigherCount = 0;
-    refinementCutoffQuota = 0;
-    grandchildCutoffScore = 0;
-    grandchildHigherCount = 0;
-    grandchildCutoffQuota = 0;
-  }
-
-  function writeSculptState(
-    cursor = null,
-    cursorActive = false,
-    add = true
-  ) {
-    const buffer = new ArrayBuffer(VOXEL_SCULPT_BYTES);
-    const u32 = new Uint32Array(buffer);
-    const f32 = new Float32Array(buffer);
-    u32[0] = cursor ? 1 : 0;
-    u32[1] = cursorActive && cursor ? 1 : 0;
-    u32[2] = add ? 1 : 0;
-    if (cursor) {
-      f32[4] = Number(cursor[0]) || 0;
-      f32[5] = Number(cursor[1]) || 0;
-      f32[6] = Number(cursor[2]) || 0;
-      f32[7] = Math.max(Number(cursor[3]) || 0, 0);
-    }
-    device.queue.writeBuffer(sculptConfigBuffer, 0, buffer);
-  }
-
-  function applySculptStroke() {
-    const encoder = device.createCommandEncoder({
-      label: "Voxel Sculpt Stroke",
-    });
-
-    const pass = encoder.beginComputePass({
-      label: "voxel sculpt write",
-    });
-    pass.setPipeline(sculptWritePipeline);
-    pass.setBindGroup(0, sculptWriteBindGroup);
-    pass.dispatchWorkgroups(
-      VOXEL_GRID_SIZE,
-      VOXEL_GRID_SIZE,
-      VOXEL_GRID_SIZE
-    );
-    pass.end();
-
-    // Apply the same CSG stroke to every resident adaptive sample. Topology
-    // stays intact, so sculpting no longer collapses a high-resolution field
-    // back to the coarse base bricks.
-    if (refinementEnabled) {
-      const finePass = encoder.beginComputePass({
-        label: "voxel sculpt adaptive L1",
-      });
-      finePass.setPipeline(sculptRefinedPipeline);
-      finePass.setBindGroup(0, sculptRefinedBindGroup);
-      finePass.dispatchWorkgroupsIndirect(refineDispatchArgsBuffer, 0);
-      finePass.end();
-
-      if (refinementDepth > 1 && grandchildBudget > 0) {
-        const deepPass = encoder.beginComputePass({
-          label: "voxel sculpt adaptive L2-L5",
-        });
-        deepPass.setPipeline(sculptDeepPipeline);
-        deepPass.setBindGroup(0, sculptDeepBindGroup);
-        deepPass.dispatchWorkgroups(VOXEL_DEEP_SLOT_COUNT);
-        deepPass.end();
-      }
-    }
-
-    encoder.clearBuffer(macroOccupancyBuffer);
-    encoder.clearBuffer(directionalSkipBuffer);
-
-    const hierarchyPass = encoder.beginComputePass({
-      label: "voxel sculpt macro occupancy",
-    });
-    hierarchyPass.setPipeline(hierarchyPipeline);
-    hierarchyPass.setBindGroup(0, hierarchyBindGroup);
-    hierarchyPass.dispatchWorkgroups(1, 1, 1);
-    hierarchyPass.end();
-
-    const directionalPass = encoder.beginComputePass({
-      label: "voxel sculpt directional skips",
-    });
-    directionalPass.setPipeline(directionalPipeline);
-    directionalPass.setBindGroup(0, directionalBindGroup);
-    directionalPass.dispatchWorkgroups(1, 1, 1);
-    directionalPass.end();
-
-    device.queue.submit([encoder.finish()]);
-
-    statsGeneration++;
-    statsSnapshotNeeded = true;
-    statsCurrent = false;
-  }
-
-
-  writeConfig(0);
-
-  return {
-    renderPipeline,
-    get renderBindGroup() { return renderBindGroup; },
-    get rebuildRequested() { return rebuildRequested; },
-    get hasEncoding() { return hasEncoding; },
-    get statsSnapshotNeeded() { return statsSnapshotNeeded; },
-    get statsCurrent() { return statsCurrent; },
-    get brickCount() { return brickCount; },
-    get allocatedPages() { return allocatedPages; },
-    get xyzMaskPages() { return xyzMaskPages; },
-    get allocatedOutsideXYZ() { return allocatedOutsideXYZ; },
-    get unallocatedXYZ() { return unallocatedXYZ; },
-    get xyzKernelVisited() { return xyzKernelVisited; },
-    get xyzKernelAccepted() { return xyzKernelAccepted; },
-    get xyzKernelRejected() { return xyzKernelRejected; },
-    get lastBuildSource() { return lastBuildSource; },
-    get refinedChildren() { return refinedChildren; },
-    get refinedParents() { return refinedParents; },
-    get refinedCandidates() { return refinedCandidates; },
-    get classifiedChildren() { return classifiedChildren; },
-    get refinementAuditIssue() { return refinementAuditIssue; },
-    get refinementSelectionBackend() {
-      return refinementSelectionBackend;
-    },
-    get refinementCutoffScore() { return refinementCutoffScore; },
-    get refinementHigherCount() { return refinementHigherCount; },
-    get refinementCutoffQuota() { return refinementCutoffQuota; },
-    get refinedGrandchildren() { return refinedGrandchildren; },
-    get grandchildParents() { return grandchildParents; },
-    get grandchildCandidates() { return grandchildCandidates; },
-    get grandchildAuditIssue() { return grandchildAuditIssue; },
-    get grandchildCutoffScore() { return grandchildCutoffScore; },
-    get grandchildHigherCount() { return grandchildHigherCount; },
-    get grandchildCutoffQuota() { return grandchildCutoffQuota; },
-    get refinementBytes() {
-      return refinedChildren * VOXEL_SAMPLES_PER_BRICK * 4;
-    },
-    get grandchildBytes() {
-      return refinedGrandchildren * VOXEL_SAMPLES_PER_BRICK * 4;
-    },
-    get traversalStats() { return traversalStats; },
-    get timestampQuerySupported() { return timestampQuerySupported; },
-    get traversalGpuMs() { return traversalGpuMs; },
-    get pageCount() { return VOXEL_PAGE_COUNT; },
-    get maxBricks() { return VOXEL_MAX_BRICKS; },
-    get volumeMin() { return [...origin]; },
-    get volumeMax() { return origin.map((value) => value + extent); },
-    get volumeExtent() { return extent; },
-    get particleCollisionResources() {
-      return {
-        voxelConfigBuffer,
-        pageTableBuffer,
-        brickDistanceBuffer,
-        refinedDistanceBuffer,
-        refinedNodeBuffer,
-        grandchildDistanceBuffer,
-        sculptConfigBuffer,
-      };
-    },
-    createRenderBindGroup,
-    writeSculptState,
-    applySculptStroke,
-    writeConfig,
-    setSourceRevision,
-    requestRebuild,
-    clearEncoding,
-    encodeRebuild,
-    encodeStatsSnapshot,
-    getTraversalPassDescriptor,
-    encodeTraversalTimingResolve,
-    pollTraversalTiming,
-    encodeTraversalStatsReset,
-    encodeTraversalStatsReadback,
-    pollTraversalStats,
-    runTraversalBakeoff,
-    runSubdivisionScaling,
-    pollStats,
-  };
-}
+        usage:

@@ -24,7 +24,7 @@ async function loadChunked(prefix, count, expectedBytes, expectedSha) {
   for (let index = 0; index < count; index += 1) {
     const name = String(index).padStart(3, "0") + ".b64";
     const response = await nativeFetch(
-      "/repair/" + prefix + "/" + name + "?v=20261011-45",
+      "/repair/" + prefix + "/" + name + "?v=20261018-184",
       { cache: "no-store" }
     );
     if (!response.ok) {
@@ -89,7 +89,7 @@ try {
     )
   );
 
-  const originalMainUrl = new URL("./main.js?v=20261011-44", import.meta.url);
+  const originalMainUrl = new URL("./main.js?v=20261018-184", import.meta.url);
 
   mainSource = mainSource.replace(
     /from\s+(["'])(\.\/[^"']+)\1/g,

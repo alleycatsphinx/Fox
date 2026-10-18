@@ -1,7 +1,7 @@
 import { createMultigrid } from "./multigrid.js";
 
 const DEFAULT_FLUID_DIM = 64;
-const FLUID_CONFIG_BYTES = 384;
+const FLUID_CONFIG_BYTES = 400;
 
 function createStorageBuffer(device, label, bytes) {
   return device.createBuffer({
@@ -380,7 +380,12 @@ export function createFluidSystem(
     u32[2] =
       (options.implicitCollision ? 1 : 0) |
       (options.voxelCollision ? 2 : 0);
-    u32[3] = Math.min(Math.max(Math.round(options.visualizationMode ?? 0), 0), 6);
+    u32[3] =
+      (options.dyeEnabled !== false ? 1 : 0) |
+      (options.pressureEnabled !== false ? 2 : 0) |
+      (options.uvEnabled !== false ? 4 : 0) |
+      (options.velocityEnabled !== false ? 8 : 0) |
+      (options.vorticityEnabled !== false ? 16 : 0);
 
     u32[4] = FLUID_DIM;
     u32[5] = pressureIterations;
@@ -463,9 +468,9 @@ export function createFluidSystem(
     ]);
     writeVec4(f32, 56, [
       options.densityGain ?? 1,
-      options.acousticGain ?? 1,
-      options.edgeGain ?? 0.2,
-      options.gamma ?? 0.8,
+      0,
+      0,
+      0,
     ]);
 
     writeVec4(f32, 60, options.colorLow ?? [0.03, 0.05, 0.08, 1], 1);
@@ -479,7 +484,24 @@ export function createFluidSystem(
     writeVec4(
       f32, 84, options.colorPressurePositive ?? [1.0, 0.25, 0.1, 1], 1
     );
-    writeVec4(f32, 88, options.colorVorticity ?? [0.9, 0.2, 1.0, 1], 1);
+    writeVec4(f32, 88, [
+      options.vorticityMinimum ?? 0,
+      options.vorticityMaximum ?? 1,
+      0,
+      0,
+    ]);
+    writeVec4(f32, 92, [
+      options.pressureOpacity ?? 1,
+      options.pressureGain ?? 1,
+      options.uvOpacity ?? 1,
+      options.uvGain ?? 1,
+    ]);
+    writeVec4(f32, 96, [
+      options.velocityOpacity ?? 1,
+      (options.velocityReverse ? -1 : 1) * (options.velocityGain ?? 1),
+      options.vorticityOpacity ?? 1,
+      (options.vorticityReverse ? -1 : 1) * (options.vorticityGain ?? 1),
+    ]);
 
     device.queue.writeBuffer(fluidConfigBuffer, 0, data);
     if (configUploadOffset >= 0) device.queue.writeBuffer(stepUploadBuffer, configUploadOffset, data);

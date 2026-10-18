@@ -477,6 +477,11 @@ fn visibleSplatColor(in: VertexOut) -> vec4<f32> {
     in.viewDepth + dot(in.depthCoefficients, in.local);
   if (fragmentViewDepth <= 0.0) { discard; }
 
+  let occlusionViewDepth = max(
+    fragmentViewDepth - max(splatUniforms.rotation.w, 0.0),
+    1e-5
+  );
+
   if (splatUniforms.translation.w > 0.5) {
     let splatSize = max(
       splatUniforms.resolutionFovOpacity.xy,
@@ -494,8 +499,8 @@ fn visibleSplatColor(in: VertexOut) -> vec4<f32> {
       vec2<i32>(depthDims) - vec2<i32>(1)
     );
     let fieldViewDepth = textureLoad(fieldDepthTexture, depthCoord, 0).x;
-    let depthTolerance = max(fragmentViewDepth * 0.0015, 2e-4);
-    if (fragmentViewDepth > fieldViewDepth + depthTolerance) { discard; }
+    let depthTolerance = max(occlusionViewDepth * 0.0015, 2e-4);
+    if (occlusionViewDepth > fieldViewDepth + depthTolerance) { discard; }
   }
 
   let r2 = dot(in.local, in.local);
@@ -543,6 +548,46 @@ fn fragmentMain(in: VertexOut) -> @location(0) vec4<f32> {
 @fragment
 fn xyzFragmentMain(in: VertexOut) -> @location(0) vec4<f32> {
   return compositedSplatPosition(in);
+}
+
+fn visibleCompositedSplatPosition(in: VertexOut) -> vec4<f32> {
+  let fragmentViewDepth =
+    in.viewDepth + dot(in.depthCoefficients, in.local);
+  if (fragmentViewDepth <= 0.0) { discard; }
+
+  if (splatUniforms.translation.w > 0.5) {
+    let splatSize = max(
+      splatUniforms.resolutionFovOpacity.xy,
+      vec2<f32>(1.0)
+    );
+    let uv = clamp(
+      in.position.xy / splatSize,
+      vec2<f32>(0.0),
+      vec2<f32>(0.999999)
+    );
+    let depthDims = textureDimensions(fieldDepthTexture);
+    let depthCoord = clamp(
+      vec2<i32>(uv * vec2<f32>(depthDims)),
+      vec2<i32>(0),
+      vec2<i32>(depthDims) - vec2<i32>(1)
+    );
+    let fieldViewDepth = textureLoad(fieldDepthTexture, depthCoord, 0).x;
+    let depthTolerance = max(fragmentViewDepth * 0.0015, 2e-4);
+    if (fragmentViewDepth > fieldViewDepth + depthTolerance) { discard; }
+  }
+
+  let r2 = dot(in.local, in.local);
+  if (r2 > 9.0) { discard; }
+  let alpha = in.colorOpacity.a * exp(-0.5 * r2);
+  if (alpha < 1.0 / 255.0) { discard; }
+
+  let world = fragmentWorldPosition(in.position.xy, fragmentViewDepth);
+  return vec4<f32>(world * alpha, alpha);
+}
+
+@fragment
+fn particleSurfaceFragmentMain(in: VertexOut) -> @location(0) vec4<f32> {
+  return visibleCompositedSplatPosition(in);
 }
 
 const VOXEL_DIM: u32 = 128u;

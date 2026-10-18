@@ -11,6 +11,7 @@ const pipeline = (name) => ({name, getBindGroupLayout(index) {
   return { owner: name };
 }});
 const renderPipeline = pipeline("normal");
+const particleSurfacePipeline = pipeline("particle-surface");
 const xyzRenderPipeline = pipeline("xyz");
 const context = {
   device: {createBindGroup(desc) {
@@ -18,6 +19,7 @@ const context = {
   }},
   projectPipeline: pipeline("project"),
   renderPipeline,
+  particleSurfacePipeline,
   xyzRenderPipeline,
   clearPipeline: pipeline("clear"),
   voxelizePipeline: pipeline("voxelize"),
@@ -26,19 +28,23 @@ const context = {
   projectedBuffer: {}, activeCameraBuffer: {},
   voxelBuffer: {}, opticalDepthBuffer: {},
   fieldDepthView: {name:"depth"},
+  particleSurfaceError: "",
   xyzCaptureError: "",
 };
-const setup = `let projectBindGroup, renderBindGroup, xyzRenderBindGroup;
+const setup = `let projectBindGroup, renderBindGroup, particleSurfaceBindGroup, xyzRenderBindGroup;
 let clearBindGroup, voxelizeBindGroup, voxelFinalizeBindGroup;
 ` + source.slice(begin, end) + `
 rebuildBindGroups();
-globalThis.bindings={normal:renderBindGroup,xyz:xyzRenderBindGroup};
+globalThis.bindings={normal:renderBindGroup,particleSurface:particleSurfaceBindGroup,xyz:xyzRenderBindGroup};
 `;
 vm.runInNewContext(setup, context);
 assert.equal(context.bindings.normal.layout.owner, "normal");
+assert.equal(context.bindings.particleSurface.layout.owner, "particle-surface");
 assert.equal(context.bindings.xyz.layout.owner, "xyz");
 assert.deepEqual([...context.bindings.normal.entries.map(x=>x.binding)], [0, 5, 7, 8]);
+assert.deepEqual([...context.bindings.particleSurface.entries.map(x=>x.binding)], [0, 5, 7, 8]);
 assert.deepEqual([...context.bindings.xyz.entries.map(x=>x.binding)], [0, 7, 8]);
+assert.notEqual(context.bindings.normal.layout, context.bindings.particleSurface.layout);
 assert.notEqual(context.bindings.normal.layout, context.bindings.xyz.layout);
 
 const captureBegin = source.indexOf("  function encodeXYZCapture(encoder) {");

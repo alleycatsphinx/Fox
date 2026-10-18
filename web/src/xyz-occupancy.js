@@ -2,7 +2,7 @@
 // projective TSDF, then consumed by Fox's ordinary sparse signed-distance
 // brick/refinement/rendering system.
 export async function createXYZOccupancyEncoder(device, dimension = 128, splatVoxelBuffer = null, gaussianDimension = dimension) {
-  const response = await fetch("./src/shaders/xyz-occupancy.wgsl?v=20261015-148");
+  const response = await fetch("./src/shaders/xyz-occupancy.wgsl?v=20261018-184");
   if (!response.ok) throw new Error("XYZ occupancy shader: HTTP " + response.status);
   const shaderSource = await response.text();
   const cellCount = dimension ** 3;
@@ -14,6 +14,11 @@ export async function createXYZOccupancyEncoder(device, dimension = 128, splatVo
   const counters = device.createBuffer({
     label: "XYZ Capture / Counters", size: 16,
     usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
+  });
+  const capturePagesBuffer = device.createBuffer({
+    label: "XYZ Capture / Per-Capture Page Support",
+    size: 4096 * 4,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
   });
   const readback = device.createBuffer({
     label: "XYZ Capture / Counter Readback", size: 16,
@@ -104,6 +109,7 @@ export async function createXYZOccupancyEncoder(device, dimension = 128, splatVo
   let lastResult = null;
   let currentWidth = 0;
   let currentHeight = 0;
+  let accumulateCapture = true;
   const zeroCounters = new Uint32Array(4);
 
   function setPositionView(next) {
@@ -115,7 +121,7 @@ export async function createXYZOccupancyEncoder(device, dimension = 128, splatVo
       entries: [
         {binding: 0, resource: view},
         {binding: 1, resource: {buffer: uniform}},
-        {binding: 2, resource: {buffer: xyzSurfaceBuffer}},
+        {binding: 2, resource: {buffer: capturePagesBuffer}},
         {binding: 3, resource: {buffer: counters}},
       ],
     }) : null;
@@ -130,19 +136,31 @@ export async function createXYZOccupancyEncoder(device, dimension = 128, splatVo
     }) : null;
   }
   function request() { captureRequested = true; }
+  function encodeClearPersistentSource(encoder) {
+    const clear = encoder.beginComputePass({
+      label: "XYZ Capture / Clear Persistent TSDF"
+    });
+    clear.setPipeline(clearSurfacePipeline);
+    clear.setBindGroup(0, clearSurfaceBindGroup);
+    dispatchLinear(clear, cellCount + 4097);
+    clear.end();
+  }
+
   function clear() {
     if (readbackPending || readbackBusy) return false;
     captureRequested = false;
     completedCaptures = 0;
     lastResult = null;
     const encoder = device.createCommandEncoder({
-      label: "XYZ Capture / Clear Occupancy",
+      label: "XYZ Capture / Clear TSDF",
     });
-    encoder.clearBuffer(xyzSurfaceBuffer);
+    encoder.clearBuffer(capturePagesBuffer);
     encoder.clearBuffer(counters);
+    encodeClearPersistentSource(encoder);
     device.queue.submit([encoder.finish()]);
     return true;
   }
+
   function encode(encoder, options) {
     if (!captureRequested || !bindGroup || readbackPending || readbackBusy) return false;
     const width = options.width | 0;
@@ -164,10 +182,11 @@ export async function createXYZOccupancyEncoder(device, dimension = 128, splatVo
     const cameraRight = options.cameraRight || [1, 0, 0];
     const cameraUp = options.cameraUp || [0, 1, 0];
     const fovY = Number(options.fovY) || Math.PI / 3;
+    accumulateCapture = options.accumulate !== false;
     const params = new Float32Array([
       ...mins.slice(0, 3), 0,
       ...maxs.slice(0, 3), 0,
-      dimension, threshold, truncationCells, 0,
+      dimension, threshold, truncationCells, accumulateCapture ? 1 : 0,
       ...cameraPosition.slice(0, 3), 0,
       ...cameraForward.slice(0, 3), 0,
       ...cameraRight.slice(0, 3), 0,
@@ -175,7 +194,7 @@ export async function createXYZOccupancyEncoder(device, dimension = 128, splatVo
       width, height, fovY, 0,
     ]);
     device.queue.writeBuffer(uniform, 0, params);
-    encoder.clearBuffer(xyzSurfaceBuffer, 0, cellCount * 4);
+    encoder.clearBuffer(capturePagesBuffer);
     encoder.clearBuffer(counters);
     const pass = encoder.beginComputePass({label:"XYZ Capture / World XYZ to Occupancy"});
     pass.setPipeline(pipeline);
@@ -199,13 +218,9 @@ export async function createXYZOccupancyEncoder(device, dimension = 128, splatVo
       return false;
     }
 
-    const clear = encoder.beginComputePass({
-      label: "XYZ Capture / Clear Independent Source"
-    });
-    clear.setPipeline(clearSurfacePipeline);
-    clear.setBindGroup(0, clearSurfaceBindGroup);
-    dispatchLinear(clear, cellCount + 4097);
-    clear.end();
+    if (!accumulateCapture) {
+      encodeClearPersistentSource(encoder);
+    }
 
     const merge = encoder.beginComputePass({
       label: "XYZ Capture / Reconstruct Projective TSDF"
@@ -287,6 +302,7 @@ export async function createXYZOccupancyEncoder(device, dimension = 128, splatVo
       completedCaptures++;
       lastResult = {
         occupied: values[0], coveredPixels: values[1],
+        accumulated: accumulateCapture,
         dimension, width: currentWidth, height: currentHeight,
         captureNumber: completedCaptures,
       };
@@ -297,7 +313,7 @@ export async function createXYZOccupancyEncoder(device, dimension = 128, splatVo
   }
   return {
     request, clear, encode, poll, setPositionView, encodeMerge, pollSourceAudit,
-    get occupancyBuffer() { return xyzSurfaceBuffer; },
+    get occupancyBuffer() { return capturePagesBuffer; },
     get xyzSurfaceBuffer() { return xyzSurfaceBuffer; },
     get dimension() { return dimension; },
     get result() { return lastResult; },

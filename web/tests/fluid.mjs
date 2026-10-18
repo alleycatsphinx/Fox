@@ -49,7 +49,7 @@ assert.doesNotMatch(fragmentBlock, /select\([\s\S]*fluidTestVisual/);
 assert.match(main, /fluidTestRenderEnabled/);
 assert.match(main, /fluidDepthOcclusionEnabled/);
 assert.match(main, /name: "fluid-test-render"/);
-assert.match(main, /field\("test render", "fluidTestRenderEnabled"/);
+assert.doesNotMatch(main, /field\("test render", "fluidTestRenderEnabled"/);
 
 assert.match(sim, /fn fluidAdvectMain/);
 assert.match(sim, /fn fluidPressureABMain/);
@@ -84,21 +84,33 @@ assert.match(render, /colorPressurePositive/);
 assert.match(render, /colorAcousticU/);
 assert.match(render, /colorAcousticV/);
 assert.match(render, /fluidCurlMagnitude/);
-assert.match(render, /Pressure is a global projection field, not fluid density/);
-assert.match(render, /dye \* clamp\(fluidConfig\.colorDye\.a/);
+assert.match(render, /fn fluidFeatureEnabled/);
+assert.match(render, /fluidFeatureEnabled\(1u\)/);
+assert.match(render, /fluidFeatureEnabled\(2u\)/);
+assert.match(render, /fluidFeatureEnabled\(4u\)/);
+assert.match(render, /fluidFeatureEnabled\(8u\)/);
+assert.match(render, /fluidFeatureEnabled\(16u\)/);
+assert.match(render, /fn fluidVorticityGradient/);
+assert.match(render, /normalize\(abs\(velocity\)\)/);
+assert.match(render, /renderFeatureA/);
+assert.match(render, /renderFeatureB/);
 assert.match(render, /colorLow\.a/);
-assert.match(render, /colorAcousticU\.a/);
-assert.match(render, /colorAcousticV\.a/);
-assert.doesNotMatch(
-  render,
-  /scalar = max\(dye, max\(abs\(pressure\) \* acousticGain/
-);
 
 assert.match(main, /name: "simulation"/);
 assert.match(main, /subgroup\("fluid \/ acoustic"/);
 assert.match(main, /fluidMouseInjectionEnabled/);
 assert.match(main, /fluidLaminarEnabled/);
-assert.match(main, /fluidVisualizationMode/);
+assert.doesNotMatch(main, /field\("mode", "fluidVisualizationMode"/);
+assert.match(main, /field\("dye", "fluidDyeEnabled"/);
+assert.match(main, /field\("pressure", "fluidPressureEnabled"/);
+assert.match(main, /field\("uv", "fluidUvEnabled"/);
+assert.match(main, /field\("velocity", "fluidVelocityEnabled"/);
+assert.match(main, /field\("reverse", "fluidVelocityReverse"/);
+assert.match(main, /fluidVelocityReverse: false/);
+assert.match(host, /options\.velocityReverse \? -1 : 1/);
+assert.match(render, /let signedGain = fluidConfig\.renderFeatureB\.y/);
+assert.match(render, /if \(signedGain < 0\.0\)/);
+assert.match(main, /field\("vorticity", "fluidVorticityEnabled"/);
 const renderingStart = main.indexOf('name: "rendering"');
 const simulationStart = main.indexOf('name: "simulation"');
 assert.ok(renderingStart >= 0 && simulationStart > renderingStart);
@@ -121,14 +133,84 @@ assert.match(main, /fluidSystem\.updateFrame/);
 assert.match(main, /fluidSystem\.setFieldDepthView/);
 assert.match(main, /fluidSystem\.requestReset/);
 assert.match(main, /function migrateV33ToV34/);
-assert.match(main, /CONFIG_SCHEMA_VERSION = 42/);
+assert.match(main, /CONFIG_SCHEMA_VERSION = 43/);
 
 assert.match(field, /havePreviousDistance/);
 assert.match(field, /crossingT = mix\(previousT, localT, alpha\)/);
 assert.match(field, /fn voxelNormal\(/);
 assert.match(field, /voxelNormal\(hit\.position\)/);
-assert.match(field, /shade\(hit, direction, useVoxel\)/);
+assert.match(field, /shade\(hit, direction, voxelSurface\)/);
 assert.match(field, /shade\(hit, direction, false\)/);
+
+
+const injectBlock = sim.slice(
+  sim.indexOf("fn fluidInjectMain"),
+  sim.indexOf("fn fluidDivergenceMain")
+);
+assert.ok(injectBlock.includes("let closest = ro + rd * along;"));
+assert.ok(injectBlock.includes(
+  "let distanceCells = length(world - closest) / cell;"
+));
+assert.ok(!injectBlock.includes("for (var step = first"));
+assert.ok(injectBlock.includes(
+  "Apply one continuous ray impulse per voxel"
+));
+assert.ok(injectBlock.includes(
+  "fluidStoreLatest(index, value);"
+));
+
+const advectBlock = sim.slice(
+  sim.indexOf("fn fluidAdvectMain"),
+  sim.indexOf("fn fluidRayBox")
+);
+assert.ok(advectBlock.includes(
+  "dir * fluidConfig.injection.w * dt"
+));
+assert.ok(advectBlock.includes(
+  "max(fluidConfig.laminar.w, 0.0) * dt"
+));
+
+const acousticStepBlock = sim.slice(
+  sim.indexOf("fn fluidAcousticStep"),
+  sim.indexOf("fn fluidAcousticStepABMain")
+);
+assert.ok(acousticStepBlock.includes("let cflDt = select("));
+assert.ok(acousticStepBlock.includes(
+  "0.9 / sqrt(3.0 * waveC2)"
+));
+assert.ok(acousticStepBlock.includes(
+  "let dt = min(requestedDt, cflDt);"
+));
+
+const acousticCouplingBlock = sim.slice(
+  sim.indexOf("fn fluidCoupleAcoustic"),
+  sim.indexOf("fn fluidCoupleAcousticAMain")
+);
+assert.ok(acousticCouplingBlock.includes("let fluidDt ="));
+assert.ok(acousticCouplingBlock.includes(
+  "fluidConfig.coupling.z * grad * fluidDt"
+));
+assert.ok(acousticCouplingBlock.includes("energy *"));
+assert.ok(acousticCouplingBlock.includes("fluidDt;"));
+
+const collisionStabilityBlock = sim.slice(
+  sim.indexOf("fn fluidCollisionMain"),
+  sim.indexOf("var<workgroup> fluidStatsLocal")
+);
+assert.ok(collisionStabilityBlock.includes(
+  "clamp(fluidConfig.collision.x, 0.0, 1.0)"
+));
+assert.ok(!collisionStabilityBlock.includes(
+  "clamp(fluidConfig.collision.x, 0.0, 1.5)"
+));
+const bounceControlStart = main.indexOf(
+  'field("bounce", "fluidCollisionBounce"'
+);
+assert.ok(bounceControlStart >= 0);
+assert.ok(
+  main.slice(bounceControlStart, bounceControlStart + 220)
+    .includes("max: 1, step: 0.01")
+);
 
 console.log("Fox fluid/acoustic integration and voxel crossing tests passed");
 

@@ -19,31 +19,53 @@ assert.match(main, /name: "particles-render"/);
 assert.match(main, /particleSystem\.updateFrame/);
 assert.match(main, /particleSystem\.encodeSimulation/);
 assert.match(main, /particleSystem\.encodeRender/);
+const gaussianRenderIndex = main.indexOf('name: "splat-render"');
+const gaussianSurfaceIndex = main.indexOf('name: "splat-particle-surface"');
+const particleRenderIndex = main.indexOf('name: "particles-render"');
+assert.ok(gaussianRenderIndex >= 0);
+assert.ok(gaussianSurfaceIndex > gaussianRenderIndex);
+assert.ok(particleRenderIndex > gaussianSurfaceIndex);
+assert.match(main, /splatSystem\.encodeParticleSurface/);
+assert.match(main, /particleSystem\.setSplatSurfaceView/);
+
 assert.match(main, /particleCount: 262144/);
 assert.match(main, /actionField\("state", "resetParticles", "Reset"\)/);
 assert.match(main, /migrateV30ToV31/);
 
 assert.match(host, /PARTICLE_MAX_COUNT = 262144/);
 assert.match(host, /PARTICLE_CELL_DIM = 64/);
-assert.match(host, /PARTICLE_NEIGHBOR_SLOTS = 8/);
+assert.match(host, /PARTICLE_NEIGHBOR_SLOTS = 24/);
+assert.match(host, /PARTICLE_NEIGHBOR_RELAXATIONS = 2/);
 assert.match(host, /activeCameraBuffer/);
 assert.match(host, /binding: 30, resource: \{ buffer: activeCameraBuffer \}/);
 assert.match(host, /binding: 40, resource: fieldDepthView/);
 assert.match(host, /binding: 42, resource: splatCoverageView/);
+assert.match(host, /binding: 45, resource: splatSurfaceView/);
 assert.match(host, /setSplatCoverageView\(view\)/);
+assert.match(host, /setSplatSurfaceView\(view\)/);
 assert.match(render, /@binding\(42\) var splatCoverageTexture/);
+assert.match(render, /@binding\(45\) var splatParticleSurfaceTexture/);
 assert.match(render, /fn particleSplatTransmission/);
 assert.match(render, /textureLoad\(splatCoverageTexture/);
-assert.match(render, /out\.color = particleBaseColorForIndex\(endpointIndex\)/);
+assert.match(render, /out\.color = particleSmoothedColorForIndex\(endpointIndex\)/);
 assert.match(render, /return vec4<f32>\(color, alpha\)/);
-assert.match(render, /particleSplatTransmission\(in\.position\.xy\)/);
+assert.match(
+  render,
+  /particleSplatTransmission\(in\.position\.xy, frontDepth\)/
+);
+assert.match(
+  render,
+  /particleSplatTransmission\(in\.position\.xy, in\.viewDepth\)/
+);
+assert.match(render, /surfaceWorld = surface\.rgb \/ max\(surface\.a, 1e-6\)/);
+assert.match(render, /particleViewDepth <= surfaceViewDepth \+ tolerance/);
 assert.match(host, /setFieldDepthView\(view\)/);
 assert.match(host, /encoder\.clearBuffer\(cellHeadBuffer\)/);
 assert.match(host, /particleResetMain/);
 assert.match(host, /particleSimulateMain/);
 assert.match(host, /particleBuildCellsMain/);
 assert.match(host, /particleNeighborsMain/);
-assert.match(host, /pass\.draw\(2, count \* neighborCount\)/);
+assert.match(host, /pass\.draw\(2, count \* renderNeighborCount\)/);
 assert.match(host, /pass\.draw\(4, count\)/);
 
 assert.match(field, /struct ParticleConfig/);
@@ -59,7 +81,28 @@ assert.match(field, /voxelSampleWorld\(position\)/);
 assert.match(field, /initial\.y > travelLength \+ radius/);
 assert.match(field, /for \(var stepIndex = 0u; stepIndex < 12u/);
 assert.match(field, /atomicAdd\(&particleCellHeads\[cell\], 1u\)/);
-assert.match(field, /traversed >= 32u/);
+assert.match(field, /Morton\/Z curve/);
+assert.match(field, /PARTICLE_NEIGHBOR_WINDOW: u32 = 192u/);
+assert.match(field, /PARTICLE_NEIGHBOR_SHARED_WINDOW: u32 = 256u/);
+assert.match(field, /PARTICLE_NEIGHBOR_HYSTERESIS2: f32 = 0\.9025/);
+assert.match(field, /Seed the new search from the previous graph/);
+assert.match(field, /bestPersistent\[slot\] = 1u/);
+assert.match(field, /worstDistance \* PARTICLE_NEIGHBOR_HYSTERESIS2/);
+assert.match(field, /particleNeighborSharedPosition/);
+assert.match(field, /let seedCount = min\(requested, 3u\)/);
+assert.match(field, /bestDistance\[slot\] < 1e29/);
+assert.match(field, /particleNeighborRelaxMain/);
+assert.match(field, /particleGraphDynamicsMain/);
+assert.match(field, /particleConfig\.graphDynamics\.x \* compression \* compression/);
+assert.match(field, /relativeNormalVelocity/);
+assert.match(field, /particleGraphForce\[index\]/);
+assert.match(host, /Graph Material Dynamics/);
+assert.match(host, /binding: 62, resource: \{ buffer: graphForceBuffer \}/);
+assert.match(main, /graph material/);
+assert.match(main, /particleGraphCompression/);
+assert.match(main, /particleGraphNormalDamping/);
+assert.match(field, /particleNeighborCommitMain/);
+assert.doesNotMatch(field, /traversed >= 32u/);
 assert.match(main, /subgroup\("rain"/);
 assert.match(main, /field\("active", "particleRainEnabled"/);
 assert.match(main, /field\("minimum height", "particleRainMinimumHeight"/);
@@ -83,7 +126,6 @@ assert.match(field, /rainStartingY/);
 assert.match(field, /mix\(rainMinXZ\.y, rainMaxXZ\.y, randomZ\)/);
 assert.match(field, /velocity = vec3<f32>\(0\.0\)/);
 assert.match(field, /let rainInsetXZ = rainSpanXZ \* 0\.04/);
-assert.match(field, /particleSteering\[index\] = vec4<f32>\(0\.0\)/);
 assert.match(field, /let generationChanged = abs\(previous\.w - state\.velocityLife\.w\) > 0\.5/);
 assert.match(field, /if \(generationChanged\) \{[\s\S]*let neighborBase = index \* PARTICLE_NEIGHBOR_SLOTS/);
 assert.match(field, /particleNeighbors\[neighborBase \+ neighborSlot\] = PARTICLE_EMPTY/);
@@ -100,27 +142,10 @@ assert.match(main, /field\("active", "particleMouseInjectionEnabled"/);
 assert.match(main, /field\("radius", "particleMouseCapsuleRadius"/);
 assert.match(main, /field\("restitution force", "particleMouseCapsuleRestitution"/);
 assert.match(main, /field\("velocity", "particleMouseCapsuleVelocity"/);
-assert.match(main, /subgroup\("flocking"/);
-assert.match(main, /field\("separation", "particleBoidsSeparation"/);
-assert.match(main, /field\("alignment", "particleBoidsAlignment"/);
-assert.match(main, /field\("cohesion", "particleBoidsCohesion"/);
-assert.doesNotMatch(main, /field\("flow", "particleFlow"/);
-assert.doesNotMatch(main, /field\("render", "particleRenderEnabled"/);
-assert.match(main, /sourceRender\.name = "systems"/);
-assert.doesNotMatch(main, /spec\.key !== "particleRenderEnabled"/);
-assert.match(host, /Particles \/ Boids Steering/);
-assert.match(host, /particleFlockingMain/);
-assert.match(host, /steeringBuffer/);
-assert.match(host, /binding: 41, resource: \{ buffer: steeringBuffer \}/);
-assert.match(field, /fn particleFlockingMain/);
-assert.match(field, /separationForce/);
-assert.match(field, /alignmentForce/);
-assert.match(field, /cohesionForce/);
-assert.match(field, /particleSteering\[index\]/);
-assert.match(host, /PARTICLE_CONFIG_BYTES = 160/);
+assert.match(host, /PARTICLE_CONFIG_BYTES = 384/);
 assert.match(host, /function rayBoxInterval/);
 assert.match(host, /capsuleMouseWasDown/);
-assert.match(host, /capsuleTravelRemaining/);
+assert.match(host, /capsuleLength/);
 assert.match(host, /f32\.set\(\[\s*capsulePrevious\[0\]/);
 assert.match(host, /capsuleActiveForFrame \? 8 : 0/);
 assert.match(field, /capsuleA: vec4<f32>/);
@@ -177,19 +202,23 @@ assert.match(render, /fn particleOccluded/);
 assert.match(render, /textureLoad\(fieldDepthTexture/);
 assert.match(render, /particlePointFragment/);
 assert.match(main, /field\("mode", "particleRenderMode"/);
-assert.match(main, /\{ value: 0, label: "white" \}/);
-assert.match(main, /\{ value: 1, label: "density" \}/);
-assert.match(main, /\{ value: 2, label: "velocity" \}/);
-assert.match(main, /\{ value: 3, label: "direction" \}/);
-assert.match(render, /particleDiagnosticGradient/);
-assert.match(render, /particleDensity/);
-assert.match(render, /particleDirectionValue/);
-assert.match(render, /var baseColor = vec3<f32>\(1\.0\)/);
+assert.match(main, /\{ value: 0, label: "color" \}/);
+assert.match(main, /\{ value: 1, label: "velocity" \}/);
+assert.match(main, /\{ value: 2, label: "direction" \}/);
+assert.match(main, /\{ value: 3, label: "delta" \}/);
+assert.match(render, /fn particleGradient/);
+assert.match(render, /particleNeighborhoodDelta/);
+assert.match(render, /normalize\(abs\(velocity\)\)/);
+assert.match(render, /renderColor/);
+assert.match(render, /renderVelocity/);
+assert.match(render, /renderDirection/);
+assert.match(render, /renderDelta/);
 assert.match(host, /renderModeValue << 8/);
-assert.match(host, /edgeEnabled \|\| renderModeValue === 1/);
+assert.match(host, /agentCommunicationActive \|\| lightingActive \|\| topologyActive/);
 assert.match(host, /binding: 39, resource: \{ buffer: neighborBuffer \}/);
 assert.match(render, /particleEdgeVertex/);
 assert.match(render, /particleEdgeFragment/);
+assert.match(render, /mix\(1\.0, 0\.45, smoothstep\(0\.05, 0\.18, apparentRadius\)\)/);
 assert.match(render, /neighbor <= particleIndex/);
 assert.match(render, /particleDepth <= nearLimit \|\| neighborDepth <= nearLimit/);
 assert.match(render, /Cull both vertices whenever either endpoint is behind the near plane/);
@@ -202,6 +231,77 @@ assert.match(voxel, /refinedDistanceBuffer/);
 assert.match(voxel, /refinedNodeBuffer/);
 assert.match(voxel, /grandchildDistanceBuffer/);
 
+
+assert.match(main, /\{ value: 4, label: "density" \}/);
+assert.match(main, /\{ value: 5, label: "agent" \}/);
+assert.match(main, /subgroup\("communication"/);
+assert.match(main, /particleAgentRate/);
+const resetBindStart = host.indexOf("Particles / Reset Bind Group");
+const resetBindEnd = host.indexOf("let fluidStateA", resetBindStart);
+const resetBindBlock = host.slice(resetBindStart, resetBindEnd);
+assert.match(resetBindBlock, /binding: 35/);
+assert.match(resetBindBlock, /binding: 36/);
+assert.match(resetBindBlock, /binding: 39/);
+assert.match(resetBindBlock, /binding: 63/);
+assert.doesNotMatch(resetBindBlock, /binding: 44/);
+
+assert.match(host, /Particles \/ Agent Communication/);
+assert.match(host, /binding: 63, resource: \{ buffer: agentStateBuffer \}/);
+assert.match(host, /binding: 64, resource: \{ buffer: agentScratchBuffer \}/);
+assert.match(host, /binding: 65, resource: \{ buffer: topologyBuffer \}/);
+assert.match(host, /Particles \/ Topology/);
+assert.match(host, /Particles \/ Light Transport/);
+assert.match(field, /particleTopologyMain/);
+assert.match(field, /particleLightTransportMain/);
+assert.match(render, /particleTopologyState/);
+assert.match(main, /particleSimulationSpeed/);
+assert.match(main, /particlePhysicsPasses/);
+assert.match(main, /particleCommunicationPasses/);
+assert.match(main, /particleLightingPasses/);
+assert.match(host, /simulatedDt \/ physicsPasses/);
+assert.match(field, /particleAgentCommunicateMain/);
+assert.match(host, /rateDrivenCommunicationPasses/);
+assert.match(host, /Math\.ceil\(Math\.max\(Number\(agentRate\) \|\| 0, 0\) \/ 4\)/);
+assert.match(host, /const communicationDt = Math\.min\(frameDt, 0\.05\)/);
+assert.match(host, /communicationDecayDt/);
+assert.match(field, /let currentDelta = current\.rgb - intrinsic/);
+assert.match(field, /particleIntrinsicIdentity\[neighbor\]\.rgb/);
+assert.match(field, /let messageWeight = max\(dot\(neighborDelta, neighborDelta\), 1e-6\)/);
+assert.match(field, /communicationRate \* dt \* 4\.0/);
+assert.match(field, /let effectiveSelfWeight = selfWeight \* selfPresence/);
+assert.match(field, /clamp\(intrinsic \+ nextDelta/);
+assert.doesNotMatch(field, /nextRgb = nextRgb \* exp\(-lossRate \* dt\)/);
+assert.match(field, /particleAgentCommitMain/);
+assert.match(field, /particleAgentIdentity/);
+assert.match(render, /mode == 5u/);
+assert.match(render, /particleAgentState\[index\]\.rgb/);
+assert.match(render, /fwidth\(r2\)/);
+assert.match(render, /let edgeAA = clamp/);
+assert.match(main, /subgroup\("density"/);
+assert.match(main, /particleDensityOpacity/);
+assert.match(main, /particleDensityGain/);
+assert.match(main, /particleDensityMinimum/);
+assert.match(main, /particleDensityMaximum/);
+assert.match(main, /particleDensityReverse/);
+assert.match(host, /const PARTICLE_CONFIG_BYTES = 384/);
+assert.match(host, /renderModeValue = Math\.min\(Math\.max\(Math\.floor\(renderMode\), 0\), 6\)/);
+assert.match(host, /renderModeValue === 3 \|\| renderModeValue === 4/);
+assert.match(render, /renderDensity: vec4<f32>/);
+assert.match(render, /fn particleDensity\(index: u32\)/);
+assert.match(render, /let proximity = clamp\(1\.0 - distance \/ radius, 0\.0, 1\.0\)/);
+assert.match(render, /mode == 4u/);
+assert.match(render, /particleConfig\.renderDensity/);
+
+
+assert.match(
+  render,
+  /return \(particleConfig\.control\.w >> 8u\) & 7u/
+);
+assert.doesNotMatch(
+  render,
+  /particleConfig\.control\.w >> 8u\) & 3u/
+);
+
 console.log("Fox GPU particle/spatial integration tests passed");
 
 assert.doesNotMatch(field, /\blet self\b/);
@@ -211,49 +311,112 @@ assert.doesNotMatch(field, /\bself\./);
 assert.doesNotMatch(host, /PARTICLE_LOCALITY_SLICE_TARGET/);
 assert.match(host, /function encodeCellGrid/);
 assert.match(host, /function encodeNeighborGraph/);
-assert.match(host, /Build Boids Locality/);
-assert.match(host, /renderModeValue === 1/);
-assert.match(field, /fn particleFlockingMain/);
+assert.doesNotMatch(host, /Build Boids Locality/);
+assert.match(host, /renderModeValue === 3/);
+assert.doesNotMatch(field, /fn particleFlockingMain/);
+assert.doesNotMatch(field, /particleSteering/);
 assert.match(field, /particleCellHeads/);
-assert.match(field, /particleNext\[linked\]/);
-assert.match(field, /examined >= 32u/);
-assert.match(field, /found >= requested/);
 assert.match(field, /fn particleNeighborsMain[\s\S]*let index = id\.x/);
 const simBindStart = host.indexOf("const createSimulationBindGroup");
-const simBindEnd = host.indexOf("const flockingBindGroup");
+const simBindEnd = host.indexOf("const graphDynamicsBindGroup");
 const simBindBlock = host.slice(simBindStart, simBindEnd);
 assert.ok(simBindStart >= 0 && simBindEnd > simBindStart);
 assert.doesNotMatch(simBindBlock, /binding: 30/);
 assert.doesNotMatch(simBindBlock, /binding: 39/);
-assert.match(simBindBlock, /binding: 41/);
+assert.doesNotMatch(simBindBlock, /binding: 41/);
 assert.match(simBindBlock, /binding: 53/);
 assert.match(simBindBlock, /binding: 54/);
-const boidsBindStart = host.indexOf("Particles / Boids Steering Bind Group");
-const boidsBindEnd = host.indexOf("Particles / Locality Bind Group");
-const boidsBindBlock = host.slice(boidsBindStart, boidsBindEnd);
-assert.match(boidsBindBlock, /binding: 37/);
-assert.match(boidsBindBlock, /binding: 38/);
-assert.doesNotMatch(boidsBindBlock, /binding: 39/);
+assert.match(simBindBlock, /binding: 63/);
 
 assert.match(field, /fn particleSafeDirection/);
 assert.match(field, /fn particleClampMagnitude/);
-assert.match(field, /separation = separation \+ particleSafeDirection\(delta\)/);
-assert.match(field, /particleSafeDirection\(\s*alignment \* invCount - selfVelocity/);
-assert.match(field, /particleSafeDirection\(\s*cohesionCenter \* invCount - selfPosition/);
-assert.match(field, /particleClampMagnitude\(rawSteering, 4\.0\)/);
-assert.match(field, /let wallMargin = max/);
-assert.match(field, /var wallSteering = vec3<f32>\(0\.0\)/);
-assert.match(field, /particleClampMagnitude\(wallSteering, 1\.0\) \* 4\.0 \* dt/);
 assert.doesNotMatch(field, /delta \/ max\(distance2/);
 assert.doesNotMatch(field, /var launch = particleSafeDirection/);
 assert.match(render, /return 1\.0 - coverage \* 0\.7/);
+
+assert.doesNotMatch(main, /particleBoids/);
+assert.doesNotMatch(host, /Boids Steering/);
+assert.doesNotMatch(field, /particleBoidCellOffset/);
+
+assert.match(main, /particleEdgeMaxLength/);
+assert.match(host, /edgeMaxLength = 0\.25/);
+assert.match(host, /Build Camera Depth Order/);
+assert.match(host, /Scatter Camera Depth Order/);
+assert.match(field, /fn particleBuildDepthCellsMain/);
+assert.match(field, /fn particleScatterDepthCellsMain/);
+assert.match(render, /particleDepthOrder/);
+assert.match(render, /particleConfig\.control\.x - 1u - sortedOrdinal/);
+
+assert.match(render, /let edgeLength = length\(neighborPoint - particlePoint\)/);
+assert.match(render, /let maxEdgeLength = max\(particleConfig\.flow\.x, 0\.0\)/);
+
+assert.match(main, /subgroup\("volumetric lighting"/);
+assert.match(main, /particleLightIntensity/);
+assert.match(host, /PARTICLE_CONFIG_BYTES = 384/);
+assert.match(field, /lightTransport: vec4<f32>/);
+assert.match(render, /lightTransport: vec4<f32>/);
+assert.match(field, /let anisotropy = length\(inwardBias\)/);
+assert.match(field, /let directIrradiance =/);
+assert.match(field, /transmission \* sdfVisibility/);
+assert.match(field, /averageLight/);
+assert.match(field, /particleConfig\.lightMaterial\.y/);
+assert.match(field, /responseRate = mix\(120\.0, 0\.35, smoothing \* smoothing\)/);
+assert.match(field, /config\.field\.w/);
+assert.match(render, /in\.irradiance/);
+assert.match(render, /fn particlePbrLighting/);
+assert.match(render, /particleFresnelSchlick/);
+assert.match(render, /particleConfig\.lightMaterial\.x/);
+assert.match(render, /particleConfig\.lightMaterial\.z/);
+assert.match(render, /scattered =/);
+assert.match(render, /ambient = baseColor \* ambientLevel/);
+assert.match(render, /in\.normal/);
+assert.match(render, /in\.worldPosition/);
+
+assert.match(render, /DIAGNOSTIC_POSITION: u32 = 2048u/);
+assert.match(render, /DIAGNOSTIC_NORMAL: u32 = 4096u/);
+assert.match(render, /particleGraphSurfaceNormal/);
+assert.match(render, /surfacePosition \+ vec3<f32>\(0\.5\)/);
+assert.match(render, /in\.graphNormal \* 0\.5/);
+
+const agentBindStart = host.indexOf("Particles / Agent Communication Bind Group");
+const agentBindEnd = host.indexOf("Particles / Agent Communication Commit Bind Group");
+const agentBindBlock = host.slice(agentBindStart, agentBindEnd);
+assert.match(agentBindBlock, /binding: 0/);
+assert.match(agentBindBlock, /binding: 35/);
+assert.match(agentBindBlock, /binding: 36/);
+assert.match(agentBindBlock, /binding: 39/);
+assert.match(agentBindBlock, /binding: 44/);
+assert.match(agentBindBlock, /binding: 63/);
+assert.match(agentBindBlock, /binding: 64/);
+
+const pointBindStart = host.indexOf("const createPointBindGroup");
+const pointBindEnd = host.indexOf("pointBindGroupA =", pointBindStart);
+const pointBindBlock = host.slice(pointBindStart, pointBindEnd);
+assert.match(pointBindBlock, /binding: 63/);
+const edgeBindStart = host.indexOf("Particles / Edge Render Bind Group");
+const edgeBindEnd = host.indexOf("let count =", edgeBindStart);
+const edgeBindBlock = host.slice(edgeBindStart, edgeBindEnd);
+assert.match(edgeBindBlock, /binding: 44/);
+assert.match(edgeBindBlock, /binding: 63/);
 
 assert.match(main, /particleSurfaceAttraction: 0/);
 assert.match(main, /field\("surface attraction", "particleSurfaceAttraction"/);
 assert.match(main, /surfaceAttraction: cpuInput\.particleSurfaceAttraction/);
 assert.match(host, /surfaceAttraction = 0/);
+assert.match(host, /let surfaceAttractionNeighborGraphActive = false/);
+assert.match(
+  host,
+  /surfaceAttractionNeighborGraphActive =\s*Math\.abs\(Number\(surfaceAttraction\) \|\| 0\) > 1e-6/
+);
+assert.match(
+  host,
+  /graphDynamicsActive \|\| surfaceAttractionNeighborGraphActive/
+);
+assert.match(
+  host,
+  /if \(graphDynamicsActive \|\| surfaceAttractionNeighborGraphActive\) \{[\s\S]*Particles \/ Graph Material Dynamics/
+);
 assert.match(host, /Math\.max\(surfaceAttraction, 0\)/);
-assert.match(field, /fn particleSurfaceGradient/);
 assert.match(field, /fn particleSurfaceAttraction/);
 assert.match(main, /particleFluidInfluence: 1/);
 assert.match(main, /particleFluidVisual: 1/);
@@ -267,26 +430,54 @@ assert.match(field, /velocity = mix\(velocity, localFluid\.xyz, response\)/);
 assert.match(render, /fn particleFluidVisualSample/);
 assert.match(render, /particleFluidConfig\.colorDye\.rgb/);
 assert.match(render, /particleFluidConfig\.colorSpeed\.rgb/);
-assert.match(field, /gradient \/ \(4\.0 \* e\)/);
-assert.match(field, /abs\(distance\) \* 0\.25/);
-assert.match(field, /particleConfig\.shapeTime\.y \* 0\.5/);
-assert.match(field, /-distance \* gradient \/ \(gradient2 \+ regularization\)/);
-assert.match(field, /particleClampMagnitude\(\s*attraction,\s*strength/);
-assert.match(field, /particleSurfaceAttraction\(position, radius\) \* dt/);
+assert.match(field, /fn particleSurfaceGraphEqualization/);
+assert.match(field, /for \(var probe = 0u; probe < 8u; probe = probe \+ 1u\)/);
+assert.match(field, /minExtent \* 0\.35/);
+assert.match(field, /particleConfig\.shapeTime\.y \* 8\.0/);
+assert.match(field, /for \(var shell = 1u; shell <= 4u; shell = shell \+ 1u\)/);
+assert.match(field, /bestCrossingDistance = crossingRadius/);
+assert.match(field, /previousDistance \* candidateDistance <= 0\.0/);
+assert.match(field, /guidanceState\.w >= 0\.0/);
+assert.match(field, /surfaceGuidanceState = particleGraphForce\[index\]/);
+assert.match(field, /delta - axis \* dot\(delta, axis\)/);
+assert.match(field, /targetSpacing \* 1\.5/);
+assert.match(field, /particleSurfaceGraphEqualization\(/);
+assert.match(field, /particleGraphForce\[index\] = vec4<f32>\(\s*guidance,\s*-\(targetDistance \+ 1e-6\)/);
+assert.match(field, /force \* strength \* proximity \* 0\.75/);
+assert.match(field, /particleSurfaceAttraction\(index, position, radius\) \* dt/);
 
 assert.match(render, /fn particleHiddenClip\(\)/);
 assert.match(render, /return vec4<f32>\(0\.0, 0\.0, -1\.0, 1\.0\)/);
 assert.doesNotMatch(render, /vec4<f32>\(2\.0, 2\.0, 1\.0, 1\.0\)/);
 assert.match(render, /if \(depth <= max\(config\.nearPlane, 1e-5\)\) \{\s*return particleHiddenClip\(\)/);
 
-assert.doesNotMatch(field, /fn particleSurfaceGradient[\s\S]*return normalize\(/);
+assert.doesNotMatch(field, /fn particleSurfaceGradient/);
+assert.doesNotMatch(field, /fallbackDirection/);
+assert.match(field, /bestCandidateDirection/);
+assert.match(field, /targetDistance = bestCrossingDistance/);
+assert.match(field, /-\(targetDistance \+ 1e-6\)/);
+
 assert.match(main, /const edgeOpacity = particleRender\.fields\.find/);
 assert.match(main, /spec\.key === "particleEdgeOpacity"/);
 
+assert.match(main, /particleSplatsEnabled: true/);
+assert.match(main, /field\("splats", "particleSplatsEnabled"/);
+assert.match(main, /renderSplats: cpuInput\.particleSplatsEnabled/);
+assert.match(host, /renderSplats = true/);
+assert.match(host, /renderEnabled = !!render && !!renderSplats/);
+assert.match(host, /edgeEnabled = !!render && !!renderEdges/);
 assert.match(main, /particleEdgeOpacity: 0\.22/);
 assert.match(main, /field\("edge opacity", "particleEdgeOpacity"/);
 assert.match(main, /particleVisualSmoothing: 0/);
 assert.match(main, /particleHaze: 1/);
+assert.match(main, /particleLightingEnabled: false/);
+assert.match(main, /particleRoughness: 0\.55/);
+assert.match(main, /particleRefractiveIndex: 1\.45/);
+assert.match(main, /particleAmbientLight: 0\.08/);
+assert.match(main, /particleLightSmoothing: 0\.35/);
+assert.match(main, /particleDensityPower: 1/);
+assert.match(main, /field\("power", "particleDensityPower"/);
+assert.match(render, /pow\(\s*clamp\(metric, 0\.0, 1\.0\),\s*max\(particleConfig\.renderExtra\.x/);
 assert.match(main, /field\("haze", "particleHaze"/);
 assert.match(main, /haze: cpuInput\.particleHaze/);
 assert.match(host, /haze = 1/);
@@ -319,6 +510,13 @@ assert.match(render, /config\.hazeColor\.rgb/);
 assert.match(render, /max\(config\.atmosphere\.y, 0\.0\)/);
 assert.match(main, /field\(\"motion smoothing\", \"particleVisualSmoothing\"/);
 assert.match(main, /visualSmoothing: cpuInput\.particleVisualSmoothing/);
+assert.match(main, /color smoothing/);
+assert.match(main, /colorSmoothing: cpuInput\.particleColorSmoothing/);
+assert.match(host, /colorSmoothing = 0/);
+assert.match(render, /particleColorResetMain/);
+assert.match(render, /particleColorSmoothMain/);
+assert.match(render, /particleConfig\.renderParams\.w/);
+assert.match(render, /particleRenderColorsRW/);
 assert.match(host, /visualSmoothing = 0/);
 assert.match(render, /fn particleRenderPosition/);
 assert.match(render, /binding\(43\) var<storage, read> particleRenderPositions/);
@@ -346,12 +544,63 @@ assert.match(render, /fn particleRenderSafeDirection/);
 assert.doesNotMatch(render, /let worldNormal = normalize\(/);
 assert.match(render, /clamp\(particleConfig\.capsuleVelocityActive\.w, 0\.0, 1\.0\)/);
 assert.match(render, /\* proximityFade/);
+assert.match(
+  render,
+  /let alpha = in\.alpha \* particleModeOpacity\(\) \* transmission/
+);
+assert.match(render, /particleOccluded\(in\.position\.xy, frontDepth\)/);
+assert.match(render, /particleOccluded\(in\.position\.xy, in\.viewDepth\)/);
+assert.match(field, /Reflect positional overshoot as well as velocity/);
+assert.match(field, /for \(var bounce = 0u; bounce < 4u; bounce = bounce \+ 1u\)/);
+assert.match(
+  field,
+  /maxBound\[axis\] - \(position\[axis\] - maxBound\[axis\]\)/
+);
+assert.match(
+  field,
+  /minBound\[axis\] \+ \(minBound\[axis\] - position\[axis\]\)/
+);
+assert.doesNotMatch(
+  field,
+  /position\[axis\] = maxBound\[axis\];[\s\S]*position\[axis\] = minBound\[axis\]/
+);
 
 assert.match(main, /particleInitializationMode: 0/);
+assert.match(main, /particleInitializationSettleFrames: 8/);
+assert.match(main, /field\(\"neighborhood settle frames\", \"particleInitializationSettleFrames\"/);
+assert.match(host, /initializationSettle = 8/);
+assert.match(host, /initializationSettleRemaining = initializationSettleFrames/);
+assert.match(host, /if \(initializationSettleRemaining > 0\)/);
+assert.match(host, /encodeNeighborGraph\(encoder, workgroups\);/);
+assert.match(host, /initializationSettleRemaining--/);
+assert.match(host, /Particles \/ Initialization Topology/);
+assert.match(main, /particleInitializationLightingWarmupFrames: 8/);
+assert.match(main, /field\(\"lighting warmup frames\", \"particleInitializationLightingWarmupFrames\"/);
+assert.match(main, /particleCommunicationEnabled: true/);
+assert.match(main, /field\(\"active\", \"particleCommunicationEnabled\"/);
+assert.match(host, /initializationLightingWarmup = 8/);
+assert.match(host, /initializationLightingWarmupRemaining = initializationLightingWarmupFrames/);
+assert.match(host, /if \(initializationLightingWarmupRemaining > 0\)/);
+assert.match(host, /Particles \/ Initialization Light Transport/);
+assert.match(host, /Particles \/ Initialization Light Commit/);
+assert.match(host, /!!agentCommunication &&/);
+assert.match(main, /particleAgentInjectionColor: \[1, 0, 0\]/);
+assert.match(main, /field\(\"color\", \"particleAgentInjectionColor\"/);
+assert.doesNotMatch(main, /particleAgentInjectionGradient|rainbow gradient/);
+assert.match(host, /agentInjectionColor = \[1, 0, 0\]/);
+assert.match(field, /agentInjectionColor: vec4<f32>/);
+assert.match(field, /particleConfig\.agentInjectionColor\.rgb/);
+assert.match(field, /particleAgentState\[index\] = vec4<f32>\(intrinsicIdentity\.rgb, 0\.5\)/);
+assert.match(render, /if \(mode == 0u\) \{\s*return baseColor;/);
+assert.doesNotMatch(render, /particleIntrinsicIdentity\[index\]\.rgb \* baseColor/);
+
+
 assert.match(main, /field\("initialization", "particleInitializationMode"/);
 assert.match(main, /\{ value: 0, label: "random" \}/);
 assert.match(main, /\{ value: 1, label: "sphere" \}/);
-assert.match(host, /capsuleTrigger && \(!capsuleMouseWasDown \|\| !capsuleActive\)/);
+assert.match(host, /if \(capsuleTrigger\) \{/);
+assert.match(host, /capsuleLength = Math\.min/);
+assert.match(host, /capsuleLength = 0/);
 assert.match(host, /let initializationModeValue = 0/);
 assert.match(host, /initializationModeValue << 4/);
 assert.match(field, /let initializationMode = \(particleConfig\.control\.w >> 4u\) & 1u/);
@@ -361,5 +610,5 @@ assert.match(field, /n \* 0xffffffffu/);
 assert.match(field, /particleConfig\.control\.x \+ 1u/);
 assert.match(field, /\)\.yzx/);
 assert.doesNotMatch(field, /let goldenAngle = 2\.39996322972865332/);
-assert.match(field, /let inward = particleSafeDirection\(center - position\)/);
-assert.match(field, /velocity = inward \* initialSpeed/);
+assert.match(field, /let outward = particleSafeDirection\(position - center\)/);
+assert.match(field, /velocity = outward \* initialSpeed/);

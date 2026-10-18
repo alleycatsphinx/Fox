@@ -14,7 +14,34 @@ assert.match(splatHost, /SPLAT_RECORD_BYTES = 32/);
 assert.match(splatHost, /parseSplatBuffer/);
 assert.match(splatHost, /loadUrl/);
 assert.match(splatHost, /loadFile/);
+assert.match(splatHost, /\{ onLoadProgress = null \} = \{\}/);
+assert.match(splatHost, /async function readLoadStream\([\s\S]*generation,[\s\S]*signal = null/);
+assert.match(splatHost, /activeLoadAbortController\.abort\(superseded\)/);
+assert.match(splatHost, /activeLoadReader\.cancel\(superseded\)/);
+assert.match(splatHost, /if \(!loadIsCurrent\(generation\)\) return/);
+assert.match(splatHost, /fetch\(fetchUrl, \{ mode: "cors", signal \}\)/);
+assert.match(splatHost, /error\?\.name !== "AbortError"/);
+assert.match(mainHost, /function splatLoadError\(error, sourceKind\) \{\s*if \(isIntentionalAbortError\(error\)\) return;/);
+assert.match(splatHost, /response\.headers\.get\("content-length"\)/);
+assert.match(splatHost, /file\.stream\(\)/);
+assert.match(splatHost, /phase: "download"/);
+assert.match(splatHost, /phase: "read"/);
+assert.match(splatHost, /phase: "extract"/);
+assert.match(splatHost, /phase: "parse"/);
+assert.match(splatHost, /phase: "complete"/);
+assert.match(splatHost, /phase: "error"/);
 assert.match(splatHost, /encodeRender/);
+assert.match(splatHost, /encodeParticleSurface/);
+assert.match(splatHost, /particleSurfacePipeline/);
+assert.match(splatHost, /label: "Splat \/ Visible Particle Surface"/);
+assert.match(splatHost, /format: "rgba16float"/);
+assert.match(splatHost, /get particleSurfaceView\(\)/);
+assert.match(splatShader, /fn visibleCompositedSplatPosition/);
+assert.match(splatShader, /fn particleSurfaceFragmentMain/);
+assert.match(
+  splatShader,
+  /fragmentViewDepth > fieldViewDepth \+ depthTolerance/
+);
 assert.match(splatHost, /encodeVoxelize/);
 assert.match(splatHost, /VOXEL_DIM = GAUSSIAN_ENCODING_DIM/);
 assert.match(splatHost, /parseGaussianSplatBuffer/);
@@ -22,7 +49,7 @@ assert.match(splatHost, /Sorted Alpha/);
 assert.match(splatHost, /PROJECTED_RECORD_BYTES = 4 \* 16/);
 assert.match(splatHost, /Project Once/);
 assert.match(splatHost, /visibleCount/);
-assert.match(splatHost, /createGaussianSplatSystem\(device, activeCameraBuffer\)/);
+assert.match(splatHost, /createGaussianSplatSystem\([\s\S]*activeCameraBuffer,[\s\S]*onLoadProgress/);
 assert.match(splatHost, /binding: 8, resource: \{ buffer: activeCameraBuffer \}/);
 assert.match(splatHost, /projectionDirty = true/);
 assert.match(splatShader, /@binding\(8\) var<uniform> activeCamera/);
@@ -356,46 +383,37 @@ assert.match(fieldShader, /Shared compositor depth must match the actually visib
 assert.match(fieldShader, /hit\.distance \* rayForward/);
 assert.match(fieldShader, /hit\.hit != 0u/);
 
-assert.match(fieldShader, /@group\(0\) @binding\(33\) var<storage, read> splatVoxelSource/);
-assert.match(fieldShader, /fn splatVoxelDistance/);
-assert.match(fieldShader, /sourceControl: vec4<u32>/);
-assert.match(fieldShader, /let fieldEnabled = config\.sourceControl\.y != 0u/);
-assert.match(fieldShader, /let gaussianEnabled = splatVoxelEnabled\(\)/);
-assert.match(fieldShader, /splatVoxelEnabled\(\)/);
-assert.match(fieldShader, /!fieldEnabled && !gaussianEnabled/);
-assert.match(fieldShader, /if \(!fieldEnabled\) \{/);
-assert.match(fieldShader, /config\.sourceControl\.x != 0u/);
+assert.match(
+  fieldShader,
+  /@group\(0\) @binding\(33\) var<storage, read_write> splatVoxelSource: array<atomic<u32>>/
+);
+assert.match(fieldShader, /fn sourceGridFieldMain/);
+assert.match(fieldShader, /let analytic = mapScene\(p\)/);
+assert.match(fieldShader, /let sourceBand = 8\.0 \* sqrt\(3\.0\) \* cell/);
+assert.match(fieldShader, /atomicStore\(\s*&splatVoxelSource\[index\]/);
+assert.match(fieldShader, /fn splatPageSupported/);
 assert.match(fieldShader, /fn conventionalVoxelSourceSample/);
+assert.match(fieldShader, /if \(!splatVoxelEnabled\(\)\)/);
+assert.match(fieldShader, /let source = splatVoxelSample\(p\)/);
+assert.doesNotMatch(
+  fieldShader.slice(
+    fieldShader.indexOf("fn conventionalVoxelSourceSample"),
+    fieldShader.indexOf("fn pixelFootprint")
+  ),
+  /return mapScene\(p\)/
+);
 assert.match(fieldShader, /fn voxelSourceSample/);
 assert.match(fieldShader, /let xyz = xyzStandaloneSample\(p\)/);
 assert.match(fieldShader, /return opUnion\(conventional, xyz\)/);
 assert.match(fieldShader, /fn adaptiveVoxelSourceSample/);
-assert.match(fieldShader, /return sampleMake\(1e6, 1e6, 1e6, 0u\)/);
-assert.match(fieldShader, /if \(fieldEnabled && !gaussianEnabled\) \{\s*return mapScene\(p\);/);
-assert.doesNotMatch(fieldShader, /return opUnion\(mapScene\(p\), splatSample\)/);
-assert.match(fieldShader, /struct SplatVoxelSample/);
-assert.match(fieldShader, /support: f32/);
-assert.match(fieldShader, /values\[corner\] < 5e5/);
-assert.match(fieldShader, /weightedDistance \/ support/);
-assert.match(fieldShader, /let fieldSample = mapScene\(p\)/);
-assert.match(fieldShader, /let fieldSurfaceProximity = max/);
-assert.match(fieldShader, /fieldSample\.lowerBound/);
-assert.match(fieldShader, /let gaussianSurfaceProximity = abs\(splatDistance\)/);
-assert.match(fieldShader, /let localMargin =/);
-assert.match(fieldShader, /fieldSurfaceProximity <=/);
-assert.match(fieldShader, /gaussianSurfaceProximity \+ localMargin/);
-assert.match(fieldShader, /return opUnion\(fieldSample, splatSample\)/);
-const dualSourceStart = fieldShader.indexOf("let fieldSample = mapScene(p);");
-const dualSourceEnd = fieldShader.indexOf("fn pixelFootprint", dualSourceStart);
-assert.ok(dualSourceStart >= 0 && dualSourceEnd > dualSourceStart);
-const dualSourceBlock = fieldShader.slice(dualSourceStart, dualSourceEnd);
-assert.doesNotMatch(
-  dualSourceBlock,
-  /if \(gaussian\.support > 1e-6\) \{\s*return splatSample;/
-);
 assert.match(fieldShader, /adaptiveVoxelSourceSample\(childCenter\)/);
 assert.match(fieldShader, /adaptiveVoxelSourceSample\(grandchildCenter\)/);
-
+assert.match(voxelHost, /sourceDimension/);
+assert.match(voxelHost, /sourceCellCount = sourceDimension \*\* 3/);
+assert.match(voxelHost, /entryPoint: "sourceGridFieldMain"/);
+assert.match(voxelHost, /function encodeFieldSourceGrid/);
+assert.match(mainHost, /name: "source-grid-conventional-clear"/);
+assert.match(mainHost, /name: "source-grid-field"/);
 assert.match(voxelHost, /splatVoxelSourceBuffer/);
 assert.match(voxelHost, /binding: 33/);
 assert.match(voxelHost, /createRenderBindGroup\(outputView, depthView\)/);
@@ -403,11 +421,16 @@ assert.match(voxelHost, /binding: 34/);
 assert.match(voxelHost, /get volumeMin\(\)/);
 assert.match(voxelHost, /get volumeMax\(\)/);
 
-const splatVoxelizeIndex = mainHost.indexOf('name: "splat-voxelize"');
+const gaussianSourceIndex = mainHost.indexOf('name: "source-grid-conventional-clear"');
+const analyticSourceIndex = mainHost.indexOf('name: "source-grid-field"');
 const voxelizeIndex = mainHost.indexOf('name: "voxelize"');
 const fieldIndex = mainHost.indexOf('name: "field"');
 const splatRenderIndex = mainHost.indexOf('name: "splat-render"');
-assert.ok(splatVoxelizeIndex >= 0 && splatVoxelizeIndex < voxelizeIndex);
+assert.ok(
+  gaussianSourceIndex >= 0 &&
+  gaussianSourceIndex < analyticSourceIndex &&
+  analyticSourceIndex < voxelizeIndex
+);
 assert.ok(voxelizeIndex < fieldIndex);
 assert.ok(fieldIndex < splatRenderIndex);
 
@@ -428,14 +451,18 @@ assert.match(mainHost, /fieldRenderEnabled/);
 assert.match(mainHost, /fieldVoxelizeEnabled/);
 assert.match(mainHost, /spec\.key === "fieldVoxelizeEnabled"/);
 assert.match(mainHost, /spec\.key === "splatVoxelizeEnabled"/);
-assert.match(mainHost, /splatSystem\.voxelDirty &&[\s\S]*splatSystem\.voxelSourceEnabled[\s\S]*!splatVoxelStagePending/);
+assert.match(
+  mainHost,
+  /name: "source-grid-conventional-clear"[\s\S]*encodingRequested &&[\s\S]*splatSystem\.voxelDirty/
+);
+assert.match(
+  mainHost,
+  /name: "source-grid-field"[\s\S]*cpuInput\.fieldVoxelizeEnabled/
+);
 assert.doesNotMatch(mainHost,/xyzRestorePending/);
+assert.doesNotMatch(mainHost,/splatVoxelStagePending/);
 assert.match(mainHost, /let splatVoxelizedThisFrame = false/);
-assert.match(mainHost, /let splatVoxelStagePending = false/);
-assert.match(mainHost, /splatVoxelStagePending = true/);
-assert.match(mainHost, /!splatVoxelizedThisFrame/);
-assert.match(mainHost, /splatVoxelStagePending = false/);
-assert.match(splatHost, /setVoxelizeEnabled\(enabled, invalidate = true\)/);
+assert.match(splatHost, /setVoxelizeEnabled\(_enabled, invalidate = true\)/);
 assert.match(splatHost, /if \(invalidate\) voxelDirty = true/);
 
 assert.match(mainHost, /voxelSystem\.requestRebuild\(\)/);
@@ -449,6 +476,11 @@ assert.match(mainHost, /migrateV27ToV28/);
 assert.match(mainHost, /splatVoxelIsoAlpha/);
 assert.match(mainHost, /migrateV26ToV27/);
 assert.match(mainHost, /function initializeSplatTransform\(\)/);
+const interactiveLoadStart = mainHost.indexOf("function completeInteractiveSplatLoad(");
+const interactiveLoadEnd = mainHost.indexOf("function splatLoadError(", interactiveLoadStart);
+const interactiveLoad = mainHost.slice(interactiveLoadStart, interactiveLoadEnd);
+assert.match(interactiveLoad, /applySplatSourceNormalization\("normalized"\)/);
+assert.doesNotMatch(interactiveLoad, /initializeSplatTransform\(\)/);
 assert.match(mainHost, /cpuInput\.splatScale = SPLAT_DEFAULT_SCALE/);
 assert.match(mainHost, /function splatModelScale\(\)/);
 assert.match(mainHost, /splatFlipY/);
@@ -489,19 +521,18 @@ assert.match(
   mainHost,
   /blitOnLoadRequested &&[\s\S]*requestedSplatVoxelize &&[\s\S]*splatNeedsLoad/
 );
-assert.match(
-  mainHost,
-  /if \(deferSplatBlitUntilLoad\) \{[\s\S]*cpuInput\.splatVoxelizeEnabled = false/
+assert.match(mainHost, /splatSystem\.setVoxelizeEnabled\(false, false\)/);
+assert.doesNotMatch(mainHost, /setVoxelizeEnabled\(true, false\)/);
+assert.match(mainHost, /requestDefaultTsdfCapture\("Gaussian TSDF encode"\)/);
+assert.match(mainHost, /scheduleDefaultTsdfCapture\("TSDF on scene load"\)/);
+const legacyVoxelEncode = splatHost.slice(
+  splatHost.indexOf("function encodeVoxelize(encoder)"),
+  splatHost.indexOf("return {", splatHost.indexOf("function encodeVoxelize(encoder)"))
 );
-assert.match(
-  mainHost,
-  /splatApplyGeneration !== splatConfigLoadGeneration/
-);
-assert.match(mainHost, /splatSystem\.sourceUrl !== requestedSplatUrl/);
-assert.match(
-  mainHost,
-  /if \(deferSplatBlitUntilLoad\) \{[\s\S]*cpuInput\.splatVoxelizeEnabled = true;[\s\S]*splatSystem\.setVoxelizeEnabled\(true\);[\s\S]*splatSystem\.requestVoxelize\(\);[\s\S]*voxelSystem\.requestRebuild\(\)/
-);
+assert.match(legacyVoxelEncode, /Gaussian geometry is TSDF-only/);
+assert.doesNotMatch(legacyVoxelEncode, /Accumulate Optical Depth|Reconstruct Signed Distance|Re-distance/);
+assert.match(splatHost, /setVoxelizeEnabled\(_enabled, invalidate = true\)/);
+assert.match(splatHost, /voxelSourceEnabled = false/);
 assert.match(splatHost, /let loadGeneration = 0/);
 assert.match(splatHost, /const generation = \+\+loadGeneration/);
 assert.match(
@@ -510,22 +541,17 @@ assert.match(
 );
 assert.match(
   splatHost,
-  /sourceUrl = trimmed;[\s\S]*return loadArrayBuffer\(/
+  /sourceUrl = trimmed;[\s\S]*const loadedCount = await loadArrayBuffer\(/
 );
 
 
-assert.match(mainHost, /async function settleSplatBeforeVoxelBlit\(\)/);
-assert.match(mainHost, /await device\.queue\.onSubmittedWorkDone\(\)/);
-assert.match(
+// Scene/preset Gaussian encoding no longer waits for the legacy optical
+// voxel blit. It schedules a TSDF capture instead.
+assert.match(mainHost, /scheduleDefaultTsdfCapture\("TSDF on scene load"\)/);
+assert.doesNotMatch(
   mainHost,
-  /requestAnimationFrame\(\(\) => requestAnimationFrame\(resolve\)\)/
+  /await settleSplatBeforeVoxelBlit\(\);[\s\S]*preparing voxel blit/
 );
-assert.match(mainHost, /\.then\(async \(count\) =>/);
-assert.match(
-  mainHost,
-  /await settleSplatBeforeVoxelBlit\(\);[\s\S]*splatApplyGeneration !== splatConfigLoadGeneration/
-);
-assert.match(mainHost, /splats \/ preparing voxel blit/);
 
 
 assert.match(mainHost, /diagnosticPosition: cpuInput\.diagnosticPositionEnabled/);
@@ -550,3 +576,57 @@ assert.match(
   /hit\.position \+ vec3<f32>\(0\.5\)/
 );
 assert.doesNotMatch(fieldShader, /return fract\(hit\.position\)/);
+
+// Depth-sort lifecycle resilience: stale results recycle scratch storage and
+// worker failures cannot leave the host permanently busy.
+assert.match(
+  splatHost,
+  /message\.generation !== sortGeneration[\s\S]*type: "recycle"[\s\S]*\[message\.order\]/
+);
+assert.match(splatHost, /function recoverSortWorker\(error\)/);
+assert.match(splatHost, /sortWorker\.onerror = recoverSortWorker/);
+assert.match(splatHost, /sortWorker\.onmessageerror = recoverSortWorker/);
+const recycleStart = sortWorker.indexOf('if (message.type === "recycle")');
+const recycleEnd = sortWorker.indexOf('if (message.type === "geometry")', recycleStart);
+const recycleBlock = sortWorker.slice(recycleStart, recycleEnd);
+assert.doesNotMatch(recycleBlock, /message\.generation === generation/);
+assert.match(recycleBlock, /safe to reuse[\s\S]*across source generations/);
+
+assert.match(
+  splatHost,
+  /function recoverSortWorker\(error\) \{[\s\S]*preventDefault[\s\S]*sortBusy = false/
+);
+
+assert.match(
+  splatHost,
+  /const superseded = supersededLoadError\(\)[\s\S]*activeLoadAbortController\.abort\(superseded\)/
+);
+assert.match(
+  splatHost,
+  /activeLoadReader\.cancel\(superseded\)/
+);
+assert.match(
+  mainHost,
+  /function isIntentionalAbortError\(error, message = ""\)/
+);
+assert.match(
+  mainHost,
+  /signal is aborted without reason/
+);
+assert.match(
+  mainHost,
+  /if \(isIntentionalAbortError\(event\.error, event\.message\)\)/
+);
+assert.match(
+  mainHost,
+  /function splatLoadError\(error, sourceKind\) \{\s*if \(isIntentionalAbortError\(error\)\) return;/
+);
+assert.match(
+  mainHost,
+  /\.catch\(\(error\) => \{\s*if \(isIntentionalAbortError\(error\)\) return;/
+);
+
+assert.match(
+  mainHost,
+  /window\.addEventListener\("unhandledrejection"[\s\S]*isIntentionalAbortError\(event\.reason\)[\s\S]*event\.preventDefault\(\)/
+);
