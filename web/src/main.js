@@ -16,7 +16,7 @@ import { createFluidSystem } from "./fluid.js?v=20261021-195";
 import { normalizeFoxImport, mergeFoxEntries } from "./config-import.js?v=20261021-195";
 
 const CONFIG_SCHEMA_VERSION = 45;
-const FOX_BUILD_VERSION = 196;
+const FOX_BUILD_VERSION = 198;
 const DEMO_DURATION_SECONDS = 24;
 
 const CAMERA_SPEED_GEARS = [0.00025, 0.0025, 0.025, 0.25, 2.5];
@@ -337,7 +337,7 @@ const [
   refineSelectWGSL,
   refineSelectSubgroupWGSL,
 ] = await Promise.all([
-  fetch("./src/shaders/field.wgsl?v=20261021-195", { cache: "no-store" }).then((r) => {
+  fetch("./src/shaders/field.wgsl?v=20261021-198", { cache: "no-store" }).then((r) => {
     if (!r.ok) throw new Error("field.wgsl: " + r.status);
     return r.text().then(code => code
       .replace("const SPLAT_VOXEL_DIM: u32 = 128u;",
@@ -629,6 +629,7 @@ const pickBindGroup = device.createBindGroup({
     { binding: 0, resource: { buffer: configBuffer } },
     { binding: 2, resource: { buffer: pickRequestBuffer } },
     { binding: 3, resource: { buffer: pickResultBuffer } },
+    { binding: 6, resource: { buffer: voxelSystem.particleCollisionResources.voxelConfigBuffer } },
     { binding: 30, resource: { buffer: navigationSystem.stateBuffer } },
   ],
 });
@@ -939,6 +940,7 @@ const cpuInput = {
   sculptRadius: 0.05,
   voxelWireframeTint: [1, 1, 1],
   fieldRenderEnabled: true,
+  fieldCullOutsideRenderVolume: false,
   fieldVoxelizeEnabled: false,
   splatEnabled: false,
   splatVoxelizeEnabled: false,
@@ -1735,6 +1737,9 @@ const CONFIG_GROUPS = [
     fields: [
       subgroup("render", [
       field("field", "fieldRenderEnabled", null, {
+        cpuOnly: true, boolean: true,
+      }),
+      field("cull outside render volume", "fieldCullOutsideRenderVolume", null, {
         cpuOnly: true, boolean: true,
       }),
       field("gaussian splat", "splatEnabled", null, {
@@ -4501,6 +4506,7 @@ function configSnapshot() {
       },
       sources: {
         fieldRender: cpuInput.fieldRenderEnabled,
+        fieldCullOutsideRenderVolume: cpuInput.fieldCullOutsideRenderVolume,
         fieldVoxelize: cpuInput.fieldVoxelizeEnabled,
       },
       motion: {
@@ -6167,6 +6173,9 @@ function applyConfig(
   if (typeof sources.fieldRender === "boolean") {
     cpuInput.fieldRenderEnabled = sources.fieldRender;
   }
+  // Old configurations intentionally default to the uncropped SDF renderer.
+  cpuInput.fieldCullOutsideRenderVolume =
+    sources.fieldCullOutsideRenderVolume === true;
   if (typeof sources.fieldVoxelize === "boolean") {
     cpuInput.fieldVoxelizeEnabled = sources.fieldVoxelize;
   }
@@ -9707,7 +9716,9 @@ function updateInteractionCrosshair(now) {
 }
 
 
+let orbitCollisionTarget = null;
 function updateCamera(dt, suppressMovement = false) {
+  orbitCollisionTarget = null;
   const cp = Math.cos(camera.pitch);
   const forward = normalize3([
     Math.sin(camera.yaw) * cp,
@@ -9752,10 +9763,16 @@ function updateCamera(dt, suppressMovement = false) {
       camera.orbitTarget[1] - forward[1] * camera.orbitRadius,
       camera.orbitTarget[2] - forward[2] * camera.orbitRadius,
     ];
-    state.cameraPosition[0] = nextPosition[0];
-    state.cameraPosition[1] = nextPosition[1];
-    state.cameraPosition[2] = nextPosition[2];
-    navigationSystem.setPosition(nextPosition);
+    if (cpuInput.collisionDistanceFieldEnabled || cpuInput.collisionVoxelsEnabled) {
+      // Orbit must never teleport through the scene when collision is on.
+      // Ask the existing GPU navigation kernel to resolve the orbit target.
+      orbitCollisionTarget = nextPosition;
+    } else {
+      state.cameraPosition[0] = nextPosition[0];
+      state.cameraPosition[1] = nextPosition[1];
+      state.cameraPosition[2] = nextPosition[2];
+      navigationSystem.setPosition(nextPosition);
+    }
     camera.velocity.fill(0);
     return [0, 0, 0];
   }
@@ -10089,8 +10106,9 @@ function frame(now) {
     movement,
     collisionDistanceField: cpuInput.collisionDistanceFieldEnabled,
     collisionVoxels: cpuInput.collisionVoxelsEnabled,
-    travelTarget: travelIntent.target,
-    travelAlpha: travelIntent.alpha,
+    travelTarget: travelIntent.active ? travelIntent.target : orbitCollisionTarget,
+    travelAlpha: travelIntent.active ? travelIntent.alpha :
+      (orbitCollisionTarget ? 1 : 0),
   });
   rebuildTargets();
 
@@ -10101,6 +10119,9 @@ function frame(now) {
   state.resolution[1] = renderHeight;
   state.sourceControl[0] =
     cpuInput.fieldRenderEnabled ? 1 : 0;
+  // The fourth component of voxelFieldColor is reserved and available in
+  // Config already; no new buffer/bindings needed for the SDF render flag.
+  state.voxelFieldColor[3] = cpuInput.fieldCullOutsideRenderVolume ? 1 : 0;
   state.sourceControl[1] = cpuInput.fieldVoxelizeEnabled ? 1 : 0;
   // Distinguish an explicitly selected Gaussian source from a published XYZ
   // source: the latter keeps the shared source flag on independently.

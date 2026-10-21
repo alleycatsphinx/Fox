@@ -1067,13 +1067,54 @@ fn faceNormalToRay(normal: vec3<f32>, ray: vec3<f32>) -> vec3<f32> {
   return select(normal, -normal, dot(normal, ray) > 0.0);
 }
 
+// The encoding volume is a fixed world-space AABB, regardless of scene transform.
+// This boolean is used only by primary analytic ray tracing, not physics.
+fn sdfInsideRenderVolume(position: vec3<f32>) -> bool {
+  let lower = voxelConfig.originPageSize.xyz;
+  let upper = lower +
+    vec3<f32>(f32(voxelConfig.shape.x) * voxelConfig.originPageSize.w);
+  return all(position >= lower) && all(position <= upper);
+}
+
+fn sdfRayRenderWindow(origin: vec3<f32>, direction: vec3<f32>) -> vec2<f32> {
+  let lower = voxelConfig.originPageSize.xyz;
+  let upper = lower +
+    vec3<f32>(f32(voxelConfig.shape.x) * voxelConfig.originPageSize.w);
+  var enter = 0.0;
+  var leave = config.farPlane;
+  for (var axis = 0u; axis < 3u; axis = axis + 1u) {
+    let d = direction[axis];
+    if (abs(d) < 1e-8) {
+      if (origin[axis] < lower[axis] || origin[axis] > upper[axis]) {
+        return vec2<f32>(1.0, 0.0);
+      }
+    } else {
+      let a = (lower[axis] - origin[axis]) / d;
+      let b = (upper[axis] - origin[axis]) / d;
+      enter = max(enter, min(a, b));
+      leave = min(leave, max(a, b));
+    }
+  }
+  return vec2<f32>(enter, leave);
+}
+
 fn traceRay(origin: vec3<f32>, direction: vec3<f32>) -> TraceHit {
   var t = 0.0;
+  var rayLimit = config.farPlane;
+  if (config.voxelFieldColor.w >= 0.5) {
+    let interval = sdfRayRenderWindow(origin, direction);
+    if (interval.x > interval.y || interval.y < 0.0) {
+      return TraceHit(0u, 0u, 0u, 0u, config.farPlane,
+        1e6, origin + direction * config.farPlane);
+    }
+    t = max(interval.x, 0.0);
+    rayLimit = min(rayLimit, interval.y);
+  }
   var lastDistance = 0.0;
   var stepsTaken = 0u;
 
   for (var i = 0u; i < config.maxSteps; i = i + 1u) {
-    if (t >= config.farPlane) {
+    if (t > rayLimit || t >= config.farPlane) {
       break;
     }
 
@@ -1084,7 +1125,8 @@ fn traceRay(origin: vec3<f32>, direction: vec3<f32>) -> TraceHit {
 
     // Intersection precision follows projected pixel footprint with distance.
     let epsilon = hitEpsilon(t);
-    if (abs(sample.distance) <= epsilon) {
+    if (abs(sample.distance) <= epsilon &&
+        (config.voxelFieldColor.w < 0.5 || sdfInsideRenderVolume(p))) {
       return TraceHit(1u, stepsTaken, sample.material, 0u, t, sample.distance, p);
     }
 
@@ -4161,7 +4203,45 @@ fn navigationMain() {
   let numericFloor = coordinateScale * 4.7683716e-7;
 
   if (length(remaining) <= max(numericFloor, 1e-9)) {
-    navigationState.normalCollision = vec4<f32>(0.0);
+    // A scene can translate/rotate/scale *into* a stationary camera.
+    // Resolve that penetration even without a movement key or travel command.
+    if (collisionEnabled) {
+      let radius = max(config.reserved.x, 1e-8);
+      let skin = max(config.march.x * 4.0, radius * 0.01);
+      let d = navigationCollisionDistance(
+        position, distanceFieldCollisionEnabled, voxelCollisionEnabled);
+      let clearance = d - radius;
+      if (clearance < skin) {
+        let normalEpsilon = max(config.march.y, radius * 0.25);
+        var normal = navigationCollisionNormal(
+          position, normalEpsilon,
+          distanceFieldCollisionEnabled, voxelCollisionEnabled);
+        if (dot(normal, normal) < 1e-6) {
+          normal = vec3<f32>(0.0, 1.0, 0.0);
+        }
+        let probe = max(normalEpsilon * 2.0, skin * 2.0);
+        let plusDistance = navigationCollisionDistance(
+          position + normal * probe,
+          distanceFieldCollisionEnabled, voxelCollisionEnabled);
+        let minusDistance = navigationCollisionDistance(
+          position - normal * probe,
+          distanceFieldCollisionEnabled, voxelCollisionEnabled);
+        if (plusDistance < minusDistance) { normal = -normal; }
+        // Cap the response to avoid a sudden jump if a large transformed
+        // object entirely engulfs the camera in one frame.
+        position += normal * min(max(skin - clearance, 0.0), radius * 4.0);
+        navigationState.normalCollision = vec4<f32>(normal, 1.0);
+      } else {
+        navigationState.normalCollision = vec4<f32>(0.0);
+      }
+      navigationState.positionClearance = vec4<f32>(
+        position,
+        navigationCollisionDistance(
+          position, distanceFieldCollisionEnabled, voxelCollisionEnabled) -
+          radius);
+    } else {
+      navigationState.normalCollision = vec4<f32>(0.0);
+    }
     navigationState.remaining = vec4<f32>(0.0, 0.0, 0.0, travelAlpha);
     return;
   }
