@@ -2,7 +2,7 @@
 // projective TSDF, then consumed by Fox's ordinary sparse signed-distance
 // brick/refinement/rendering system.
 export async function createXYZOccupancyEncoder(device, dimension = 128, splatVoxelBuffer = null, gaussianDimension = dimension) {
-  const response = await fetch("./src/shaders/xyz-occupancy.wgsl?v=20261018-184");
+  const response = await fetch("./src/shaders/xyz-occupancy.wgsl?v=20261020-194");
   if (!response.ok) throw new Error("XYZ occupancy shader: HTTP " + response.status);
   const shaderSource = await response.text();
   const cellCount = dimension ** 3;

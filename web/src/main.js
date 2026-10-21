@@ -1,20 +1,21 @@
-import { createGpuSceneGuides } from "./scene-guides.js?v=20261018-184";
-import { createXYZOccupancyEncoder } from "./xyz-occupancy.js?v=20261018-184";
+import { createGpuSceneGuides } from "./scene-guides.js?v=20261020-194";
+import { createXYZOccupancyEncoder } from "./xyz-occupancy.js?v=20261020-194";
 import {
   GAUSSIAN_ENCODING_DIM,
   XYZ_CAPTURE_DIM,
   XYZ_CAPTURE_RESOLUTIONS,
-} from "./encoding.js?v=20261018-184";
+} from "./encoding.js?v=20261020-194";
 import { createGpuProfiler } from "./gpu-profiler.js";
-import { CONFIG, CONFIG_BYTES, createDefaultState, packConfig } from "./config.js?v=20261018-184";
-import { createVoxelSystem } from "./voxel.js?v=20261018-184";
+import { CONFIG, CONFIG_BYTES, createDefaultState, packConfig } from "./config.js?v=20261020-194";
+import { createVoxelSystem } from "./voxel.js?v=20261020-194";
 import { createNavigationSystem } from "./navigation.js";
-import { createGaussianSplatSystem } from "./splat.js?v=20261018-184";
-import { createParticleSystem } from "./particles.js?v=20261018-184";
-import { createFluidSystem } from "./fluid.js?v=20261018-184";
+import { createGaussianSplatSystem } from "./splat.js?v=20261020-194";
+import { createParticleSystem } from "./particles.js?v=20261020-194";
+import { createFluidSystem } from "./fluid.js?v=20261020-194";
+import { normalizeFoxImport, mergeFoxEntries } from "./config-import.js?v=20261020-194";
 
-const CONFIG_SCHEMA_VERSION = 43;
-const FOX_BUILD_VERSION = 184;
+const CONFIG_SCHEMA_VERSION = 45;
+const FOX_BUILD_VERSION = 194;
 const DEMO_DURATION_SECONDS = 24;
 
 const CAMERA_SPEED_GEARS = [0.00025, 0.0025, 0.025, 0.25, 2.5];
@@ -335,7 +336,7 @@ const [
   refineSelectWGSL,
   refineSelectSubgroupWGSL,
 ] = await Promise.all([
-  fetch("./src/shaders/field.wgsl?v=20261018-184", { cache: "no-store" }).then((r) => {
+  fetch("./src/shaders/field.wgsl?v=20261020-194", { cache: "no-store" }).then((r) => {
     if (!r.ok) throw new Error("field.wgsl: " + r.status);
     return r.text().then(code => code
       .replace("const SPLAT_VOXEL_DIM: u32 = 128u;",
@@ -344,27 +345,27 @@ const [
         `const XYZ_VOXEL_DIM: u32 = ${XYZ_CAPTURE_DIM}u;`)
     );
   }),
-  fetch("./src/shaders/present.wgsl?v=20261018-184").then((r) => {
+  fetch("./src/shaders/present.wgsl?v=20261020-194").then((r) => {
     if (!r.ok) throw new Error("present.wgsl: " + r.status);
     return r.text();
   }),
-  fetch("./src/shaders/particles.wgsl?v=20261018-184", { cache: "no-store" }).then((r) => {
+  fetch("./src/shaders/particles.wgsl?v=20261020-194", { cache: "no-store" }).then((r) => {
     if (!r.ok) throw new Error("particles.wgsl: " + r.status);
     return r.text();
   }),
-  fetch("./src/shaders/fluid-sim.wgsl?v=20261018-184", { cache: "no-store" }).then((r) => {
+  fetch("./src/shaders/fluid-sim.wgsl?v=20261020-194", { cache: "no-store" }).then((r) => {
     if (!r.ok) throw new Error("fluid-sim.wgsl: " + r.status);
     return r.text();
   }),
-  fetch("./src/shaders/fluid-render.wgsl?v=20261018-184", { cache: "no-store" }).then((r) => {
+  fetch("./src/shaders/fluid-render.wgsl?v=20261020-194", { cache: "no-store" }).then((r) => {
     if (!r.ok) throw new Error("fluid-render.wgsl: " + r.status);
     return r.text();
   }),
-  fetch("./src/shaders/refine-select.wgsl?v=20261018-184").then((r) => {
+  fetch("./src/shaders/refine-select.wgsl?v=20261020-194").then((r) => {
     if (!r.ok) throw new Error("refine-select.wgsl: " + r.status);
     return r.text();
   }),
-  fetch("./src/shaders/refine-select-subgroups.wgsl?v=20261018-184").then((r) => {
+  fetch("./src/shaders/refine-select-subgroups.wgsl?v=20261020-194").then((r) => {
     if (!r.ok) throw new Error(
       "refine-select-subgroups.wgsl: " + r.status
     );
@@ -670,6 +671,7 @@ let splatVoxelizedThisFrame = false;
 let xyzMerged = false;
 let xyzMergePending = false;
 let xyzDiscardCapture = false;
+let sceneXYZClearPending = false;
 let xyzPublishedBrickCount = -1;
 
 const systems = [
@@ -707,7 +709,7 @@ const systems = [
       encodingRequested &&
       encodingSourceSelected() &&
       voxelSystem.rebuildRequested &&
-      !xyzMergePending,
+      !xyzMergePending && !sceneXYZClearPending,
     encode: (encoder) => {
       if (voxelSystem.encodeRebuild(encoder)) {
         voxelEncodedThisFrame = true;
@@ -776,7 +778,8 @@ const systems = [
   {
     name: "scene-guides",
     kind: "custom",
-    enabled: () => cpuInput.sceneCubeEnabled || cpuInput.sceneGridEnabled,
+    enabled: () => cpuInput.sceneCubeEnabled || cpuInput.sceneGridEnabled ||
+      cpuInput.particleEmitterShowBounds || cpuInput.particleCollectorShowBounds,
     encode: (encoder) => sceneGuides.encode(encoder, fieldView, cpuInput),
   },
   {
@@ -915,6 +918,8 @@ const cpuInput = {
   fieldVoxelizeEnabled: false,
   splatEnabled: false,
   splatVoxelizeEnabled: false,
+  splatDownloadOnLoad: true,
+  splatSplitCompare: false,
   // Legacy occupancy/readback threshold remains separate from the new
   // per-Gaussian surface cutoff. Old saved values as low as 0.01 must not
   // suddenly become "surface" thresholds after the v139 semantic change.
@@ -939,7 +944,7 @@ const cpuInput = {
   splatSourceUrl: "https://lumalabs.ai/capture/73a71b51-0851-4a8f-90e4-6bf619a942c7",
   splatOpacity: 1,
   splatRenderScale: 0.6,
-  splatSortHz: 30,
+  splatSortHz: 120,
   splatNearFadeDistance: 0.05,
   splatVoxelIsoAlpha: 0.2,
   splatEncodingResolution: XYZ_CAPTURE_DIM,
@@ -968,7 +973,26 @@ const cpuInput = {
   particleHaze: 1,
   particleFluidInfluence: 1,
   particleFluidVisual: 1,
-  particleRainEnabled: false,
+  particleEmitterShowBounds: false,
+  particleCollectorShowBounds: false,
+  particleEmit: false,
+  particleCollect: false,
+  particleEmitterRate: 1500,
+  particleEmitterVelocity: [0,0,-0.3],
+  particleEmitterNoise: [0,0,0],
+  particleEmitterShape: 0,
+  particleEmitterPosition: [0,0,0],
+  particleEmitterRotation: [0,0,0],
+  particleEmitterScale: [0.5,0.5,0.5],
+  particleEmitterMousePosition: [0,0,0],
+  particleEmitterMouseRotation: [0,0,0],
+  particleEmitterMouseScale: [1,1,1],
+  particleCollectorMethod: 0,
+  particleCollectorThreshold: 0.1,
+  particleCollectorShape: 0,
+  particleCollectorPosition: [0,0,0],
+  particleCollectorRotation: [0,0,0],
+  particleCollectorScale: [0.5,0.5,0.5],
   particleImplicitCollision: true,
   particleVoxelCollision: false,
   particleCount: 262144,
@@ -1002,8 +1026,6 @@ const cpuInput = {
   particleRoughness: 0.55,
   particleRefractiveIndex: 1.45,
   particleAmbientLight: 0.08,
-  particleRainMinimumHeight: -0.5,
-  particleRainStartingHeight: 0.5,
   particleMouseInjectionEnabled: false,
   particleMouseCapsuleRadius: 0.05,
   particleMouseCapsuleRestitution: 1.0,
@@ -1429,6 +1451,9 @@ const CONFIG_GROUPS = [
         field("split analytic / voxel", "voxelSplitCompare", null, {
           cpuOnly: true, boolean: true,
         }),
+        field("split gaussian", "splatSplitCompare", null, {
+          cpuOnly: true, boolean: true,
+        }),
         field("voxel volume wireframes", "voxelWireframeEnabled", null, {
           cpuOnly: true, boolean: true,
         }),
@@ -1822,6 +1847,9 @@ const CONFIG_GROUPS = [
         field("source url", "splatSourceUrl", null, {
           cpuOnly: true, text: true,
         }),
+        field("download on load", "splatDownloadOnLoad", null, {
+          cpuOnly: true, boolean: true,
+        }),
         actionField("remote source", "loadSplatUrl", "Load URL"),
         actionField("local source", "loadSplatFile", "Load File..."),
         field("cull outside encoding area", "splatCullToEncodingEnabled", null, {
@@ -1895,20 +1923,6 @@ const CONFIG_GROUPS = [
         field("radius", "particleRadius", null, {
           cpuOnly: true, min: 0.00001, max: 0.1, step: 0.0001,
         }),
-        subgroup("collision", [
-          field("implicit function", "particleImplicitCollision", null, {
-            cpuOnly: true, boolean: true,
-          }),
-          field("voxel sdf", "particleVoxelCollision", null, {
-            cpuOnly: true, boolean: true,
-          }),
-          field("restitution", "particleRestitution", null, {
-            cpuOnly: true, min: 0, max: 1, step: 0.01,
-          }),
-          field("wall restitution", "particleWallRestitution", null, {
-            cpuOnly: true, min: 0, max: 1, step: 0.01,
-          }),
-        ]),
         subgroup("dynamics", [
           field("gravity", "particleGravity", null, {
             cpuOnly: true, min: -10, max: 10, step: 0.01,
@@ -1922,6 +1936,34 @@ const CONFIG_GROUPS = [
           field("fluid coupling", "particleFluidInfluence", null, {
             cpuOnly: true, min: 0, max: 20, step: 0.01,
           }),
+          subgroup("collision", [
+          field("implicit function", "particleImplicitCollision", null, {
+            cpuOnly: true, boolean: true,
+          }),
+          field("voxel sdf", "particleVoxelCollision", null, {
+            cpuOnly: true, boolean: true,
+          }),
+          field("restitution", "particleRestitution", null, {
+            cpuOnly: true, min: 0, max: 1, step: 0.01,
+          }),
+          field("wall restitution", "particleWallRestitution", null, {
+            cpuOnly: true, min: 0, max: 1, step: 0.01,
+          }),
+            subgroup("mouse", [
+          field("active", "particleMouseInjectionEnabled", null, {
+            cpuOnly: true, boolean: true,
+          }),
+          field("radius", "particleMouseCapsuleRadius", null, {
+            cpuOnly: true, min: 0.001, max: 1, step: 0.001,
+          }),
+          field("restitution force", "particleMouseCapsuleRestitution", null, {
+            cpuOnly: true, min: 0, max: 4, step: 0.01,
+          }),
+          field("velocity", "particleMouseCapsuleVelocity", null, {
+            cpuOnly: true, min: 0.01, max: 20, step: 0.01,
+          }),
+        ]),
+          ]),
           subgroup("communication", [
             field("active", "particleCommunicationEnabled", null, {
               cpuOnly: true, boolean: true,
@@ -1938,6 +1980,20 @@ const CONFIG_GROUPS = [
             field("loss", "particleAgentLoss", null, {
               cpuOnly: true, min: 0, max: 10, step: 0.01,
             }),
+            subgroup("mouse", [
+          field("active", "particleAgentInjectionEnabled", null, {
+            cpuOnly: true, boolean: true,
+          }),
+          field("color", "particleAgentInjectionColor", null, {
+            cpuOnly: true, color: true,
+          }),
+          field("identity amount", "particleAgentInjectionAmount", null, {
+            cpuOnly: true, min: 0, max: 1, step: 0.01,
+          }),
+          field("radius", "particleAgentInjectionRadius", null, {
+            cpuOnly: true, min: 0.001, max: 1, step: 0.001,
+          }),
+        ]),
           ]),
           subgroup("volumetric lighting", [
             field("enable", "particleLightingEnabled", null, {
@@ -1992,45 +2048,86 @@ const CONFIG_GROUPS = [
             cpuOnly: true, min: 1, max: 24, step: 1, integer: true,
           }),
         ]),
-        subgroup("mouse injection", [
-          field("active", "particleMouseInjectionEnabled", null, {
-            cpuOnly: true, boolean: true,
-          }),
-          field("radius", "particleMouseCapsuleRadius", null, {
-            cpuOnly: true, min: 0.001, max: 1, step: 0.001,
-          }),
-          field("restitution force", "particleMouseCapsuleRestitution", null, {
-            cpuOnly: true, min: 0, max: 4, step: 0.01,
-          }),
-          field("velocity", "particleMouseCapsuleVelocity", null, {
-            cpuOnly: true, min: 0.01, max: 20, step: 0.01,
-          }),
+        subgroup("emission", [
+          field("emit","particleEmit",null,{cpuOnly:true,boolean:true}),
+          field("collect","particleCollect",null,{cpuOnly:true,boolean:true}),
+          subgroup("emitter", [
+            field("show bounds", "particleEmitterShowBounds", null, { cpuOnly: true, boolean: true }),
+            field("rate","particleEmitterRate",null,{cpuOnly:true,min:0,max:262144,step:1}),
+            subgroup("velocity", [
+              field("x", "particleEmitterVelocity", 0, { cpuOnly: true, min: -100, max: 100, step: 0.01 }),
+              field("y", "particleEmitterVelocity", 1, { cpuOnly: true, min: -100, max: 100, step: 0.01 }),
+              field("z", "particleEmitterVelocity", 2, { cpuOnly: true, min: -100, max: 100, step: 0.01 }),
+            ]),
+            subgroup("noise", [
+              field("x", "particleEmitterNoise", 0, { cpuOnly: true, min: -100, max: 100, step: 0.01 }),
+              field("y", "particleEmitterNoise", 1, { cpuOnly: true, min: -100, max: 100, step: 0.01 }),
+              field("z", "particleEmitterNoise", 2, { cpuOnly: true, min: -100, max: 100, step: 0.01 }),
+            ]),
+            field("shape","particleEmitterShape",null,{cpuOnly:true,integer:true,choices:[{value:0,label:"box"},{value:1,label:"sphere"},{value:2,label:"camera"}]}),
+            subgroup("transform", [
+              subgroup("position", [
+                field("x", "particleEmitterPosition", 0, { cpuOnly: true, min: -100, max: 100, step: 0.01 }),
+                field("y", "particleEmitterPosition", 1, { cpuOnly: true, min: -100, max: 100, step: 0.01 }),
+                field("z", "particleEmitterPosition", 2, { cpuOnly: true, min: -100, max: 100, step: 0.01 }),
+              ]),
+              subgroup("rotation", [
+                field("x", "particleEmitterRotation", 0, { cpuOnly: true, min: -100, max: 100, step: 0.01 }),
+                field("y", "particleEmitterRotation", 1, { cpuOnly: true, min: -100, max: 100, step: 0.01 }),
+                field("z", "particleEmitterRotation", 2, { cpuOnly: true, min: -100, max: 100, step: 0.01 }),
+              ]),
+              subgroup("scale", [
+                field("x", "particleEmitterScale", 0, { cpuOnly: true, min: -100, max: 100, step: 0.01 }),
+                field("y", "particleEmitterScale", 1, { cpuOnly: true, min: -100, max: 100, step: 0.01 }),
+                field("z", "particleEmitterScale", 2, { cpuOnly: true, min: -100, max: 100, step: 0.01 }),
+              ]),
+            ]),
+            subgroup("mouse", [
+              subgroup("position", [
+                field("x", "particleEmitterMousePosition", 0, { cpuOnly: true, min: -100, max: 100, step: 0.01 }),
+                field("y", "particleEmitterMousePosition", 1, { cpuOnly: true, min: -100, max: 100, step: 0.01 }),
+                field("z", "particleEmitterMousePosition", 2, { cpuOnly: true, min: -100, max: 100, step: 0.01 }),
+              ]),
+              subgroup("rotation", [
+                field("x", "particleEmitterMouseRotation", 0, { cpuOnly: true, min: -100, max: 100, step: 0.01 }),
+                field("y", "particleEmitterMouseRotation", 1, { cpuOnly: true, min: -100, max: 100, step: 0.01 }),
+                field("z", "particleEmitterMouseRotation", 2, { cpuOnly: true, min: -100, max: 100, step: 0.01 }),
+              ]),
+              subgroup("scale", [
+                field("x", "particleEmitterMouseScale", 0, { cpuOnly: true, min: -100, max: 100, step: 0.01 }),
+                field("y", "particleEmitterMouseScale", 1, { cpuOnly: true, min: -100, max: 100, step: 0.01 }),
+                field("z", "particleEmitterMouseScale", 2, { cpuOnly: true, min: -100, max: 100, step: 0.01 }),
+              ]),
+            ]),
+          ]),
+          subgroup("collector", [
+            field("show bounds", "particleCollectorShowBounds", null, { cpuOnly: true, boolean: true }),
+            field("method","particleCollectorMethod",null,{cpuOnly:true,integer:true,choices:[
+              {value:0,label:"none"},{value:1,label:"random"},{value:2,label:"motion threshold"}
+            ]}),
+            field("motion threshold","particleCollectorThreshold",null,{cpuOnly:true,min:0,max:100,step:0.01}),
+            field("shape","particleCollectorShape",null,{cpuOnly:true,integer:true,choices:[{value:0,label:"box"},{value:1,label:"sphere"},{value:2,label:"camera"}]}),
+            subgroup("transform", [
+              subgroup("position", [
+                field("x", "particleCollectorPosition", 0, { cpuOnly: true, min: -100, max: 100, step: 0.01 }),
+                field("y", "particleCollectorPosition", 1, { cpuOnly: true, min: -100, max: 100, step: 0.01 }),
+                field("z", "particleCollectorPosition", 2, { cpuOnly: true, min: -100, max: 100, step: 0.01 }),
+              ]),
+              subgroup("rotation", [
+                field("x", "particleCollectorRotation", 0, { cpuOnly: true, min: -100, max: 100, step: 0.01 }),
+                field("y", "particleCollectorRotation", 1, { cpuOnly: true, min: -100, max: 100, step: 0.01 }),
+                field("z", "particleCollectorRotation", 2, { cpuOnly: true, min: -100, max: 100, step: 0.01 }),
+              ]),
+              subgroup("scale", [
+                field("x", "particleCollectorScale", 0, { cpuOnly: true, min: -100, max: 100, step: 0.01 }),
+                field("y", "particleCollectorScale", 1, { cpuOnly: true, min: -100, max: 100, step: 0.01 }),
+                field("z", "particleCollectorScale", 2, { cpuOnly: true, min: -100, max: 100, step: 0.01 }),
+              ]),
+            ]),
+          ]),
         ]),
-        subgroup("agent injection", [
-          field("active", "particleAgentInjectionEnabled", null, {
-            cpuOnly: true, boolean: true,
-          }),
-          field("color", "particleAgentInjectionColor", null, {
-            cpuOnly: true, color: true,
-          }),
-          field("identity amount", "particleAgentInjectionAmount", null, {
-            cpuOnly: true, min: 0, max: 1, step: 0.01,
-          }),
-          field("radius", "particleAgentInjectionRadius", null, {
-            cpuOnly: true, min: 0.001, max: 1, step: 0.001,
-          }),
-        ]),
-        subgroup("rain", [
-          field("active", "particleRainEnabled", null, {
-            cpuOnly: true, boolean: true,
-          }),
-          field("minimum height", "particleRainMinimumHeight", null, {
-            cpuOnly: true, min: -10, max: 10, step: 0.01,
-          }),
-          field("starting height", "particleRainStartingHeight", null, {
-            cpuOnly: true, min: -10, max: 10, step: 0.01,
-          }),
-        ]),
+
+
       ]),
     ],
   },
@@ -2960,7 +3057,7 @@ function requestDefaultTsdfCapture(
     refreshControls();
     return false;
   }
-  if (xyzOccupancy.pending || xyzMergePending) {
+  if (xyzOccupancy.pending || xyzMergePending || sceneXYZClearPending) {
     cpuInput.xyzStatus = "XYZ capture busy or publishing";
     refreshControls();
     return false;
@@ -2987,7 +3084,7 @@ function scheduleDefaultTsdfCapture(reason = "TSDF on load") {
   const attempt = () => {
     if (ticket !== defaultTsdfCaptureTicket) return;
 
-    if (xyzOccupancy.pending || xyzMergePending) {
+    if (xyzOccupancy.pending || xyzMergePending || sceneXYZClearPending) {
       retryFrames++;
       if (retryFrames > DEFAULT_TSDF_RETRY_FRAMES) {
         cpuInput.xyzStatus = reason + " / timed out waiting for TSDF pipeline";
@@ -3037,6 +3134,39 @@ function splatLoadError(error, sourceKind) {
       : "";
   cpuInput.splatStatus = "error: " + raw + corsHint;
   refreshControls();
+}
+
+async function ensureConfiguredSplatLoaded(reason = "scene") {
+  const url = String(cpuInput.splatSourceUrl ?? "").trim();
+  if (!/^(https?:\/\/|\/|\.\.?\/)/.test(url)) return 0;
+  if (splatSystem.count > 0 && splatSystem.sourceUrl === url) {
+    if (cpuInput.splatVoxelizeEnabled || cpuInput.splatSplitCompare) {
+      scheduleDefaultTsdfCapture("TSDF on " + reason);
+    }
+    return splatSystem.count;
+  }
+
+  const generation = ++splatConfigLoadGeneration;
+  cancelScheduledDefaultTsdfCapture();
+  cpuInput.splatStatus = "loading / " + reason + "...";
+  refreshControls();
+  try {
+    const count = await splatSystem.loadUrl(url);
+    if (generation !== splatConfigLoadGeneration || cpuInput.splatSourceUrl !== url) {
+      return count;
+    }
+    cpuInput.splatStatus = count.toLocaleString() + " splats";
+    applySplatSourceNormalization("normalized");
+    if (count > 0 && (cpuInput.splatVoxelizeEnabled || cpuInput.splatSplitCompare)) {
+      scheduleDefaultTsdfCapture("TSDF on " + reason);
+    }
+    refreshControls();
+    return count;
+  } catch (error) {
+    if (isIntentionalAbortError(error)) return 0;
+    splatLoadError(error, "URL");
+    return 0;
+  }
 }
 
 async function loadSplatUrlFromControls() {
@@ -3127,7 +3257,7 @@ function clearEncoding({ clearXYZ = true, refresh = true } = {}) {
     xyzMergePending = false;
     xyzMerged = false;
     cpuInput.xyzVoxelInputStatus = "cleared";
-    xyzOccupancy.clear();
+    sceneXYZClearPending = !xyzOccupancy.clear();
   }
   encodingRequested = false;
   splatVoxelizedThisFrame = false;
@@ -3537,13 +3667,27 @@ function setSpecValue(spec, next) {
       cpuInput.splatStatus = next
         ? "ready to load URL"
         : "drop .splat/.ply, enter a URL, or choose a file";
+    } else if (spec.key === "splatDownloadOnLoad") {
+      if (next) void ensureConfiguredSplatLoaded("download on load");
+    } else if (spec.key === "splatEnabled") {
+      if (next) void ensureConfiguredSplatLoaded("Gaussian render");
+    } else if (spec.key === "splatSplitCompare") {
+      if (next) {
+        cpuInput.voxelPreviewEnabled = true;
+        cpuInput.voxelSplitCompare = false;
+        cpuInput.splatEnabled = true;
+        cpuInput.splatVoxelizeEnabled = true;
+        void ensureConfiguredSplatLoaded("Split Gaussian");
+      }
+    } else if (spec.key === "voxelSplitCompare") {
+      if (next) cpuInput.splatSplitCompare = false;
     } else if (spec.key === "encoderStreaming") {
       // mode change does not encode
     } else if (spec.key === "fieldVoxelizeEnabled") {
       // Persistent source selection; encoding is an explicit action.
     } else if (spec.key === "splatVoxelizeEnabled") {
-      // Persistent source selection only. Encoding is explicit.
       splatSystem.setVoxelizeEnabled(false, false);
+      if (next) void ensureConfiguredSplatLoaded("Gaussian TSDF");
     } else if (
       spec.key === "splatTranslation" ||
       spec.key === "splatRotation" ||
@@ -3600,8 +3744,51 @@ function setColorSpec(spec, hex) {
   setSpecValue(spec, next);
 }
 
+function preferredNumericRange(spec) {
+  const key = String(spec.key ?? "");
+  const isScale = key === "splatScale" ||
+    (/Scale$/.test(key) && spec.index === 3) ||
+    /(?:Emitter|Collector)(?:Mouse)?Scale$/.test(key);
+  if (isScale) return [0, 1];
+  if (/Rotation(?:Velocity)?$/.test(key) || /Rotation[A-C]$/.test(key) ||
+      (/RotationScale$/.test(key) && spec.index !== 3) ||
+      /(?:Emitter|Collector)(?:Mouse)?Rotation$/.test(key))
+    return [-3.14, 3.14];
+  if (/Position$|Translation$|TranslationScale$/.test(key) ||
+      (/PositionScale$/.test(key) && spec.index !== 3))
+    return [-0.5, 0.5];
+  if (key === "particleEmitterVelocity" || key === "particleEmitterNoise")
+    return [-1, 1];
+  return null;
+}
+
+function applySavedNumericRanges(savedRanges) {
+  const ranges = savedRanges && typeof savedRanges === "object" ? savedRanges : {};
+  for (const record of controlInputs) {
+    if (record.kind !== "number") continue;
+    const value = Number(getSpecValue(record.spec));
+    const preferred = preferredNumericRange(record.spec);
+    const stored = ranges[specIdentity(record.spec)];
+    record.min = Number.isFinite(stored?.min) ? stored.min
+      : preferred ? preferred[0]
+      : Number.isFinite(record.spec.min) ? record.spec.min : value - Math.max(Math.abs(value), 1);
+    record.max = Number.isFinite(stored?.max) ? stored.max
+      : preferred ? preferred[1]
+      : Number.isFinite(record.spec.max) ? record.spec.max : value + Math.max(Math.abs(value), 1);
+    if (Number.isFinite(value)) {
+      record.min = Math.min(record.min, value);
+      record.max = Math.max(record.max, value);
+    }
+    if (record.min >= record.max) record.max = record.min + 1;
+  }
+}
+
 function syncNumericControl(record) {
   const value = Number(getSpecValue(record.spec));
+  if (Number.isFinite(value)) {
+    record.min = Math.min(record.min, value);
+    record.max = Math.max(record.max, value);
+  }
   record.minInput.value = String(record.min);
   record.maxInput.value = String(record.max);
   record.slider.min = String(record.min);
@@ -3846,11 +4033,12 @@ function buildControls() {
         widget.className = "numeric-control control-widget";
         const value = Number(getSpecValue(spec));
         const extent = Math.max(Math.abs(value), 1);
+        const preferred = preferredNumericRange(spec);
         const record = {
           kind: "number",
           spec,
-          min: Number.isFinite(spec.min) ? spec.min : value - extent,
-          max: Number.isFinite(spec.max) ? spec.max : value + extent,
+          min: Math.min(preferred ? preferred[0] : Number.isFinite(spec.min) ? spec.min : value - extent, value),
+          max: Math.max(preferred ? preferred[1] : Number.isFinite(spec.max) ? spec.max : value + extent, value),
         };
         if (record.min === record.max) record.max = record.min + 1;
 
@@ -4361,7 +4549,36 @@ function configSnapshot() {
         haze: cpuInput.particleHaze,
         fluidInfluence: cpuInput.particleFluidInfluence,
         fluidVisual: cpuInput.particleFluidVisual,
-        rain: cpuInput.particleRainEnabled,
+        emission: {
+          emit: cpuInput.particleEmit,
+          collect: cpuInput.particleCollect,
+          emitter: {
+            showBounds: cpuInput.particleEmitterShowBounds,
+            rate: cpuInput.particleEmitterRate, velocity: [...cpuInput.particleEmitterVelocity],
+            noise: [...cpuInput.particleEmitterNoise], shape: cpuInput.particleEmitterShape,
+            transform: {
+              position: [...cpuInput.particleEmitterPosition],
+              rotation: [...cpuInput.particleEmitterRotation],
+              scale: [...cpuInput.particleEmitterScale],
+            },
+            mouse: {
+              position: [...cpuInput.particleEmitterMousePosition],
+              rotation: [...cpuInput.particleEmitterMouseRotation],
+              scale: [...cpuInput.particleEmitterMouseScale],
+            },
+          },
+          collector: {
+            showBounds: cpuInput.particleCollectorShowBounds,
+            method: cpuInput.particleCollectorMethod,
+            motionThreshold: cpuInput.particleCollectorThreshold,
+            shape: cpuInput.particleCollectorShape,
+            transform: {
+              position: [...cpuInput.particleCollectorPosition],
+              rotation: [...cpuInput.particleCollectorRotation],
+              scale: [...cpuInput.particleCollectorScale],
+            },
+          },
+        },
         implicitCollision: cpuInput.particleImplicitCollision,
         voxelCollision: cpuInput.particleVoxelCollision,
         count: cpuInput.particleCount,
@@ -4394,8 +4611,6 @@ function configSnapshot() {
         roughness: cpuInput.particleRoughness,
         refractiveIndex: cpuInput.particleRefractiveIndex,
         ambientLight: cpuInput.particleAmbientLight,
-        rainMinimumHeight: cpuInput.particleRainMinimumHeight,
-        rainStartingHeight: cpuInput.particleRainStartingHeight,
         mouseInjection: cpuInput.particleMouseInjectionEnabled,
         mouseRadius: cpuInput.particleMouseCapsuleRadius,
         mouseRestitution: cpuInput.particleMouseCapsuleRestitution,
@@ -4489,6 +4704,8 @@ function configSnapshot() {
         sourceUrl: cpuInput.splatSourceUrl,
         enabled: cpuInput.splatEnabled,
         voxelize: cpuInput.splatVoxelizeEnabled,
+        downloadOnLoad: cpuInput.splatDownloadOnLoad,
+        splitCompare: cpuInput.splatSplitCompare,
         depthOcclusion: cpuInput.splatDepthOcclusionEnabled,
         cullToEncoding: cpuInput.splatCullToEncodingEnabled,
         opacity: cpuInput.splatOpacity,
@@ -4542,6 +4759,11 @@ function configSnapshot() {
       systems: cpuInput.systemsPanelEnabled,
       expertMode: cpuInput.expertModeEnabled,
       dropdowns: configDropdownStateSnapshot(),
+      numericRanges: Object.fromEntries(controlInputs
+        .filter((record) => record.kind === "number")
+        .map((record) => [specIdentity(record.spec), {
+          min: record.min, max: record.max,
+        }])),
     },
   };
 }
@@ -5442,6 +5664,51 @@ function migrateV42ToV43(document) {
   };
 }
 
+function migrateV43ToV44(document) {
+  const cpu = document.cpu ?? {};
+  const splat = cpu.splat ?? {};
+  const migratedSplat = { ...splat };
+  if (migratedSplat.sortHz === 30) migratedSplat.sortHz = 120;
+  return {
+    ...document,
+    version: 44,
+    cpu: {
+      ...cpu,
+      splat: migratedSplat,
+    },
+  };
+}
+
+function migrateV44ToV45(document) {
+  const cpu = document.cpu ?? {};
+  const particles = cpu.particles ?? {};
+  const { rain, rainMinimumHeight, rainStartingHeight, ...retainedParticles } = particles;
+  const dropdowns = { ...(document.ui?.dropdowns ?? {}) };
+  for (const [from, to] of [
+    ["simulation/particles/collision", "simulation/particles/dynamics/collision"],
+    ["simulation/particles/mouse injection", "simulation/particles/dynamics/collision/mouse"],
+    ["simulation/particles/agent injection", "simulation/particles/dynamics/communication/mouse"],
+  ]) {
+    if (from in dropdowns) { dropdowns[to] = dropdowns[from]; delete dropdowns[from]; }
+  }
+  delete dropdowns["simulation/particles/rain"];
+  return {
+    ...document, version: 45,
+    cpu: { ...cpu, particles: {
+      ...retainedParticles,
+      emission: particles.emission ?? {
+        emit: !!rain, collect: false,
+        emitter: { rate: 1500, shape: 0, velocity: [0,0,-0.3], noise: [0,0,0],
+          transform: { position: [0,0,0], rotation: [0,0,0], scale: [0.5,0.5,0.5] },
+          mouse: { position: [0,0,0], rotation: [0,0,0], scale: [1,1,1] } },
+        collector: { method: 0, motionThreshold: 0.1, shape: 0,
+          transform: { position: [0,0,0], rotation: [0,0,0], scale: [0.5,0.5,0.5] } },
+      },
+    }},
+    ui: { ...document.ui, dropdowns },
+  };
+}
+
 function migrateConfig(document) {
   if (!document || typeof document !== "object") {
     throw new Error("saved configuration is not an object");
@@ -5639,6 +5906,14 @@ function migrateConfig(document) {
     current = migrateV42ToV43(current);
     version = current.version;
   }
+  if (version === 43) {
+    current = migrateV43ToV44(current);
+    version = current.version;
+  }
+  if (version === 44) {
+    current = migrateV44ToV45(current);
+    version = current.version;
+  }
   if (version !== CONFIG_SCHEMA_VERSION) {
     throw new Error("no migration path for configuration schema v" + version);
   }
@@ -5677,6 +5952,9 @@ function applyConfig(
   const splatApplyGeneration = ++splatConfigLoadGeneration;
   const previousSplatSourceUrl = cpuInput.splatSourceUrl;
   const saved = migrateConfig(document);
+  // Scene changes start with no encoded geometry, including the camera TSDF.
+  // Accumulation remains available for additional captures within this scene.
+  clearEncoding({ refresh: false });
   const persistAppliedConfig = () => {
     if (!persistCurrent) return;
     queueMicrotask(() => {
@@ -5859,8 +6137,9 @@ function applyConfig(
     cpuInput.encoderStreaming = encoding.streaming;
   }
   const blitOnLoadRequested = encoding.blitOnLoad === true;
-  cpuInput.encoderBlitOnLoad =
-    blitOnLoadRequested && !consumeBlitOnLoad;
+  // This is a persistent scene preference, not a consumable event.
+  // Keep it saved so the same scene re-encodes on every load.
+  cpuInput.encoderBlitOnLoad = blitOnLoadRequested;
   if (typeof sources.fieldRender === "boolean") {
     cpuInput.fieldRenderEnabled = sources.fieldRender;
   }
@@ -5974,7 +6253,6 @@ function applyConfig(
     ["receiveShadows", "particleShadowsEnabled"],
     ["lighting", "particleLightingEnabled"],
     ["edges", "particleEdgesEnabled"],
-    ["rain", "particleRainEnabled"],
     ["mouseInjection", "particleMouseInjectionEnabled"],
     ["communication", "particleCommunicationEnabled"],
         ["agentInjection", "particleAgentInjectionEnabled"],
@@ -6038,8 +6316,6 @@ function applyConfig(
     ["roughness", "particleRoughness", 0.045, 1, false],
     ["refractiveIndex", "particleRefractiveIndex", 1, 3, false],
     ["ambientLight", "particleAmbientLight", 0, 1, false],
-    ["rainMinimumHeight", "particleRainMinimumHeight", -10, 10, false],
-    ["rainStartingHeight", "particleRainStartingHeight", -10, 10, false],
     ["mouseRadius", "particleMouseCapsuleRadius", 0.001, 1, false],
     ["mouseRestitution", "particleMouseCapsuleRestitution", 0, 4, false],
     ["mouseVelocity", "particleMouseCapsuleVelocity", 0.01, 20, false],
@@ -6072,6 +6348,31 @@ function applyConfig(
   if (Array.isArray(particles.agentInjectionColor)) {
     assignVector(cpuInput.particleAgentInjectionColor, particles.agentInjectionColor);
   }
+  const emission = particles.emission ?? {};
+  cpuInput.particleEmit = !!emission.emit;
+  cpuInput.particleCollect = !!emission.collect;
+  const emitter = emission.emitter ?? {};
+  const collector = emission.collector ?? {};
+  cpuInput.particleEmitterShowBounds = emitter.showBounds === true;
+  cpuInput.particleCollectorShowBounds = collector.showBounds === true;
+  if (Number.isFinite(emitter.rate)) cpuInput.particleEmitterRate = Math.max(0, Math.min(emitter.rate, 262144));
+  if (Number.isInteger(emitter.shape)) cpuInput.particleEmitterShape = Math.max(0, Math.min(emitter.shape, 2));
+  if (Number.isInteger(collector.method)) cpuInput.particleCollectorMethod = Math.max(0, Math.min(collector.method, 2));
+  if (Number.isInteger(collector.shape)) cpuInput.particleCollectorShape = Math.max(0, Math.min(collector.shape, 2));
+  if (Number.isFinite(collector.motionThreshold)) cpuInput.particleCollectorThreshold = Math.max(0, Math.min(collector.motionThreshold, 100));
+  for (const [target, source] of [
+    [cpuInput.particleEmitterVelocity, emitter.velocity],
+    [cpuInput.particleEmitterNoise, emitter.noise],
+    [cpuInput.particleEmitterPosition, emitter.transform?.position],
+    [cpuInput.particleEmitterRotation, emitter.transform?.rotation],
+    [cpuInput.particleEmitterScale, emitter.transform?.scale],
+    [cpuInput.particleEmitterMousePosition, emitter.mouse?.position],
+    [cpuInput.particleEmitterMouseRotation, emitter.mouse?.rotation],
+    [cpuInput.particleEmitterMouseScale, emitter.mouse?.scale],
+    [cpuInput.particleCollectorPosition, collector.transform?.position],
+    [cpuInput.particleCollectorRotation, collector.transform?.rotation],
+    [cpuInput.particleCollectorScale, collector.transform?.scale],
+  ]) assignVector(target, source);
   particleSystem.requestReset();
 
   const fluid = cpu.fluid ?? {};
@@ -6181,6 +6482,8 @@ function applyConfig(
         : "legacy-absolute-scalar";
   if (typeof splat.sourceUrl === "string") cpuInput.splatSourceUrl = splat.sourceUrl;
   if (typeof splat.enabled === "boolean") cpuInput.splatEnabled = splat.enabled;
+  if (typeof splat.downloadOnLoad === "boolean") cpuInput.splatDownloadOnLoad = splat.downloadOnLoad;
+  if (typeof splat.splitCompare === "boolean") cpuInput.splatSplitCompare = splat.splitCompare;
   const requestedSplatVoxelize =
     typeof splat.voxelize === "boolean"
       ? splat.voxelize
@@ -6236,8 +6539,15 @@ function applyConfig(
     /^(https?:\/\/|\/|\.\.?\/)/.test(cpuInput.splatSourceUrl);
   const splatSourceChanged =
     cpuInput.splatSourceUrl !== previousSplatSourceUrl;
+  const splatRequiredByScene =
+    cpuInput.splatEnabled ||
+    requestedSplatVoxelize ||
+    cpuInput.splatSplitCompare;
+  const splatMayDownload =
+    cpuInput.splatDownloadOnLoad || splatRequiredByScene;
   const splatNeedsLoad =
     splatSourceLoadable &&
+    splatMayDownload &&
     (reloadSplat || splatSourceChanged || !splatSystem.count);
   const deferSplatBlitUntilLoad =
     blitOnLoadRequested &&
@@ -6285,6 +6595,7 @@ function applyConfig(
       const captureTsdfAfterLoad =
         count > 0 &&
         (requestedSplatVoxelize ||
+         cpuInput.splatSplitCompare ||
          (cpuInput.systemsPanelEnabled && !demoRunning));
       if (captureTsdfAfterLoad) {
         cpuInput.splatVoxelizeEnabled = true;
@@ -6312,8 +6623,9 @@ function applyConfig(
       refreshControls();
     });
   } else if (splatSourceLoadable) {
-    cpuInput.splatStatus =
-      splatSystem.count.toLocaleString() + " splats";
+    cpuInput.splatStatus = splatSystem.count
+      ? splatSystem.count.toLocaleString() + " splats"
+      : "deferred / enable Gaussian, Gaussian TSDF, or Split Gaussian to download";
   } else if (cpuInput.splatSourceUrl) {
     cpuInput.splatStatus = "drop " + cpuInput.splatSourceUrl + " to reload";
   } else {
@@ -6332,6 +6644,15 @@ function applyConfig(
   ];
   for (const [savedKey, inputKey] of boolVoxel) {
     if (typeof voxel[savedKey] === "boolean") cpuInput[inputKey] = voxel[savedKey];
+  }
+  if (cpuInput.splatSplitCompare) {
+    cpuInput.voxelPreviewEnabled = true;
+    cpuInput.voxelSplitCompare = false;
+    cpuInput.splatEnabled = true;
+    cpuInput.splatVoxelizeEnabled = true;
+    if (!splatNeedsLoad && splatSystem.count > 0) {
+      scheduleDefaultTsdfCapture("TSDF on Split Gaussian config");
+    }
   }
   if (Number.isFinite(voxel.cellSurfaceBand)) cpuInput.voxelCellSurfaceBand = Math.min(Math.max(voxel.cellSurfaceBand, 0), 4);
   if (Number.isFinite(voxel.traversalMode)) cpuInput.voxelTraversalMode = Math.min(Math.max(Math.round(voxel.traversalMode), 0), 2);
@@ -6426,6 +6747,7 @@ function applyConfig(
   applyUiPreferences();
   applyPanelGeometry(saved.ui?.panel);
   applyConfigDropdownState(saved.ui?.dropdowns);
+  applySavedNumericRanges(saved.ui?.numericRanges);
   applyDisplayVisibility();
   refreshSystemsPanel();
   refreshControls();
@@ -7015,6 +7337,7 @@ function refreshSystemsPanel() {
     "gaussian splats",
     systemsButton("gaussian splats", cpuInput.splatEnabled, (enabled) => {
       cpuInput.splatEnabled = enabled;
+      if (enabled) void ensureConfiguredSplatLoaded("Gaussian render");
     })
   );
   systemsRow(gaussian, "load", systemsSourceSelect());
@@ -7549,6 +7872,10 @@ function exportConfigurationBundle(prefix = "fox-configurations") {
     foxBuildVersion: FOX_BUILD_VERSION,
     configSchemaVersion: CONFIG_SCHEMA_VERSION,
     currentConfig: configSnapshot(),
+    savedConfig: (() => {
+      try { return JSON.parse(localStorage.getItem(CONFIG_STORAGE_KEY) ?? "null"); }
+      catch { return null; }
+    })(),
     library: {
       version: CONFIG_LIBRARY_VERSION,
       entries: readConfigLibrary(),
@@ -7575,40 +7902,66 @@ function exportConfigurationBundle(prefix = "fox-configurations") {
 }
 
 function importConfigurationBundle() {
-  exportConfigurationBundle("fox-before-import");
   const input = document.createElement("input");
   input.type = "file";
   input.accept = ".json,application/json";
   input.addEventListener("change", async () => {
     const file = input.files?.[0];
     if (!file) return;
+    let backup = null;
     try {
-      const bundle = JSON.parse(await file.text());
-      if (bundle?.kind !== "fox-configuration-library") {
-        throw new Error("Not a FOX configuration library");
-      }
-      recordConfigHistory("import-configurations", false);
-      if (!writeConfigLibrary(
-        Array.isArray(bundle.library?.entries) ? bundle.library.entries : []
-      )) {
-        throw new Error("Configuration library storage write failed");
-      }
-      if (!writePresetStore(
-        Array.isArray(bundle.demos?.presets) ? bundle.demos.presets : []
-      )) {
-        throw new Error("Preset storage write failed");
-      }
-      if (bundle.currentConfig) {
-        applyConfig(bundle.currentConfig, { persistCurrent: true });
-      }
+      const plan = normalizeFoxImport(JSON.parse(await file.text()), migrateConfig);
+      const options = plan.currentConfig && plan.savedConfig ? "CURRENT, SAVED, NONE"
+        : plan.currentConfig ? "CURRENT, NONE" : plan.savedConfig ? "SAVED, NONE" : "NONE";
+      const selected = plan.kind === "single-config" ? "CURRENT"
+        : window.prompt("Load from " + file.name + ": " + options +
+          " (Cancel aborts)", plan.currentConfig ? "CURRENT" : plan.savedConfig ? "SAVED" : "NONE")?.trim().toUpperCase();
+      if (selected == null) return;
+      const selectedConfig = selected === "CURRENT" ? plan.currentConfig
+        : selected === "SAVED" ? plan.savedConfig : null;
+      if (!["CURRENT", "SAVED", "NONE"].includes(selected) ||
+          (selected !== "NONE" && !selectedConfig)) throw Error("Invalid configuration selection");
+      const hasSaved = plan.libraryEntries !== null || plan.presets !== null;
+      const mode = hasSaved ? window.prompt("Saved configs and demos: MERGE retains existing; REPLACE overwrites imported collections (Cancel aborts)", "MERGE")?.trim().toUpperCase() : "MERGE";
+      if (mode == null) return;
+      if (!["MERGE", "REPLACE"].includes(mode)) throw Error("Choose MERGE or REPLACE");
+      if (!selectedConfig && !hasSaved) throw Error("No configuration selected");
+      const library = plan.libraryEntries === null ? null : mode === "REPLACE"
+        ? {entries:plan.libraryEntries, added:plan.libraryEntries.length, skipped:0}
+        : mergeFoxEntries(readConfigLibrary(), plan.libraryEntries, "library");
+      const demos = plan.presets === null ? null : mode === "REPLACE"
+        ? {entries:plan.presets, added:plan.presets.length, skipped:0}
+        : mergeFoxEntries(readPresetStore(), plan.presets, "presets");
+      // A separate download captures the prior live state and complete library.
+      exportConfigurationBundle("fox-before-import");
+      backup = [CONFIG_LIBRARY_STORAGE_KEY, PRESET_STORAGE_KEY, CONFIG_STORAGE_KEY]
+        .map(key => [key, localStorage.getItem(key)]);
+      recordConfigHistory("import:" + file.name, false);
+      if (library && !writeConfigLibrary(library.entries)) throw Error("Library storage write failed");
+      if (demos && !writePresetStore(demos.entries)) throw Error("Demo storage write failed");
+      if (selectedConfig) applyConfig(selectedConfig, {persistCurrent:true});
+      backup = null;
       renderPresetList();
       renderConfigPanelMode();
-      setConfigStatus("configurations imported");
+      const added = (library?.added ?? 0) + (demos?.added ?? 0);
+      const skipped = (library?.skipped ?? 0) + (demos?.skipped ?? 0);
+      setConfigStatus("imported " + (selectedConfig ? "configuration" : "library") +
+        " · " + added + " entries" + (skipped ? " · " + skipped + " kept" : ""));
     } catch (error) {
-      setConfigStatus("import failed");
+      if (backup) {
+        try {
+          for (const [key, value] of backup) {
+            if (value === null) localStorage.removeItem(key);
+            else localStorage.setItem(key, value);
+          }
+        } catch (restoreError) {
+          console.error("Import rollback failed; restore fox-before-import backup", restoreError);
+        }
+      }
+      setConfigStatus("import failed: " + error.message);
       console.error("Fox configuration import failed", error);
     }
-  }, { once: true });
+  }, {once:true});
   input.click();
 }
 
@@ -7755,7 +8108,7 @@ function renderConfigPanelMode() {
   if (configurationMode) {
     controlsTitleText.textContent =
       "FOX CONFIGURATION \u00b7 v" + FOX_BUILD_VERSION;
-    configActions.append(saveConfigButton, loadConfigButton, configStatus);
+    configActions.append(saveConfigButton, loadConfigButton, configModeButton("IMPORT FILE", importConfigurationBundle), configStatus);
     configFooter.append(undoConfigButton, redoConfigButton);
     return;
   }
@@ -7796,7 +8149,7 @@ function renderConfigPanelMode() {
     );
     configFooter.append(
       configModeButton("EDIT", () => setConfigPanelMode("edit")),
-      configModeButton("IMPORT", importConfigurationBundle)
+      configModeButton("IMPORT FILE", importConfigurationBundle)
     );
   } else {
     configActions.append(
@@ -8121,6 +8474,46 @@ const travel = {
   hasTarget: false,
 };
 
+async function initializePublishedConfigurations() {
+  const bundleMarkerKey = "fox.published.bundle";
+  const bundleVersion = "2026-10-20T23:32:36.804Z";
+  try {
+    if (localStorage.getItem(bundleMarkerKey) === bundleVersion) return;
+    const response = await fetch("./fox-configurations.json?v=20261020-194", {
+      cache: "no-store",
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!response.ok) throw new Error("Published FOX config bundle HTTP " + response.status);
+    const bundle = await response.json();
+    const plan = normalizeFoxImport(bundle, migrateConfig);
+    const cedar = plan.libraryEntries?.find((entry) =>
+      entry.kind === "full" && entry.name === "Cedar Mill Creek Falls"
+    );
+    if (!cedar?.config) throw new Error("Cedar Mill Creek Falls scene missing from bundle");
+
+    const libraryResult = mergeFoxEntries(
+      readConfigLibrary(), plan.libraryEntries, "library"
+    );
+    const demoResult = mergeFoxEntries(
+      readPresetStore(), plan.presets ?? [], "presets"
+    );
+    if (!writeConfigLibrary(libraryResult.entries)) {
+      throw new Error("Could not store published FOX configuration library");
+    }
+    if (!writePresetStore(demoResult.entries)) {
+      throw new Error("Could not store published FOX demo presets");
+    }
+    // Public default is Cedar, but never replace the visitor's own saved scene.
+    if (!localStorage.getItem(CONFIG_STORAGE_KEY) &&
+        !writeLocalStorageJson(CONFIG_STORAGE_KEY, cedar.config, "default scene")) {
+      throw new Error("Could not store Cedar default scene");
+    }
+    localStorage.setItem(bundleMarkerKey, bundleVersion);
+  } catch (error) {
+    console.warn("Published FOX scene library unavailable; retaining existing settings", error);
+  }
+}
+
 let encodingRestartSnapshot = null;
 try {
   encodingRestartSnapshot = sessionStorage.getItem("fox.encodingRestart");
@@ -8129,7 +8522,7 @@ try {
 if (encodingRestartSnapshot) {
   try { applyConfig(JSON.parse(encodingRestartSnapshot)); }
   catch (error) { console.warn("Encoding restart configuration failed", error); loadConfig({ silent: true }); }
-} else { loadConfig({ silent: true }); }
+} else { await initializePublishedConfigurations(); loadConfig({ silent: true }); }
 if (cpuInput.demoModeOnReload) {
   cpuInput.demoModeEnabled = true;
 }
@@ -9567,12 +9960,12 @@ function currentVoxelMode() {
   ) {
     return 0;
   }
-  return cpuInput.voxelSplitCompare ? 2 : 1;
+  return (cpuInput.voxelSplitCompare || cpuInput.splatSplitCompare) ? 2 : 1;
 }
 
 function writeCurrentVoxelConfig() {
-  const xyzOnly = xyzMerged &&
-    !cpuInput.fieldVoxelizeEnabled;
+  const xyzOnly = cpuInput.splatSplitCompare ||
+    (xyzMerged && !cpuInput.fieldVoxelizeEnabled);
   // Camera TSDF and analytic SDF share exactly one refinement policy.
   // TSDF source resolution is independent; adaptive detail is controlled only by
   // the common adaptive-subdivision controls below.
@@ -9639,6 +10032,9 @@ function frame(now) {
     animationFrameId = 0;
     return;
   }
+  if (sceneXYZClearPending && xyzOccupancy.clear()) {
+    sceneXYZClearPending = false;
+  }
   const dt = Math.min((now - lastTime) * 0.001, 0.05);
   lastTime = now;
 
@@ -9664,7 +10060,8 @@ function frame(now) {
   state.time = now * 0.001;
   state.resolution[0] = renderWidth;
   state.resolution[1] = renderHeight;
-  state.sourceControl[0] = cpuInput.fieldRenderEnabled ? 1 : 0;
+  state.sourceControl[0] =
+    cpuInput.fieldRenderEnabled ? 1 : 0;
   state.sourceControl[1] = cpuInput.fieldVoxelizeEnabled ? 1 : 0;
   // Distinguish an explicitly selected Gaussian source from a published XYZ
   // source: the latter keeps the shared source flag on independently.
@@ -9788,9 +10185,20 @@ function frame(now) {
     fluidUseA: fluidSystem.finalFluidA,
     implicitCollision: cpuInput.particleImplicitCollision,
     voxelCollision: cpuInput.particleVoxelCollision,
-    rain: cpuInput.particleRainEnabled,
-    rainMinimumHeight: cpuInput.particleRainMinimumHeight,
-    rainStartingHeight: cpuInput.particleRainStartingHeight,
+    emission: {
+      emit: cpuInput.particleEmit, collect: cpuInput.particleCollect,
+      emitter: {
+        rate: cpuInput.particleEmitterRate, velocity: cpuInput.particleEmitterVelocity,
+        noise: cpuInput.particleEmitterNoise, shape: cpuInput.particleEmitterShape,
+        transform: { position: cpuInput.particleEmitterPosition, rotation: cpuInput.particleEmitterRotation, scale: cpuInput.particleEmitterScale },
+        mouse: { position: cpuInput.particleEmitterMousePosition, rotation: cpuInput.particleEmitterMouseRotation, scale: cpuInput.particleEmitterMouseScale },
+      },
+      collector: {
+        method: cpuInput.particleCollectorMethod, motionThreshold: cpuInput.particleCollectorThreshold,
+        shape: cpuInput.particleCollectorShape,
+        transform: { position: cpuInput.particleCollectorPosition, rotation: cpuInput.particleCollectorRotation, scale: cpuInput.particleCollectorScale },
+      },
+    },
     mouseInjection: cpuInput.particleMouseInjectionEnabled,
     mouseDown: fluidPointer.down,
     capsuleRadius: cpuInput.particleMouseCapsuleRadius,
@@ -9862,7 +10270,7 @@ function frame(now) {
 
 
   if (splatSystem.count > 0) {
-    const systemsBlend = systemsSplatVoxelBlendActive();
+    const systemsBlend = systemsSplatVoxelBlendActive() && !cpuInput.splatSplitCompare;
     const encodingSpan = Math.max(
       voxelSystem.volumeMax[0] - voxelSystem.volumeMin[0],
       voxelSystem.volumeMax[1] - voxelSystem.volumeMin[1],
@@ -9882,6 +10290,7 @@ function frame(now) {
       renderScale: cpuInput.splatRenderScale,
       sortHz: cpuInput.splatSortHz,
       nearFadeDistance: cpuInput.splatNearFadeDistance,
+      splitCompare: cpuInput.splatSplitCompare,
       depthBias: systemsBlend ? encodingSpan * 0.001 : 0,
       voxelIsoAlpha: cpuInput.splatVoxelIsoAlpha,
       xyzCaptureThreshold: cpuInput.xyzSurfaceAlphaThreshold,
@@ -9911,7 +10320,8 @@ function frame(now) {
 
   packEffectiveConfig();
   device.queue.writeBuffer(configBuffer, 0, packedConfig);
-  sceneGuides.update(cpuInput, voxelSystem.volumeMin, voxelSystem.volumeMax);
+  sceneGuides.update(cpuInput, voxelSystem.volumeMin, voxelSystem.volumeMax,
+    state.cameraPosition, particleInjectionDirection);
   // Only the source-dependent prefix participates: camera and frame timing do not.
   const obstacleSourceKey = JSON.stringify([state.implicitMap, state.fractalIterations, state.fractalRotationScale, state.fractalTranslationScale, state.fractalBIterations, state.fractalBRotationA, state.fractalBRotationB, state.fractalBRotationC, state.fractalBTranslationScale, state.asteroidIterations, state.asteroidRotationScale, state.asteroidPositionScale, state.asteroidFoldWeight, state.asteroidField, state.sceneTranslationScale, state.sceneRotation, state.field]);
   if (obstacleSourceKey !== lastObstacleSourceKey || [...state.fractalRotationVelocity, ...state.sceneRotationVelocity].some(v => v !== 0)) {

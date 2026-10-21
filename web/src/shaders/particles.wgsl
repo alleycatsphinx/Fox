@@ -285,7 +285,8 @@ fn particleDensity(index: u32) -> f32 {
       ];
     if (
       neighbor != PARTICLE_EMPTY &&
-      neighbor < particleConfig.control.x
+      neighbor < particleConfig.control.x &&
+      particleStates[neighbor].positionRadius.w > 0.0
     ) {
       let distance = length(
         particleStates[neighbor].positionRadius.xyz - selfPosition
@@ -305,7 +306,8 @@ fn particleNeighborhoodDelta(index: u32) -> f32 {
   for (var slot = 0u; slot < PARTICLE_NEIGHBOR_SLOTS; slot = slot + 1u) {
     if (slot >= count) { break; }
     let neighbor = particleNeighbors[index * PARTICLE_NEIGHBOR_SLOTS + slot];
-    if (neighbor != PARTICLE_EMPTY && neighbor < particleConfig.control.x) {
+    if (neighbor != PARTICLE_EMPTY && neighbor < particleConfig.control.x &&
+      particleStates[neighbor].positionRadius.w > 0.0) {
       average += particleStates[neighbor].velocityLife.xyz;
       neighbors = neighbors + 1u;
     }
@@ -572,7 +574,7 @@ fn particlePointVertex(
     vec2<f32>(1.0, 1.0)
   );
 
-  if ((particleConfig.control.w & 2u) == 0u) {
+  if ((particleConfig.control.w & 2u) == 0u || particleStates[instanceIndex].positionRadius.w <= 0.0) {
     var hidden: PointOut;
     hidden.position = particleHiddenClip();
     hidden.local = vec2<f32>(0.0);
@@ -900,7 +902,9 @@ fn particleEdgeVertex(
     particleIndex >= particleConfig.control.x ||
     neighbor == PARTICLE_EMPTY ||
     neighbor >= particleConfig.control.x ||
-    neighbor <= particleIndex
+    neighbor <= particleIndex ||
+    particleStates[particleIndex].positionRadius.w <= 0.0 ||
+    particleStates[neighbor].positionRadius.w <= 0.0
   ) {
     out.position = particleHiddenClip();
     out.alpha = 0.0;

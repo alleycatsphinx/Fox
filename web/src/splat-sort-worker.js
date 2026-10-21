@@ -8,7 +8,7 @@ let candidateBins = null;
 let visibleScratch = null;
 let candidateCount = 0;
 
-const BIN_COUNT = 16384;
+const BIN_COUNT = 65536;
 const counts = new Uint32Array(BIN_COUNT);
 const offsets = new Uint32Array(BIN_COUNT);
 let recycledOrderBuffer = null;

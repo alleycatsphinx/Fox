@@ -41,6 +41,88 @@ struct ActiveCamera {
 };
 
 @group(0) @binding(8) var<uniform> activeCamera: ActiveCamera;
+@group(0) @binding(9) var<storage, read> splatShPacked: array<u32>;
+
+const SH_C0: f32 = 0.28209479177387814;
+const SH_C1: f32 = 0.4886025119029199;
+const SH_C2_0: f32 = 1.0925484305920792;
+const SH_C2_1: f32 = -1.0925484305920792;
+const SH_C2_2: f32 = 0.31539156525252005;
+const SH_C2_3: f32 = -1.0925484305920792;
+const SH_C2_4: f32 = 0.5462742152960396;
+const SH_C3_0: f32 = -0.5900435899266435;
+const SH_C3_1: f32 = 2.890611442640554;
+const SH_C3_2: f32 = -0.4570457994644658;
+const SH_C3_3: f32 = 0.3731763325901154;
+const SH_C3_4: f32 = -0.4570457994644658;
+const SH_C3_5: f32 = 1.445305721320277;
+const SH_C3_6: f32 = -0.5900435899266435;
+const SH_PACKED_U32_PER_SPLAT: u32 = 23u;
+
+fn shScalar(
+  splatIndex: u32,
+  coefficientIndex: u32,
+  channel: u32
+) -> f32 {
+  let localHalf = coefficientIndex * 3u + channel;
+  let wordIndex =
+    splatIndex * SH_PACKED_U32_PER_SPLAT + localHalf / 2u;
+  let pair = unpack2x16float(splatShPacked[wordIndex]);
+  return select(pair.x, pair.y, (localHalf & 1u) != 0u);
+}
+
+fn shVector(splatIndex: u32, coefficientIndex: u32) -> vec3<f32> {
+  return vec3<f32>(
+    shScalar(splatIndex, coefficientIndex, 0u),
+    shScalar(splatIndex, coefficientIndex, 1u),
+    shScalar(splatIndex, coefficientIndex, 2u)
+  );
+}
+
+fn sphericalHarmonicColor(
+  splatIndex: u32,
+  dc: vec3<f32>,
+  direction: vec3<f32>,
+  degree: u32
+) -> vec3<f32> {
+  let x = direction.x;
+  let y = direction.y;
+  let z = direction.z;
+  let xx = x * x;
+  let yy = y * y;
+  let zz = z * z;
+  var result = vec3<f32>(0.5) + SH_C0 * dc;
+
+  if (degree >= 1u) {
+    result +=
+      (-SH_C1 * y) * shVector(splatIndex, 0u) +
+      ( SH_C1 * z) * shVector(splatIndex, 1u) +
+      (-SH_C1 * x) * shVector(splatIndex, 2u);
+  }
+
+  if (degree >= 2u) {
+    result +=
+      (SH_C2_0 * x * y) * shVector(splatIndex, 3u) +
+      (SH_C2_1 * y * z) * shVector(splatIndex, 4u) +
+      (SH_C2_2 * (2.0 * zz - xx - yy)) * shVector(splatIndex, 5u) +
+      (SH_C2_3 * x * z) * shVector(splatIndex, 6u) +
+      (SH_C2_4 * (xx - yy)) * shVector(splatIndex, 7u);
+  }
+
+  if (degree >= 3u) {
+    result +=
+      (SH_C3_0 * y * (3.0 * xx - yy)) * shVector(splatIndex, 8u) +
+      (SH_C3_1 * x * y * z) * shVector(splatIndex, 9u) +
+      (SH_C3_2 * y * (4.0 * zz - xx - yy)) * shVector(splatIndex, 10u) +
+      (SH_C3_3 * z * (2.0 * zz - 3.0 * xx - 3.0 * yy)) *
+        shVector(splatIndex, 11u) +
+      (SH_C3_4 * x * (4.0 * zz - xx - yy)) * shVector(splatIndex, 12u) +
+      (SH_C3_5 * z * (xx - yy)) * shVector(splatIndex, 13u) +
+      (SH_C3_6 * x * (xx - 3.0 * yy)) * shVector(splatIndex, 14u);
+  }
+
+  return max(result, vec3<f32>(0.0));
+}
 
 fn rotateEuler(p: vec3<f32>, r: vec3<f32>) -> vec3<f32> {
   let cx = cos(r.x); let sx = sin(r.x);
@@ -317,10 +399,29 @@ fn projectMain(@builtin(global_invocation_id) id: vec3<u32>) {
     return;
   }
 
+  let viewVectorSource =
+    inverseRotateEuler(
+      center - activeCamera.positionClearance.xyz,
+      splatUniforms.rotation.xyz
+    ) / splatUniforms.modelScale.xyz;
+  let viewDirectionSource =
+    viewVectorSource / max(length(viewVectorSource), 1e-8);
+  let shDegree = u32(clamp(round(splatUniforms.cameraRight.w), 0.0, 3.0));
+  let projectedColor = select(
+    s.color.rgb,
+    sphericalHarmonicColor(
+      splatIndex,
+      s.color.rgb,
+      viewDirectionSource,
+      shDegree
+    ),
+    s.color.w > 0.5
+  );
+
   projectedWrite[id.x] = ProjectedSplat(
     vec4<f32>(centerPixel, viewCenter.z, supportRadius),
     vec4<f32>(basis0, basis1),
-    vec4<f32>(s.color.rgb, peakAlpha),
+    vec4<f32>(projectedColor, peakAlpha),
     vec4<f32>(depthCoefficients, bitcast<f32>(splatIndex), 0.0)
   );
 }
@@ -542,6 +643,12 @@ fn compositedSplatPosition(in: VertexOut) -> vec4<f32> {
 
 @fragment
 fn fragmentMain(in: VertexOut) -> @location(0) vec4<f32> {
+  if (
+    splatUniforms.boundsMin.w > 0.5 &&
+    in.position.x >= splatUniforms.resolutionFovOpacity.x * 0.5
+  ) {
+    discard;
+  }
   return visibleSplatColor(in);
 }
 

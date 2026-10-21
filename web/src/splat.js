@@ -1,4 +1,4 @@
-import { GAUSSIAN_ENCODING_DIM } from "./encoding.js?v=20261018-184";
+import { GAUSSIAN_ENCODING_DIM } from "./encoding.js?v=20261020-194";
 const SPLAT_RECORD_BYTES = 32;
 const GPU_RECORD_FLOATS = 16;
 const GPU_RECORD_BYTES = GPU_RECORD_FLOATS * 4;
@@ -16,6 +16,54 @@ function normalizeQuaternion(q) {
 }
 
 const SH_C0 = 0.28209479177387814;
+const SH_REST_FLOATS = 45;
+const SH_PACKED_U32_PER_SPLAT = 23;
+
+const float32Scratch = new Float32Array(1);
+const uint32Scratch = new Uint32Array(float32Scratch.buffer);
+function float32ToFloat16Bits(value) {
+  float32Scratch[0] = value;
+  const bits = uint32Scratch[0];
+  const sign = (bits >>> 16) & 0x8000;
+  let exponent = (bits >>> 23) & 0xff;
+  let mantissa = bits & 0x7fffff;
+
+  if (exponent === 0xff) {
+    return sign | (mantissa ? 0x7e00 : 0x7c00);
+  }
+
+  exponent = exponent - 127 + 15;
+  if (exponent >= 0x1f) return sign | 0x7c00;
+  if (exponent <= 0) {
+    if (exponent < -10) return sign;
+    mantissa = (mantissa | 0x800000) >>> (1 - exponent);
+    if (mantissa & 0x1000) mantissa += 0x2000;
+    return sign | (mantissa >>> 13);
+  }
+
+  if (mantissa & 0x1000) {
+    mantissa += 0x2000;
+    if (mantissa & 0x800000) {
+      mantissa = 0;
+      exponent += 1;
+      if (exponent >= 0x1f) return sign | 0x7c00;
+    }
+  }
+  return sign | (exponent << 10) | (mantissa >>> 13);
+}
+
+function writePackedShHalf(target, splatIndex, coefficientIndex, channel, value) {
+  const localHalf = coefficientIndex * 3 + channel;
+  const wordIndex =
+    splatIndex * SH_PACKED_U32_PER_SPLAT + (localHalf >>> 1);
+  const half = float32ToFloat16Bits(value);
+  if (localHalf & 1) {
+    target[wordIndex] =
+      (target[wordIndex] & 0x0000ffff) | ((half << 16) >>> 0);
+  } else {
+    target[wordIndex] = (target[wordIndex] & 0xffff0000) | half;
+  }
+}
 
 function clamp01(v) {
   return Math.min(Math.max(v, 0), 1);
@@ -240,6 +288,13 @@ function parsePlyBuffer(buffer, options = {}) {
             minValues = lumaBounds.rotation_min;
             maxValues = lumaBounds.rotation_max;
             axis = Number(match[1]);
+          } else {
+            match = /^f_rest_(\d+)$/.exec(name);
+            if (match) {
+              minValues = lumaBounds.f_rest_min;
+              maxValues = lumaBounds.f_rest_max;
+              axis = Number(match[1]);
+            }
           }
         }
       }
@@ -281,6 +336,38 @@ function parsePlyBuffer(buffer, options = {}) {
   };
   const hasDc = ["f_dc_0", "f_dc_1", "f_dc_2"].every((name) => byName.has(name));
   const hasRgb = ["red", "green", "blue"].every((name) => byName.has(name));
+
+  let restCount = 0;
+  while (byName.has("f_rest_" + restCount) && restCount < SH_REST_FLOATS) {
+    restCount++;
+  }
+  let shDegree =
+    restCount >= 45 ? 3 :
+    restCount >= 24 ? 2 :
+    restCount >= 9 ? 1 : 0;
+  let shCoefficientCount =
+    shDegree === 3 ? 15 :
+    shDegree === 2 ? 8 :
+    shDegree === 1 ? 3 : 0;
+
+  if (shDegree > 0) {
+    const requiredRest = shCoefficientCount * 3;
+    for (let index = 0; index < requiredRest; index++) {
+      const name = "f_rest_" + index;
+      const property = byName.get(name);
+      const integerEncoded =
+        property &&
+        ["ushort", "uint16", "uchar", "uint8"].includes(property.type);
+      if (!property || (integerEncoded && !lumaQuantization(name, property))) {
+        shDegree = 0;
+        shCoefficientCount = 0;
+        break;
+      }
+    }
+  }
+  const shData = shDegree > 0
+    ? new Uint32Array(vertexCount * SH_PACKED_U32_PER_SPLAT)
+    : null;
   const colorValue = (base, name) => {
     const property = byName.get(name);
     if (!property) return 1;
@@ -309,19 +396,36 @@ function parsePlyBuffer(buffer, options = {}) {
     out[target + 7] = 0;
 
     if (hasDc) {
-      out[target + 8] = clamp01(0.5 + SH_C0 * value(source, "f_dc_0"));
-      out[target + 9] = clamp01(0.5 + SH_C0 * value(source, "f_dc_1"));
-      out[target + 10] = clamp01(0.5 + SH_C0 * value(source, "f_dc_2"));
+      out[target + 8] = value(source, "f_dc_0");
+      out[target + 9] = value(source, "f_dc_1");
+      out[target + 10] = value(source, "f_dc_2");
+      out[target + 11] = 1;
     } else if (hasRgb) {
       out[target + 8] = colorValue(source, "red");
       out[target + 9] = colorValue(source, "green");
       out[target + 10] = colorValue(source, "blue");
+      out[target + 11] = 0;
     } else {
       out[target + 8] = 1;
       out[target + 9] = 1;
       out[target + 10] = 1;
+      out[target + 11] = 0;
     }
-    out[target + 11] = 1;
+
+    if (shData) {
+      for (let coefficient = 0; coefficient < shCoefficientCount; coefficient++) {
+        for (let channel = 0; channel < 3; channel++) {
+          const sourceIndex = channel * shCoefficientCount + coefficient;
+          writePackedShHalf(
+            shData,
+            i,
+            coefficient,
+            channel,
+            value(source, "f_rest_" + sourceIndex)
+          );
+        }
+      }
+    }
 
     // Graphdeco/Luma PLY convention is rot_0=w, rot_1=x, rot_2=y, rot_3=z.
     const q = normalizeQuaternion([
@@ -336,7 +440,13 @@ function parsePlyBuffer(buffer, options = {}) {
     out[target + 15] = q[3];
   }
 
-  return { count: vertexCount, data: out, format: "ply" };
+  return {
+    count: vertexCount,
+    data: out,
+    shData,
+    shDegree,
+    format: "ply",
+  };
 }
 
 function computeCenterBounds(parsed) {
@@ -609,7 +719,8 @@ function parseSplatBuffer(buffer) {
     out[target + 8] = view.getUint8(source + 24) / 255;
     out[target + 9] = view.getUint8(source + 25) / 255;
     out[target + 10] = view.getUint8(source + 26) / 255;
-    out[target + 11] = 1;
+    // .splat stores evaluated RGB rather than SH DC coefficients.
+    out[target + 11] = 0;
 
     const w = (view.getUint8(source + 28) - 128) / 128;
     const x = (view.getUint8(source + 29) - 128) / 128;
@@ -621,7 +732,7 @@ function parseSplatBuffer(buffer) {
     out[target + 14] = q[2];
     out[target + 15] = q[3];
   }
-  return { count, data: out };
+  return { count, data: out, shData: null, shDegree: 0 };
 }
 
 export async function createGaussianSplatSystem(
@@ -655,8 +766,9 @@ export async function createGaussianSplatSystem(
       }
     }
     if (activeLoadReader) {
-      try { void activeLoadReader.cancel(superseded); }
-      catch {}
+      try {
+        void activeLoadReader.cancel("Superseded Gaussian load").catch(() => {});
+      } catch {}
       activeLoadReader = null;
     }
     const controller = new AbortController();
@@ -727,11 +839,11 @@ export async function createGaussianSplatSystem(
   }
 
   const [shaderCode, compositeCode] = await Promise.all([
-    fetch("./src/shaders/splat.wgsl?v=20261018-184", { cache: "no-store" }).then((response) => {
+    fetch("./src/shaders/splat.wgsl?v=20261020-194", { cache: "no-store" }).then((response) => {
       if (!response.ok) throw new Error("splat.wgsl: " + response.status);
       return response.text();
     }),
-    fetch("./src/shaders/splat-composite.wgsl?v=20261018-184").then((response) => {
+    fetch("./src/shaders/splat-composite.wgsl?v=20261020-194").then((response) => {
       if (!response.ok) throw new Error("splat-composite.wgsl: " + response.status);
       return response.text();
     }),
@@ -771,6 +883,12 @@ export async function createGaussianSplatSystem(
     size: GPU_RECORD_BYTES,
     usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
   });
+  let shBuffer = device.createBuffer({
+    label: "Splat / Empty SH",
+    size: 4,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+  });
+  let shDegree = 0;
   let orderBuffer = device.createBuffer({
     label: "Splat / Empty Order",
     size: 4,
@@ -785,7 +903,7 @@ export async function createGaussianSplatSystem(
   });
 
   const sortWorker = new Worker(
-    "./src/splat-sort-worker.js?v=20261018-184",
+    "./src/splat-sort-worker.js?v=20261020-194",
     { name: "Fox Splat Depth Sort" }
   );
   let sortGeneration = 0;
@@ -832,7 +950,7 @@ export async function createGaussianSplatSystem(
       module,
       entryPoint: "fragmentMain",
       targets: [{
-        format: "rgba8unorm",
+        format: "rgba16float",
         blend: {
           color: {
             srcFactor: "src-alpha",
@@ -1025,6 +1143,7 @@ export async function createGaussianSplatSystem(
         { binding: 3, resource: { buffer: orderBuffer } },
         { binding: 6, resource: { buffer: projectedBuffer } },
         { binding: 8, resource: { buffer: activeCameraBuffer } },
+        { binding: 9, resource: { buffer: shBuffer } },
       ],
     });
     const renderEntries = fieldDepthView
@@ -1118,7 +1237,7 @@ export async function createGaussianSplatSystem(
     accumulationTexture = device.createTexture({
       label: "Splat / Sorted Render Target",
       size: [nextWidth, nextHeight],
-      format: "rgba8unorm",
+      format: "rgba16float",
       usage:
         GPUTextureUsage.RENDER_ATTACHMENT |
         GPUTextureUsage.TEXTURE_BINDING,
@@ -1183,8 +1302,20 @@ export async function createGaussianSplatSystem(
     if (parsed.data.byteLength) {
       device.queue.writeBuffer(next, 0, parsed.data);
     }
+    const nextSh = device.createBuffer({
+      label: "Splat / SH " + label,
+      size: Math.max(parsed.shData?.byteLength ?? 0, 4),
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+    if (parsed.shData?.byteLength) {
+      device.queue.writeBuffer(nextSh, 0, parsed.shData);
+    }
+
     splatBuffer.destroy();
+    shBuffer.destroy();
     splatBuffer = next;
+    shBuffer = nextSh;
+    shDegree = parsed.shDegree ?? 0;
     count = parsed.count;
 
     orderBuffer.destroy();
@@ -1290,8 +1421,8 @@ export async function createGaussianSplatSystem(
     // and is CORS-enabled on cdn-luma.com, so Fox can feed it directly into
     // the native PLY parser/render/voxel path.
     const directPly = byType.get("gs_point_cloud");
-    const fallbackPly = byType.get("gaussian_splatting_point_cloud.ply");
-    const resolved = directPly ?? fallbackPly;
+    const fullPly = byType.get("gaussian_splatting_point_cloud.ply");
+    const resolved = fullPly ?? directPly;
     if (!resolved) {
       throw new Error(
         "Luma capture has no directly loadable Gaussian PLY artifact"
@@ -1301,30 +1432,38 @@ export async function createGaussianSplatSystem(
     const metaUrl = byType.get("gs_point_cloud_meta");
     if (directPly) {
       if (!metaUrl) {
-        throw new Error(
-          "Luma quantized Gaussian PLY is missing gs_point_cloud_meta"
-        );
+        if (!fullPly) {
+          throw new Error(
+            "Luma quantized Gaussian PLY is missing gs_point_cloud_meta"
+          );
+        }
+      } else {
+        let metaResponse = null;
+        try {
+          metaResponse = await fetch(metaUrl, { mode: "cors", signal });
+        } catch (error) {
+          if (error?.name === "AbortError") throw error;
+          if (!fullPly) {
+            throw new Error(
+              "could not fetch Luma Gaussian metadata: " +
+              (error?.message ?? String(error))
+            );
+          }
+        }
+        if (metaResponse?.ok) {
+          lumaMeta = await metaResponse.json();
+        } else if (metaResponse && !fullPly) {
+          throw new Error(
+            "Luma Gaussian metadata " + metaResponse.status + ": " + uuid
+          );
+        }
       }
-      let metaResponse;
-      try {
-        metaResponse = await fetch(metaUrl, { mode: "cors", signal });
-      } catch (error) {
-        if (error?.name === "AbortError") throw error;
-        throw new Error(
-          "could not fetch Luma Gaussian metadata: " +
-          (error?.message ?? String(error))
-        );
-      }
-      if (!metaResponse.ok) {
-        throw new Error(
-          "Luma Gaussian metadata " + metaResponse.status + ": " + uuid
-        );
-      }
-      lumaMeta = await metaResponse.json();
     }
 
     return {
       url: resolved,
+      fallbackUrl:
+        fullPly && directPly && lumaMeta ? directPly : null,
       label: "Luma " + uuid,
       captureUuid: uuid,
       lumaMeta,
@@ -1362,19 +1501,39 @@ export async function createGaussianSplatSystem(
 
     try {
       const luma = await resolveLumaCaptureUrl(trimmed, signal);
-      const fetchUrl = luma?.url ?? trimmed;
+      let fetchUrl = luma?.url ?? trimmed;
 
-      let response;
+      let response = null;
+      let primaryError = null;
       try {
         response = await fetch(fetchUrl, { mode: "cors", signal });
       } catch (error) {
         if (error?.name === "AbortError") throw error;
+        primaryError = error;
+      }
+
+      if (
+        (!response?.ok || primaryError) &&
+        luma?.fallbackUrl &&
+        fetchUrl !== luma.fallbackUrl
+      ) {
+        fetchUrl = luma.fallbackUrl;
+        primaryError = null;
+        try {
+          response = await fetch(fetchUrl, { mode: "cors", signal });
+        } catch (error) {
+          if (error?.name === "AbortError") throw error;
+          primaryError = error;
+        }
+      }
+
+      if (primaryError) {
         throw new Error(
           "could not fetch remote splat (network/CORS): " +
-          (error?.message ?? String(error))
+          (primaryError?.message ?? String(primaryError))
         );
       }
-      if (!response.ok) {
+      if (!response?.ok) {
         throw new Error("splat source " + response.status + ": " + fetchUrl);
       }
 
@@ -1711,8 +1870,9 @@ export async function createGaussianSplatSystem(
     depthOcclusion = true,
     cullToEncoding = true,
     renderScale = 0.6,
-    sortHz = 30,
+    sortHz = 120,
     nearFadeDistance = 0.05,
+    splitCompare = false,
     depthBias = 0,
     voxelIsoAlpha = 0.2,
     xyzCaptureThreshold = 0.15,
@@ -1749,7 +1909,7 @@ export async function createGaussianSplatSystem(
       cameraPosition[2],
       diagnosticPosition ? 1 : 0,
     ], 4);
-    data.set([cameraRight[0], cameraRight[1], cameraRight[2], 0], 8);
+    data.set([cameraRight[0], cameraRight[1], cameraRight[2], shDegree], 8);
     data.set([cameraUp[0], cameraUp[1], cameraUp[2], 0], 12);
     data.set([cameraForward[0], cameraForward[1], cameraForward[2], 0], 16);
     data.set([
@@ -1765,7 +1925,9 @@ export async function createGaussianSplatSystem(
       safeScale[2],
       cullToEncoding ? 1 : 0,
     ], 28);
-    data.set([boundsMin[0], boundsMin[1], boundsMin[2], 0], 32);
+    data.set([
+      boundsMin[0], boundsMin[1], boundsMin[2], splitCompare ? 1 : 0,
+    ], 32);
     data.set([
       boundsMax[0], boundsMax[1], boundsMax[2],
       Math.min(Math.max(xyzCaptureThreshold, 1 / 255), 1),

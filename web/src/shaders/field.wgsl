@@ -5858,7 +5858,8 @@ fn particleSurfaceGraphEqualization(
     if (
       neighbor == PARTICLE_EMPTY ||
       neighbor == index ||
-      neighbor >= particleConfig.control.x
+      neighbor >= particleConfig.control.x ||
+      particleStates[neighbor].positionRadius.w <= 0.0
     ) {
       continue;
     }
@@ -6146,7 +6147,7 @@ fn particleResetMain(@builtin(global_invocation_id) id: vec3<u32>) {
   }
 
   particleStates[index] = ParticleState(
-    vec4<f32>(position, particleConfig.shapeTime.x),
+    vec4<f32>(position, select(particleConfig.shapeTime.x, -particleConfig.shapeTime.x, (particleConfig.control.w & 1u) != 0u)),
     vec4<f32>(velocity, 1.0)
   );
   let intrinsicIdentity = particleAgentIdentity(position);
@@ -6172,6 +6173,7 @@ fn particleRenderResetMain(@builtin(global_invocation_id) id: vec3<u32>) {
 fn particleRenderSmoothMain(@builtin(global_invocation_id) id: vec3<u32>) {
   let index = id.x;
   if (index >= particleConfig.control.x) { return; }
+  if (particleStates[index].positionRadius.w <= 0.0) { return; }
   let state = particleStates[index];
   let current = state.positionRadius.xyz;
   let previous = particleRenderPositions[index];
@@ -6199,6 +6201,7 @@ fn particleRenderSmoothMain(@builtin(global_invocation_id) id: vec3<u32>) {
 fn particleShadowMain(@builtin(global_invocation_id) id: vec3<u32>) {
   let index = id.x;
   if (index >= particleConfig.control.x) { return; }
+  if (particleStates[index].positionRadius.w <= 0.0) { return; }
   if ((particleConfig.control.w & 32u) == 0u) {
     particleShadowVisibility[index] = 1.0;
     return;
@@ -6385,6 +6388,7 @@ fn particleApplyCapsuleImpulse(
 fn particleTopologyMain(@builtin(global_invocation_id) id: vec3<u32>) {
   let index = id.x;
   if (index >= particleConfig.control.x) { return; }
+  if (particleStates[index].positionRadius.w <= 0.0) { return; }
 
   let point = particleRenderPositions[index].xyz;
   let requested = max(
@@ -6401,7 +6405,8 @@ fn particleTopologyMain(@builtin(global_invocation_id) id: vec3<u32>) {
     if (
       neighbor == PARTICLE_EMPTY ||
       neighbor == index ||
-      neighbor >= particleConfig.control.x
+      neighbor >= particleConfig.control.x ||
+      particleStates[neighbor].positionRadius.w <= 0.0
     ) { continue; }
     let delta = particleRenderPositions[neighbor].xyz - point;
     let distance2 = dot(delta, delta);
@@ -6426,6 +6431,7 @@ fn particleTopologyMain(@builtin(global_invocation_id) id: vec3<u32>) {
 fn particleAgentInjectMain(@builtin(global_invocation_id) id: vec3<u32>) {
   let index = id.x;
   if (index >= particleConfig.control.x) { return; }
+  if (particleStates[index].positionRadius.w <= 0.0) { return; }
   if (particleConfig.agentInjection.w <= 0.0) { return; }
 
   let position = particleStates[index].positionRadius.xyz;
@@ -6460,6 +6466,7 @@ fn particleAgentInjectMain(@builtin(global_invocation_id) id: vec3<u32>) {
 fn particleAgentCommunicateMain(@builtin(global_invocation_id) id: vec3<u32>) {
   let index = id.x;
   if (index >= particleConfig.control.x) { return; }
+  if (particleStates[index].positionRadius.w <= 0.0) { return; }
 
   let current = particleAgentState[index];
   let intrinsic = particleIntrinsicIdentity[index].rgb;
@@ -6478,7 +6485,8 @@ fn particleAgentCommunicateMain(@builtin(global_invocation_id) id: vec3<u32>) {
     if (
       neighbor == PARTICLE_EMPTY ||
       neighbor == index ||
-      neighbor >= particleConfig.control.x
+      neighbor >= particleConfig.control.x ||
+      particleStates[neighbor].positionRadius.w <= 0.0
     ) { continue; }
     let neighborDelta =
       particleAgentState[neighbor].rgb -
@@ -6551,6 +6559,7 @@ fn particleAgentCommunicateMain(@builtin(global_invocation_id) id: vec3<u32>) {
 fn particleLightTransportMain(@builtin(global_invocation_id) id: vec3<u32>) {
   let index = id.x;
   if (index >= particleConfig.control.x) { return; }
+  if (particleStates[index].positionRadius.w <= 0.0) { return; }
 
   let current = particleAgentState[index];
   let position = particleStates[index].positionRadius.xyz;
@@ -6568,7 +6577,8 @@ fn particleLightTransportMain(@builtin(global_invocation_id) id: vec3<u32>) {
     if (
       neighbor == PARTICLE_EMPTY ||
       neighbor == index ||
-      neighbor >= particleConfig.control.x
+      neighbor >= particleConfig.control.x ||
+      particleStates[neighbor].positionRadius.w <= 0.0
     ) { continue; }
     averageLight = averageLight + particleAgentState[neighbor].w;
     found = found + 1u;
@@ -6630,6 +6640,7 @@ fn particleLightTransportMain(@builtin(global_invocation_id) id: vec3<u32>) {
 fn particleAgentCommitMain(@builtin(global_invocation_id) id: vec3<u32>) {
   let index = id.x;
   if (index >= particleConfig.control.x) { return; }
+  if (particleStates[index].positionRadius.w <= 0.0) { return; }
   particleAgentState[index] = particleAgentScratch[index];
 }
 
@@ -6637,6 +6648,7 @@ fn particleAgentCommitMain(@builtin(global_invocation_id) id: vec3<u32>) {
 fn particleGraphDynamicsMain(@builtin(global_invocation_id) id: vec3<u32>) {
   let index = id.x;
   if (index >= particleConfig.control.x) { return; }
+  if (particleStates[index].positionRadius.w <= 0.0) { return; }
 
   let particle = particleStates[index];
   let selfPosition = particle.positionRadius.xyz;
@@ -6662,7 +6674,8 @@ fn particleGraphDynamicsMain(@builtin(global_invocation_id) id: vec3<u32>) {
     if (
       neighbor == PARTICLE_EMPTY ||
       neighbor == index ||
-      neighbor >= particleConfig.control.x
+      neighbor >= particleConfig.control.x ||
+      particleStates[neighbor].positionRadius.w <= 0.0
     ) {
       continue;
     }
@@ -6722,6 +6735,7 @@ fn particleGraphDynamicsMain(@builtin(global_invocation_id) id: vec3<u32>) {
 fn particleSimulateMain(@builtin(global_invocation_id) id: vec3<u32>) {
   let index = id.x;
   if (index >= particleConfig.control.x) { return; }
+  if (particleStates[index].positionRadius.w <= 0.0) { return; }
 
   var state = particleStates[index];
   var position = state.positionRadius.xyz;
@@ -6843,54 +6857,6 @@ fn particleSimulateMain(@builtin(global_invocation_id) id: vec3<u32>) {
 
   let minBound = particleConfig.volumeMin.xyz + vec3<f32>(radius);
   let maxBound = particleConfig.volumeMax.xyz - vec3<f32>(radius);
-  let rainEnabled = (particleConfig.control.w & 1u) != 0u;
-  let rainMinimumY = clamp(
-    particleConfig.shapeTime.z,
-    minBound.y,
-    maxBound.y
-  );
-  let rainStartingY = clamp(
-    particleConfig.volumeMin.w,
-    rainMinimumY,
-    maxBound.y
-  );
-  let sweptBottomCrossing =
-    startPosition.y > rainMinimumY &&
-    startPosition.y + displacement.y <= rainMinimumY;
-
-  if (
-    rainEnabled &&
-    (position.y <= rainMinimumY || sweptBottomCrossing)
-  ) {
-    generation = generation + 1.0;
-    let generationIndex = u32(generation);
-    let seed = particleHash(index * 1664525u + generationIndex * 1013904223u);
-    let randomX = particleRandom01(seed + 17u);
-    let randomZ = particleRandom01(seed + 43u);
-
-    // Keep rain emission slightly inside the XZ walls. Particle radius already
-    // provides the hard collision margin; this extra inset prevents freshly
-    // re-emitted rain from immediately entering wall-resolution paths.
-    let rainSpanXZ = max(
-      maxBound.xz - minBound.xz,
-      vec2<f32>(1e-6)
-    );
-    let rainInsetXZ = rainSpanXZ * 0.04;
-    let rainMinXZ = minBound.xz + rainInsetXZ;
-    let rainMaxXZ = maxBound.xz - rainInsetXZ;
-    position = vec3<f32>(
-      mix(rainMinXZ.x, rainMaxXZ.x, randomX),
-      rainStartingY,
-      mix(rainMinXZ.y, rainMaxXZ.y, randomZ)
-    );
-
-    // Re-emission is a new particle generation: no previous motion, message,
-    // irradiance, or diagnostic neighbor graph should leak into the new drop.
-    velocity = vec3<f32>(0.0);
-    let intrinsicIdentity = particleAgentIdentity(position);
-    particleIntrinsicIdentity[index] = intrinsicIdentity;
-    particleAgentState[index] = vec4<f32>(intrinsicIdentity.rgb, 0.5);
-    } else {
     let wallBounce = clamp(particleConfig.volumeMax.w, 0.0, 1.0);
     for (var axis = 0u; axis < 3u; axis = axis + 1u) {
       // Reflect positional overshoot as well as velocity. Hard-clamping a
@@ -6923,7 +6889,6 @@ fn particleSimulateMain(@builtin(global_invocation_id) id: vec3<u32>) {
         velocity[axis] = 0.0;
       }
     }
-  }
 
   particleStates[index] = ParticleState(
     vec4<f32>(position, radius),
@@ -7090,6 +7055,13 @@ fn particleNeighborsMain(
   let localWindowStart = windowStart - sharedStart;
 
   let index = particleNext[sortedSlot];
+  if (particleStates[index].positionRadius.w <= 0.0) {
+    for (var slot = 0u; slot < PARTICLE_NEIGHBOR_SLOTS; slot++) {
+      particleNeighbors[index * PARTICLE_NEIGHBOR_SLOTS + slot] = PARTICLE_EMPTY;
+    }
+    return;
+  }
+
   let position = particleStates[index].positionRadius.xyz;
   let searchRadius = max(particleConfig.shapeTime.y, 0.0);
   let maxDistance2 = searchRadius * searchRadius;
@@ -7116,7 +7088,8 @@ fn particleNeighborsMain(
       if (
         previous != PARTICLE_EMPTY &&
         previous != index &&
-        previous < particleConfig.control.x
+        previous < particleConfig.control.x &&
+        particleStates[previous].positionRadius.w > 0.0
       ) {
         let delta = particleStates[previous].positionRadius.xyz - position;
         let distance2 = dot(delta, delta);
@@ -7137,7 +7110,7 @@ fn particleNeighborsMain(
     let candidateSlot = localWindowStart + candidateOffset;
     if (candidateSlot >= PARTICLE_NEIGHBOR_SHARED_WINDOW) { break; }
     let candidate = particleNeighborSharedIndex[candidateSlot];
-    if (candidate == PARTICLE_EMPTY || candidate == index) { continue; }
+    if (candidate == PARTICLE_EMPTY || candidate == index || particleStates[candidate].positionRadius.w <= 0.0) { continue; }
     var duplicate = false;
     for (
       var existingSlot = 0u;
@@ -7226,6 +7199,7 @@ fn particleNeighborsMain(
 fn particleNeighborRelaxMain(@builtin(global_invocation_id) id: vec3<u32>) {
   let index = id.x;
   if (index >= particleConfig.control.x) { return; }
+  if (particleStates[index].positionRadius.w <= 0.0) { return; }
 
   let requested = min(
     max(particleConfig.control.z, particleConfig.renderControl.x),
@@ -7248,7 +7222,8 @@ fn particleNeighborRelaxMain(@builtin(global_invocation_id) id: vec3<u32>) {
       if (
         candidate != PARTICLE_EMPTY &&
         candidate != index &&
-        candidate < particleConfig.control.x
+        candidate < particleConfig.control.x &&
+        particleStates[candidate].positionRadius.w > 0.0
       ) {
         let delta = particleStates[candidate].positionRadius.xyz - position;
         let distance2 = dot(delta, delta);
@@ -7272,7 +7247,8 @@ fn particleNeighborRelaxMain(@builtin(global_invocation_id) id: vec3<u32>) {
     if (
       seed == PARTICLE_EMPTY ||
       seed == index ||
-      seed >= particleConfig.control.x
+      seed >= particleConfig.control.x ||
+      particleStates[seed].positionRadius.w <= 0.0
     ) {
       continue;
     }
@@ -7288,7 +7264,8 @@ fn particleNeighborRelaxMain(@builtin(global_invocation_id) id: vec3<u32>) {
       if (
         candidate == PARTICLE_EMPTY ||
         candidate == index ||
-        candidate >= particleConfig.control.x
+        candidate >= particleConfig.control.x ||
+        particleStates[candidate].positionRadius.w <= 0.0
       ) {
         continue;
       }
@@ -7374,9 +7351,142 @@ fn particleNeighborRelaxMain(@builtin(global_invocation_id) id: vec3<u32>) {
 fn particleNeighborCommitMain(@builtin(global_invocation_id) id: vec3<u32>) {
   let index = id.x;
   if (index >= particleConfig.control.x) { return; }
+  if (particleStates[index].positionRadius.w <= 0.0) {
+    for (var slot = 0u; slot < PARTICLE_NEIGHBOR_SLOTS; slot++) {
+      particleNeighbors[index * PARTICLE_NEIGHBOR_SLOTS + slot] = PARTICLE_EMPTY;
+    }
+    return;
+  }
   let base = index * PARTICLE_NEIGHBOR_SLOTS;
   for (var slot = 0u; slot < PARTICLE_NEIGHBOR_SLOTS; slot = slot + 1u) {
     particleNeighbors[base + slot] = particleNeighborScratch[base + slot];
   }
 }
 
+
+
+// Particle emission / collection uses an allocated hidden pool; no GPU buffer
+// grows or shrinks. A negative radius means hidden. All neighbors must reject it.
+struct ParticleEmissionConfig {
+  control: vec4<u32>,            // emit budget, collector method, emitter shape, collector shape
+  settings: vec4<f32>,           // threshold, collection probability, frame seed, radius
+  emitterOrigin: vec4<f32>,
+  emitterX: vec4<f32>,           // oriented, scaled world axes
+  emitterY: vec4<f32>,
+  emitterZ: vec4<f32>,
+  emitterVelocity: vec4<f32>,    // world space
+  emitterNoiseX: vec4<f32>,      // oriented noise basis (signed magnitude)
+  emitterNoiseY: vec4<f32>,
+  emitterNoiseZ: vec4<f32>,
+  collectorOrigin: vec4<f32>,
+  collectorInvX: vec4<f32>,      // rows of world->collector local coordinates
+  collectorInvY: vec4<f32>,
+  collectorInvZ: vec4<f32>,
+};
+@group(0) @binding(67) var<uniform> particleEmissionConfig: ParticleEmissionConfig;
+@group(0) @binding(68) var<storage, read_write> particleEmissionCounter: atomic<u32>;
+
+fn particleInsideCollector(pos: vec3<f32>) -> bool {
+  let d = pos - particleEmissionConfig.collectorOrigin.xyz;
+  let p = vec3<f32>(
+    dot(d, particleEmissionConfig.collectorInvX.xyz),
+    dot(d, particleEmissionConfig.collectorInvY.xyz),
+    dot(d, particleEmissionConfig.collectorInvZ.xyz));
+  if (particleEmissionConfig.control.w == 0u) {
+    return all(abs(p) <= vec3<f32>(1.0));
+  }
+  return dot(p, p) <= 1.0;
+}
+
+@compute @workgroup_size(256)
+fn particleCollectMain(@builtin(global_invocation_id) id: vec3<u32>) {
+  let index = id.x;
+  if (index >= particleConfig.control.x || particleEmissionConfig.control.y == 0u) { return; }
+  var state = particleStates[index];
+  if (state.positionRadius.w <= 0.0) { return; }
+  if (!particleInsideCollector(state.positionRadius.xyz)) { return; }
+  let method = particleEmissionConfig.control.y;
+  if (method == 2u) {
+    if (length(state.velocityLife.xyz) >= particleEmissionConfig.settings.x) { return; }
+  } else if (method == 1u) {
+    let seed = particleHash(index ^ u32(particleEmissionConfig.settings.z));
+    if (particleRandom01(seed) >= particleEmissionConfig.settings.y) { return; }
+  } else { return; }
+  state.positionRadius.w = -abs(state.positionRadius.w);
+  particleStates[index] = state;
+  for (var slot = 0u; slot < PARTICLE_NEIGHBOR_SLOTS; slot++) {
+    particleNeighbors[index * PARTICLE_NEIGHBOR_SLOTS + slot] = PARTICLE_EMPTY;
+  }
+}
+
+@compute @workgroup_size(256)
+fn particleEmitMain(@builtin(global_invocation_id) id: vec3<u32>) {
+  let index = id.x;
+  if (index >= particleConfig.control.x || particleEmissionConfig.control.x == 0u) { return; }
+  let old = particleStates[index];
+  if (old.positionRadius.w > 0.0) { return; }
+  let selected = atomicAdd(&particleEmissionCounter, 1u);
+  if (selected >= particleEmissionConfig.control.x) { return; }
+  let seed = particleHash(index * 1664525u + u32(old.velocityLife.w + 1.0) * 1013904223u +
+                          u32(particleEmissionConfig.settings.z));
+  var random = vec3<f32>(
+    particleRandom01(seed + 11u) * 2.0 - 1.0,
+    particleRandom01(seed + 19u) * 2.0 - 1.0,
+    particleRandom01(seed + 37u) * 2.0 - 1.0);
+  if (particleEmissionConfig.control.z != 0u) {
+    // Rejection sample the sphere, never normalize cube samples (which biases
+    // density toward the surface).
+    for (var attempt = 0u; attempt < 16u; attempt++) {
+      if (dot(random,random) <= 1.0) { break; }
+      random = vec3<f32>(
+        particleRandom01(seed + 83u + attempt * 3u) * 2.0 - 1.0,
+        particleRandom01(seed + 84u + attempt * 3u) * 2.0 - 1.0,
+        particleRandom01(seed + 85u + attempt * 3u) * 2.0 - 1.0);
+    }
+    if (dot(random,random) > 1.0) { random *= inverseSqrt(dot(random,random)); }
+  }
+  let origin = particleEmissionConfig.emitterOrigin.xyz;
+  let pos = origin
+     + random.x * particleEmissionConfig.emitterX.xyz
+     + random.y * particleEmissionConfig.emitterY.xyz
+     + random.z * particleEmissionConfig.emitterZ.xyz;
+  let noise = vec3<f32>(
+    particleRandom01(seed + 41u) * 2.0 - 1.0,
+    particleRandom01(seed + 43u) * 2.0 - 1.0,
+    particleRandom01(seed + 47u) * 2.0 - 1.0);
+  let velocity = particleEmissionConfig.emitterVelocity.xyz
+    + noise.x * particleEmissionConfig.emitterNoiseX.xyz
+    + noise.y * particleEmissionConfig.emitterNoiseY.xyz
+    + noise.z * particleEmissionConfig.emitterNoiseZ.xyz;
+  particleStates[index] = ParticleState(
+    vec4<f32>(pos, particleEmissionConfig.settings.w),
+    vec4<f32>(velocity, -(abs(old.velocityLife.w) + 1.0)));
+  let identity = particleAgentIdentity(pos);
+  particleIntrinsicIdentity[index] = identity;
+  particleAgentState[index] = vec4<f32>(identity.rgb, 0.5);
+  particleGraphForce[index] = vec4<f32>(0.0);
+  particleTopologyState[index] = vec4<f32>(0.0, 1.0, 0.0, 0.0);
+  for (var slot = 0u; slot < PARTICLE_NEIGHBOR_SLOTS; slot++) {
+    particleNeighbors[index * PARTICLE_NEIGHBOR_SLOTS + slot] = PARTICLE_EMPTY;
+  }
+}
+
+@compute @workgroup_size(256)
+fn particleSeedEmissionNeighborsMain(@builtin(global_invocation_id) id: vec3<u32>) {
+  let index = id.x;
+  if (index >= particleConfig.control.x) { return; }
+  var state = particleStates[index];
+  // Negative generation is a transient marker between the emit and seed passes.
+  if (state.velocityLife.w >= 0.0) { return; }
+  let generation = -state.velocityLife.w;
+  let seed = particleHash(index * 1664525u + u32(generation) * 1013904223u +
+                          u32(particleEmissionConfig.settings.z));
+  for (var slot = 0u; slot < PARTICLE_NEIGHBOR_SLOTS; slot++) {
+    let candidate = particleHash(seed + slot * 9277u) % particleConfig.control.x;
+    particleNeighbors[index * PARTICLE_NEIGHBOR_SLOTS + slot] =
+      select(PARTICLE_EMPTY, candidate,
+             candidate != index && particleStates[candidate].positionRadius.w > 0.0);
+  }
+  state.velocityLife.w = generation;
+  particleStates[index].velocityLife.w = generation;
+}

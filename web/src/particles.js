@@ -77,6 +77,46 @@ function rayBoxInterval(origin, direction, boxMin, boxMax) {
   return [near, far];
 }
 
+// Emission volumes are orthogonal scaled frames; sampling uses the columns,
+// collection uses inverse rows. Camera-local -Z follows the actual mouse ray.
+export function emissionFrame(shape, transform, cameraPosition, mouseRay, mouse = null) {
+  const position = transform?.position ?? [0, 0, 0];
+  const angles = transform?.rotation ?? [0, 0, 0];
+  const scale = transform?.scale ?? [0.5, 0.5, 0.5];
+  const camera = shape === 2;
+  const forward = normalized3(mouseRay, [0, 0, -1]);
+  const cross = (a, b) => [
+    a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]
+  ];
+  const right = normalized3(cross(forward, Math.abs(forward[1]) > 0.98 ? [0,0,1] : [0,1,0]), [1,0,0]);
+  const up = normalized3(cross(right, forward), [0,1,0]);
+  const parent = camera ? [right, up, forward.map(v => -v)] : [[1,0,0],[0,1,0],[0,0,1]];
+  const localRotate = (v, e) => {
+    const [x,y,z] = e.map(a => Number(a) || 0);
+    const [cx,sx,cy,sy,cz,sz] = [Math.cos(x),Math.sin(x),Math.cos(y),Math.sin(y),Math.cos(z),Math.sin(z)];
+    const u=[v[0],v[1]*cx-v[2]*sx,v[1]*sx+v[2]*cx];
+    const w=[u[0]*cy+u[2]*sy,u[1],-u[0]*sy+u[2]*cy];
+    return [w[0]*cz-w[1]*sz,w[0]*sz+w[1]*cz,w[2]];
+  };
+  const apply = (axes, v) => [
+    axes[0][0]*v[0]+axes[1][0]*v[1]+axes[2][0]*v[2],
+    axes[0][1]*v[0]+axes[1][1]*v[1]+axes[2][1]*v[2],
+    axes[0][2]*v[0]+axes[1][2]*v[1]+axes[2][2]*v[2],
+  ];
+  const parentOrigin = camera ? cameraPosition : [0,0,0];
+  const offset = apply(parent, position);
+  const mousePosition = camera ? (mouse?.position ?? [0,0,0]) : [0,0,0];
+  const mouseAngles = camera ? (mouse?.rotation ?? [0,0,0]) : [0,0,0];
+  const mouseScale = camera ? (mouse?.scale ?? [1,1,1]) : [1,1,1];
+  const origin = parentOrigin.map((v,i) => v+offset[i]+apply(parent, mousePosition)[i]);
+  const axes = [[1,0,0],[0,1,0],[0,0,1]].map(v =>
+    normalized3(apply(parent, localRotate(localRotate(v, mouseAngles), angles)), v));
+  const lengths=scale.map((v,i)=> Math.max(Math.abs((Number(v) || 0)* (Number(mouseScale[i]) || 0)), 1e-6) * Math.sign((Number(v)||0) * (Number(mouseScale[i])||0) || 1));
+  const scaled = axes.map((a,i) => a.map(v => v*lengths[i]));
+  const inverse = axes.map((a,i) => a.map(v => v/lengths[i]));
+  return { origin, axes, scaled, inverse };
+}
+
 export function createParticleSystem(
   device,
   fieldModule,
@@ -163,12 +203,65 @@ export function createParticleSystem(
   const fallbackSplatCoverageView =
     fallbackSplatCoverageTexture.createView();
 
+  const emissionConfigBuffer = device.createBuffer({
+    label: "Particles / Emission + Collection Config", size: 224,
+    usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+  });
+  const emissionCounterBuffer = device.createBuffer({
+    label: "Particles / Available Hidden Slot Claim", size: 4,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+  });
   const particleConfigBuffer = device.createBuffer({
     label: "Particles / Configuration",
     size: PARTICLE_CONFIG_BYTES,
     usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
   });
 
+  const collectPipeline = device.createComputePipeline({
+    label: "Particles / Collect into Hidden Pool", layout: "auto",
+    compute: { module: fieldModule, entryPoint: "particleCollectMain" },
+  });
+  const emitPipeline = device.createComputePipeline({
+    label: "Particles / Emit from Hidden Pool", layout: "auto",
+    compute: { module: fieldModule, entryPoint: "particleEmitMain" },
+  });
+  const seedEmissionPipeline = device.createComputePipeline({
+    label: "Particles / Seed Emitted Neighbors", layout: "auto",
+    compute: { module: fieldModule, entryPoint: "particleSeedEmissionNeighborsMain" },
+  });
+  const collectBindGroup = device.createBindGroup({
+    label: "Particles / Collect Bind Group", layout: collectPipeline.getBindGroupLayout(0),
+    entries: [
+      { binding: 35, resource: { buffer: particleConfigBuffer } },
+      { binding: 36, resource: { buffer: particleBuffer } },
+      { binding: 39, resource: { buffer: neighborBuffer } },
+      { binding: 67, resource: { buffer: emissionConfigBuffer } },
+    ],
+  });
+  const emitBindGroup = device.createBindGroup({
+    label: "Particles / Emit Bind Group", layout: emitPipeline.getBindGroupLayout(0),
+    entries: [
+      { binding: 35, resource: { buffer: particleConfigBuffer } },
+      { binding: 36, resource: { buffer: particleBuffer } },
+      { binding: 39, resource: { buffer: neighborBuffer } },
+      { binding: 62, resource: { buffer: graphForceBuffer } },
+      { binding: 63, resource: { buffer: agentStateBuffer } },
+      { binding: 65, resource: { buffer: topologyBuffer } },
+      { binding: 66, resource: { buffer: intrinsicIdentityBuffer } },
+      { binding: 67, resource: { buffer: emissionConfigBuffer } },
+      { binding: 68, resource: { buffer: emissionCounterBuffer } },
+    ],
+  });
+  const seedEmissionBindGroup = device.createBindGroup({
+    label: "Particles / Seed Emitted Neighbors Bind Group",
+    layout: seedEmissionPipeline.getBindGroupLayout(0),
+    entries: [
+      { binding: 35, resource: { buffer: particleConfigBuffer } },
+      { binding: 36, resource: { buffer: particleBuffer } },
+      { binding: 39, resource: { buffer: neighborBuffer } },
+      { binding: 67, resource: { buffer: emissionConfigBuffer } },
+    ],
+  });
   const resetPipeline = device.createComputePipeline({
     label: "Particles / Reset",
     layout: "auto",
@@ -304,6 +397,7 @@ export function createParticleSystem(
     layout: topologyPipeline.getBindGroupLayout(0),
     entries: [
       { binding: 35, resource: { buffer: particleConfigBuffer } },
+      { binding: 36, resource: { buffer: particleBuffer } },
       { binding: 39, resource: { buffer: neighborBuffer } },
       { binding: 43, resource: { buffer: renderPositionBuffer } },
       { binding: 65, resource: { buffer: topologyBuffer } },
@@ -314,6 +408,7 @@ export function createParticleSystem(
     layout: agentCommunicatePipeline.getBindGroupLayout(0),
     entries: [
       { binding: 35, resource: { buffer: particleConfigBuffer } },
+      { binding: 36, resource: { buffer: particleBuffer } },
       { binding: 39, resource: { buffer: neighborBuffer } },
       { binding: 63, resource: { buffer: agentStateBuffer } },
       { binding: 64, resource: { buffer: agentScratchBuffer } },
@@ -348,6 +443,7 @@ export function createParticleSystem(
     layout: agentCommitPipeline.getBindGroupLayout(0),
     entries: [
       { binding: 35, resource: { buffer: particleConfigBuffer } },
+      { binding: 36, resource: { buffer: particleBuffer } },
       { binding: 63, resource: { buffer: agentStateBuffer } },
       { binding: 64, resource: { buffer: agentScratchBuffer } },
     ],
@@ -411,6 +507,7 @@ export function createParticleSystem(
     layout: neighborCommitPipeline.getBindGroupLayout(0),
     entries: [
       { binding: 35, resource: { buffer: particleConfigBuffer } },
+      { binding: 36, resource: { buffer: particleBuffer } },
       { binding: 39, resource: { buffer: neighborBuffer } },
       { binding: 59, resource: { buffer: neighborScratchBuffer } },
     ],
@@ -588,6 +685,12 @@ export function createParticleSystem(
   let capsuleVelocityVector = [0, 0, 0];
   let capsuleLength = 0;
   let localityRotationIndex = 0;
+  let emissionAccumulator = 0;
+  let wasEmissionEnabled = false;
+  let emissionTick = 0;
+  let emissionBudget = 0;
+  let collectionMethod = 0;
+
 
   function updateFrame({
     particleCount = PARTICLE_MAX_COUNT,
@@ -610,9 +713,7 @@ export function createParticleSystem(
     fluidUseA = true,
     implicitCollision = true,
     voxelCollision = false,
-    rain = false,
-    rainMinimumHeight = -0.5,
-    rainStartingHeight = 0.5,
+    emission = null,
     mouseInjection = false,
     mouseDown = false,
     capsuleRadius = 0.05,
@@ -709,6 +810,15 @@ export function createParticleSystem(
       120
     );
 
+    const nextEmitEnabled = !!emission?.emit;
+    if (nextEmitEnabled && !wasEmissionEnabled) {
+      // The existing allocated slots were initialized active. A rising emit
+      // edge creates the hidden pool without adding GPU memory.
+      resetRequested = true;
+      spatialDirty = true;
+      emissionAccumulator = 0;
+    }
+    wasEmissionEnabled = nextEmitEnabled;
     const nextEnabled = !!simulate;
     if (nextEnabled && !enabled) {
       // Starting simulation is a deterministic initialization boundary. This
@@ -866,7 +976,7 @@ export function createParticleSystem(
     u32[1] = (implicitCollision ? 1 : 0) | (voxelCollision ? 2 : 0);
     u32[2] = neighborCount;
     u32[3] =
-      (rain ? 1 : 0) |
+      (emission?.emit ? 1 : 0) |
       (renderEnabled ? 2 : 0) |
       (edgeEnabled ? 4 : 0) |
       (capsuleActiveForFrame ? 8 : 0) |
@@ -893,11 +1003,11 @@ export function createParticleSystem(
 
     f32[8] = Math.max(radius, 1e-6);
     f32[9] = Math.max(neighborRadius, 0);
-    f32[10] = rainMinimumHeight;
+    f32[10] = 0;
     f32[11] = Math.min(Math.max(Number(visualSmoothing) || 0, 0), 1);
 
     f32.set(
-      [volumeMin[0], volumeMin[1], volumeMin[2], rainStartingHeight],
+      [volumeMin[0], volumeMin[1], volumeMin[2], 0],
       12
     );
     f32.set(
@@ -1023,6 +1133,42 @@ export function createParticleSystem(
       0,
     ], 92);
 
+    const emitter = emission?.emitter ?? {};
+    const collector = emission?.collector ?? {};
+    const rate = Math.max(0, Math.min(Number(emitter.rate) || 0, PARTICLE_MAX_COUNT));
+    const emissionDelta = Math.min(Math.max(Number(dt) || 0, 0), 1);
+    emissionAccumulator = emission?.emit
+      ? Math.min(emissionAccumulator + rate * emissionDelta, PARTICLE_MAX_COUNT)
+      : 0;
+    emissionBudget = emission?.emit ? Math.floor(emissionAccumulator) : 0;
+    emissionAccumulator -= emissionBudget;
+    collectionMethod = emission?.collect ? (collector.method ?? 0) : 0;
+    const emitterShape = Math.max(0, Math.min(emitter.shape ?? 0, 2));
+    const collectorShape = Math.max(0, Math.min(collector.shape ?? 0, 2));
+    const emitterFrame = emissionFrame(emitterShape, emitter.transform, cameraPosition, cameraForward, emitter.mouse);
+    const collectorFrame = emissionFrame(collectorShape, collector.transform, cameraPosition, cameraForward);
+    const lifecycle = new ArrayBuffer(224);
+    const lu32 = new Uint32Array(lifecycle);
+    const lf32 = new Float32Array(lifecycle);
+    emissionTick = (emissionTick + 1) >>> 0;
+    lu32.set([emissionBudget, collectionMethod, emitterShape, collectorShape], 0);
+    lf32.set([
+      Math.max(Number(collector.motionThreshold) || 0, 0),
+      Math.min(rate * emissionDelta / Math.max(count, 1), 1),
+      emissionTick, Math.max(radius, 1e-6),
+    ], 4);
+    const pack4 = (offset, xyz) => lf32.set([xyz[0],xyz[1],xyz[2],0], offset);
+    pack4(8, emitterFrame.origin);
+    for (let axis = 0; axis < 3; axis++) pack4(12 + axis*4, emitterFrame.scaled[axis]);
+    const velocity = emitter.velocity ?? [0,0,0];
+    const noise = emitter.noise ?? [0,0,0];
+    const worldVel=[0,1,2].map(i => emitterFrame.axes.reduce((sum,axis,j) => sum+axis[i]*(Number(velocity[j])||0),0));
+    pack4(24, worldVel);
+    for (let axis=0;axis<3;axis++) pack4(28+axis*4,
+      emitterFrame.axes[axis].map(v => v*(Number(noise[axis])||0)));
+    pack4(40, collectorFrame.origin);
+    for (let axis=0;axis<3;axis++) pack4(44+axis*4, collectorFrame.inverse[axis]);
+    device.queue.writeBuffer(emissionConfigBuffer, 0, lifecycle);
     device.queue.writeBuffer(particleConfigBuffer, 0, buffer);
   }
 
@@ -1153,6 +1299,33 @@ export function createParticleSystem(
       // before integration starts. The configured neighborhood-settle phase
       // begins on the following frame.
       return true;
+    }
+
+    if (enabled || renderEnabled || edgeEnabled) {
+      if (collectionMethod > 0) {
+        const pass = encoder.beginComputePass({ label: "Particles / Collect" });
+        pass.setPipeline(collectPipeline);
+        pass.setBindGroup(0, collectBindGroup);
+        pass.dispatchWorkgroups(workgroups);
+        pass.end();
+        spatialDirty = true;
+      }
+      if (emissionBudget > 0) {
+        encoder.clearBuffer(emissionCounterBuffer);
+        const pass = encoder.beginComputePass({ label: "Particles / Emit" });
+        pass.setPipeline(emitPipeline);
+        pass.setBindGroup(0, emitBindGroup);
+        pass.dispatchWorkgroups(workgroups);
+        pass.end();
+        // A second dispatch ensures all newly emitted states are visible
+        // before randomly choosing active neighbors (no cross-thread races).
+        const seed = encoder.beginComputePass({ label: "Particles / Seed Emitted Neighbors" });
+        seed.setPipeline(seedEmissionPipeline);
+        seed.setBindGroup(0, seedEmissionBindGroup);
+        seed.dispatchWorkgroups(workgroups);
+        seed.end();
+        spatialDirty = true;
+      }
     }
 
     if (initializationSettleRemaining > 0) {

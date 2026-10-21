@@ -402,7 +402,18 @@
         error.style.overflowWrap = "anywhere";
         error.textContent = "Fox runtime error\n\n" + message;
       };
+      const intentionalAbort = (error, message = "") => {
+        const name = error?.name ?? "";
+        const text = String(error?.message ?? message ?? "");
+        return name === "AbortError" ||
+          /Superseded Gaussian load/i.test(text) ||
+          /signal is aborted without reason/i.test(text);
+      };
       window.addEventListener("error", (event) => {
+        if (intentionalAbort(event.error, event.message)) {
+          event.preventDefault();
+          return;
+        }
         const message =
           (event.message || "Unknown JavaScript error") +
           (event.filename
@@ -417,6 +428,10 @@
       });
       window.addEventListener("unhandledrejection", (event) => {
         const reason = event.reason;
+        if (intentionalAbort(reason)) {
+          event.preventDefault();
+          return;
+        }
         const message =
           (reason && reason.message) ||
           (reason && reason.stack) ||
@@ -429,29 +444,34 @@
       });
     })();
   </script>
-  <script type="module">
-    const seedId = "fox-deploy-v184-config-20261018-0902";
-    const seedKey = "fox.configuration.deploymentSeed";
-    try {
-      if (localStorage.getItem(seedKey) !== seedId) {
-        const response = await fetch("./default-config.json?v=20261018-184", {
-          cache: "no-store",
-        });
-        if (!response.ok) {
-          throw new Error(
-            "Fox deployment config HTTP " +
-            response.status +
-            " " +
-            response.statusText
+  <script src="./deployment-state.js?v=20261020-194"></script>
+  <script>
+    (() => {
+      const deployment = window.__FOX_DEPLOYMENT_STATE;
+      if (!deployment) return;
+      const seedId = "fox-deploy-v167-config-20261016-221939";
+      const seedKey = "fox.configuration.deploymentSeed";
+      try {
+        if (localStorage.getItem(seedKey) !== seedId) {
+          localStorage.setItem(
+            "fox.configuration",
+            JSON.stringify(deployment.currentConfig)
           );
+          localStorage.setItem(
+            "fox.configuration.library",
+            JSON.stringify(deployment.library)
+          );
+          localStorage.setItem(
+            "fox.configuration.presets",
+            JSON.stringify(deployment.demos)
+          );
+          localStorage.setItem(seedKey, seedId);
         }
-        localStorage.setItem("fox.configuration", await response.text());
-        localStorage.setItem(seedKey, seedId);
+      } catch (error) {
+        console.warn("Fox deployment config seed failed", error);
       }
-    } catch (error) {
-      console.warn("Fox deployment config seed failed", error);
-    }
-    await import("./src/main.js?v=20261018-184");
+    })();
   </script>
+  <script type="module" src="./src/main.js?v=20261020-194"></script>
 </body>
 </html>
