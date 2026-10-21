@@ -1,21 +1,22 @@
-import { createGpuSceneGuides } from "./scene-guides.js?v=20261020-194";
-import { createXYZOccupancyEncoder } from "./xyz-occupancy.js?v=20261020-194";
+import { createGpuSceneGuides } from "./scene-guides.js?v=20261021-195";
+import { createXYZOccupancyEncoder } from "./xyz-occupancy.js?v=20261021-195";
 import {
   GAUSSIAN_ENCODING_DIM,
   XYZ_CAPTURE_DIM,
   XYZ_CAPTURE_RESOLUTIONS,
-} from "./encoding.js?v=20261020-194";
+} from "./encoding.js?v=20261021-195";
 import { createGpuProfiler } from "./gpu-profiler.js";
-import { CONFIG, CONFIG_BYTES, createDefaultState, packConfig } from "./config.js?v=20261020-194";
-import { createVoxelSystem } from "./voxel.js?v=20261020-194";
+import { createGpuMemoryInspector } from "./gpu-memory-inspector.js?v=20261021-195";
+import { CONFIG, CONFIG_BYTES, createDefaultState, packConfig } from "./config.js?v=20261021-195";
+import { createVoxelSystem } from "./voxel.js?v=20261021-195";
 import { createNavigationSystem } from "./navigation.js";
-import { createGaussianSplatSystem } from "./splat.js?v=20261020-194";
-import { createParticleSystem } from "./particles.js?v=20261020-194";
-import { createFluidSystem } from "./fluid.js?v=20261020-194";
-import { normalizeFoxImport, mergeFoxEntries } from "./config-import.js?v=20261020-194";
+import { createGaussianSplatSystem } from "./splat.js?v=20261021-195";
+import { createParticleSystem } from "./particles.js?v=20261021-195";
+import { createFluidSystem } from "./fluid.js?v=20261021-195";
+import { normalizeFoxImport, mergeFoxEntries } from "./config-import.js?v=20261021-195";
 
 const CONFIG_SCHEMA_VERSION = 45;
-const FOX_BUILD_VERSION = 194;
+const FOX_BUILD_VERSION = 195;
 const DEMO_DURATION_SECONDS = 24;
 
 const CAMERA_SPEED_GEARS = [0.00025, 0.0025, 0.025, 0.25, 2.5];
@@ -336,7 +337,7 @@ const [
   refineSelectWGSL,
   refineSelectSubgroupWGSL,
 ] = await Promise.all([
-  fetch("./src/shaders/field.wgsl?v=20261020-194", { cache: "no-store" }).then((r) => {
+  fetch("./src/shaders/field.wgsl?v=20261021-195", { cache: "no-store" }).then((r) => {
     if (!r.ok) throw new Error("field.wgsl: " + r.status);
     return r.text().then(code => code
       .replace("const SPLAT_VOXEL_DIM: u32 = 128u;",
@@ -345,27 +346,27 @@ const [
         `const XYZ_VOXEL_DIM: u32 = ${XYZ_CAPTURE_DIM}u;`)
     );
   }),
-  fetch("./src/shaders/present.wgsl?v=20261020-194").then((r) => {
+  fetch("./src/shaders/present.wgsl?v=20261021-195").then((r) => {
     if (!r.ok) throw new Error("present.wgsl: " + r.status);
     return r.text();
   }),
-  fetch("./src/shaders/particles.wgsl?v=20261020-194", { cache: "no-store" }).then((r) => {
+  fetch("./src/shaders/particles.wgsl?v=20261021-195", { cache: "no-store" }).then((r) => {
     if (!r.ok) throw new Error("particles.wgsl: " + r.status);
     return r.text();
   }),
-  fetch("./src/shaders/fluid-sim.wgsl?v=20261020-194", { cache: "no-store" }).then((r) => {
+  fetch("./src/shaders/fluid-sim.wgsl?v=20261021-195", { cache: "no-store" }).then((r) => {
     if (!r.ok) throw new Error("fluid-sim.wgsl: " + r.status);
     return r.text();
   }),
-  fetch("./src/shaders/fluid-render.wgsl?v=20261020-194", { cache: "no-store" }).then((r) => {
+  fetch("./src/shaders/fluid-render.wgsl?v=20261021-195", { cache: "no-store" }).then((r) => {
     if (!r.ok) throw new Error("fluid-render.wgsl: " + r.status);
     return r.text();
   }),
-  fetch("./src/shaders/refine-select.wgsl?v=20261020-194").then((r) => {
+  fetch("./src/shaders/refine-select.wgsl?v=20261021-195").then((r) => {
     if (!r.ok) throw new Error("refine-select.wgsl: " + r.status);
     return r.text();
   }),
-  fetch("./src/shaders/refine-select-subgroups.wgsl?v=20261020-194").then((r) => {
+  fetch("./src/shaders/refine-select-subgroups.wgsl?v=20261021-195").then((r) => {
     if (!r.ok) throw new Error(
       "refine-select-subgroups.wgsl: " + r.status
     );
@@ -514,6 +515,29 @@ const particleSystem = createParticleSystem(
   "rgba8unorm"
 );
 
+// GPU Memory Inspector: explicit readback-capable resources, independent of V2.
+const gpuMemoryInspector = createGpuMemoryInspector(device);
+gpuMemoryInspector.registerBuffer("particle-state", particleSystem.stateBuffer, {
+  name:"Particles / Position + Velocity", record:32, semantic:"particles", writer:"particle simulation"
+});
+gpuMemoryInspector.registerBuffer("particle-neighbors", particleSystem.neighborBuffer, {
+  name:"Particles / 24 Neighbors", record:96, semantic:"neighbors", writer:"neighbor rebuild / relaxation"
+});
+gpuMemoryInspector.registerBuffer("particle-agents", particleSystem.agentStateBuffer, {
+  name:"Particles / Agent RGB", record:16, semantic:"agents", writer:"agent communication"
+});
+const inspectVoxel = voxelSystem.particleCollisionResources;
+for (const [id, key, name, record, writer] of [
+  ["voxel-pages","pageTableBuffer","Voxel / Virtual Page Table",4,"voxel encode"],
+  ["voxel-distance","brickDistanceBuffer","Voxel / Base Distance Bricks",4,"voxel encode"],
+  ["voxel-refined","refinedDistanceBuffer","Voxel / Adaptive L1 Distance Bricks",4,"refinement"],
+  ["voxel-deep","grandchildDistanceBuffer","Voxel / Adaptive L2-L5 Distance Bricks",4,"deep refinement"],
+  ["voxel-nodes","refinedNodeBuffer","Voxel / Recursive Refinement Nodes",16,"refinement"],
+]) {
+  if (inspectVoxel[key]) gpuMemoryInspector.registerBuffer(id, inspectVoxel[key], {
+    name, record, writer
+  });
+}
 const FLUID_RESOLUTION_CANDIDATES = [32, 64, 96, 128, 160, 192, 256];
 const fluidResolutionChoices = FLUID_RESOLUTION_CANDIDATES
   .filter((dimension) => {
@@ -8385,7 +8409,8 @@ function rebuildTargets() {
     usage:
       GPUTextureUsage.STORAGE_BINDING |
       GPUTextureUsage.TEXTURE_BINDING |
-      GPUTextureUsage.RENDER_ATTACHMENT,
+      GPUTextureUsage.RENDER_ATTACHMENT |
+      GPUTextureUsage.COPY_SRC,
   });
   fieldView = fieldTexture.createView();
 
@@ -8395,9 +8420,18 @@ function rebuildTargets() {
     format: "r32float",
     usage:
       GPUTextureUsage.STORAGE_BINDING |
-      GPUTextureUsage.TEXTURE_BINDING,
+      GPUTextureUsage.TEXTURE_BINDING |
+      GPUTextureUsage.COPY_SRC,
   });
   fieldDepthView = fieldDepthTexture.createView();
+  gpuMemoryInspector.registerTexture("field-color", fieldTexture, {
+    name:"Render Pass / Field Color", width:renderWidth, height:renderHeight,
+    format:"rgba8unorm", writer:"field shader + compositing"
+  });
+  gpuMemoryInspector.registerTexture("field-depth", fieldDepthTexture, {
+    name:"Render Pass / Field Depth", width:renderWidth, height:renderHeight,
+    format:"r32float", writer:"field shader"
+  });
 
   voxelSystem.createRenderBindGroup(fieldView, fieldDepthView);
   sceneGuides.setDepthView(fieldDepthView);
@@ -8479,7 +8513,7 @@ async function initializePublishedConfigurations() {
   const bundleVersion = "2026-10-20T23:32:36.804Z";
   try {
     if (localStorage.getItem(bundleMarkerKey) === bundleVersion) return;
-    const response = await fetch("./fox-configurations.json?v=20261020-194", {
+    const response = await fetch("./fox-configurations.json?v=20261021-195", {
       cache: "no-store",
       signal: AbortSignal.timeout(10000),
     });

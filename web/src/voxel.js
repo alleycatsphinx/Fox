@@ -139,7 +139,7 @@ export async function createVoxelSystem(
   const brickDistanceBuffer = device.createBuffer({
     label: "Voxel / Distance Bricks",
     size: BRICK_DISTANCE_BYTES,
-    usage: GPUBufferUsage.STORAGE,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
   });
 
   const macroOccupancyBuffer = device.createBuffer({
@@ -221,12 +221,12 @@ export async function createVoxelSystem(
   });
   const refinedDistanceBuffer = device.createBuffer({
     label: "Voxel / Adaptive Brick Pool L1", size: REFINED_BYTES,
-    usage: GPUBufferUsage.STORAGE,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
   });
   const grandchildDistanceBuffer = device.createBuffer({
     label: "Voxel / Adaptive Deep Brick Pool L2-L5",
     size: GRANDCHILD_BYTES,
-    usage: GPUBufferUsage.STORAGE,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
   });
   const deepDescriptorBuffer = device.createBuffer({
     label: "Voxel / Adaptive Deep Brick Descriptors",
