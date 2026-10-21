@@ -14,7 +14,7 @@ test("Collector UI offers density and one shared collection threshold",()=>{
 test("Collector method 3 survives config reload, and legacy motion values migrate",()=>{
   assert.match(main,/Math\.min\(collector\.method, 3\)/);
   assert.match(main,/const collectionThreshold = Number\.isFinite\(collector\.collectionThreshold\)/);
-  assert.match(main,/collector\.collectionThreshold\s*\n\s*\? collector\.collectionThreshold : collector\.motionThreshold/);
+  assert.match(main,/\? collector\.collectionThreshold : collector\.motionThreshold/);
   assert.equal((main.match(/collectionThreshold: cpuInput\.particleCollectorThreshold/g)||[]).length,2);
   assert.match(particle,/collector\.collectionThreshold \?\? collector\.motionThreshold/);
 });
