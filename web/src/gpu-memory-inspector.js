@@ -41,7 +41,7 @@ function el(tag,parent,text,id){
 export function createGpuMemoryInspector(device){
   const registry=new Map();
   let selected=null, snapshot=null, previous=null, busy=false, live=false;
-  let range={begin:0,extent:0}, texView=null, pointer=null, serial=0, lastRead=0;
+  let range={begin:0,extent:0}, texView=null, pointer=null, serial=0, lastRead=0, tick=0;
   const sheet=el("style",document.head);
   sheet.textContent=[
   "#fox-inspect-open{position:fixed;top:52px;right:12px;z-index:25;padding:6px 10px;background:#101923dc;color:#dceaf2;border:1px solid #9ab4cb77;border-radius:4px;font:12px ui-monospace,monospace;cursor:pointer}",
@@ -69,6 +69,10 @@ export function createGpuMemoryInspector(device){
   const mode=el("select",pickerLine);
   for(const [value,label] of [["bytes","Bytes"],["uint","U32"],["float","Float"],["delta","Δ Changed"]]){
     const option=el("option",mode,label);option.value=value;
+  }
+  const axes=el("select",pickerLine);
+  for(const [value,label] of [["xy","XY"],["xz","XZ"],["yz","YZ"]]){
+    const option=el("option",axes,label);option.value=value;
   }
   const toolbar=el("div",panel);toolbar.className="tools";
   const captureButton=el("button",toolbar,"Capture");
@@ -183,9 +187,10 @@ export function createGpuMemoryInspector(device){
     if(panel.hidden||busy||!r)return false;
     if(!readable(r)){info.textContent=r.name+" is not readable (missing COPY_SRC at creation).";return false}
     busy=true;captureButton.disabled=true;
-    const ticket=++serial;
+    const ticket=++serial, submittedTick=tick;
     try{
       const frame=r.kind==="texture"?await textureRead(r):await bufferRead(r);
+      frame.tick=submittedTick;
       if(ticket!==serial||selected!==r.id)return false;
       previous=snapshot;snapshot=frame;lastRead=performance.now();draw();return true;
     }catch(e){
@@ -240,7 +245,8 @@ export function createGpuMemoryInspector(device){
     for(let i=0;i<n;i++){
       const at=i*snapshot.unit;
       if(at+12>dv.byteLength)break;
-      const x=dv.getFloat32(at,true),y=dv.getFloat32(at+4,true);
+      const ix=axes.value==="yz"?4:0,iy=axes.value==="xz"?8:axes.value==="yz"?8:4;
+      const x=dv.getFloat32(at+ix,true),y=dv.getFloat32(at+iy,true);
       if(Number.isFinite(x)&&Number.isFinite(y)&&Math.abs(x)<1e8&&Math.abs(y)<1e8)
         points.push({x,y,id:i});
     }
@@ -268,7 +274,9 @@ export function createGpuMemoryInspector(device){
       ctx.fillRect((i%32)*16,Math.floor(i/32)*16,16,16);
     }
     stats.textContent=(snapshot.exact?"Exact selected region":"Sampled overview")+
-      " | readback "+short(snapshot.data.length)+" | "+new Date().toLocaleTimeString();
+      " | readback "+short(snapshot.data.length)+" | frame "+snapshot.tick+
+      (previous?.id===snapshot.id?" (Δ "+(snapshot.tick-previous.tick)+" ticks)":"")+
+      " | "+new Date().toLocaleTimeString();
     if(r.semantic==="neighbors"){
       const dv=new DataView(snapshot.data.buffer,snapshot.data.byteOffset,snapshot.data.byteLength);
       let valid=0,invalid=0,changed=0,compared=0,sum=0;
@@ -323,6 +331,7 @@ export function createGpuMemoryInspector(device){
   close.onclick=()=>{panel.hidden=true;open.hidden=false;live=false;liveButton.textContent="Live: off"};
   picker.onchange=()=>{selected=picker.value;reset()};
   mode.onchange=draw;
+  axes.onchange=draw;
   captureButton.onclick=()=>void capture();
   liveButton.onclick=()=>{live=!live;liveButton.textContent="Live: "+(live?"on":"off");if(live)void capture()};
   fitButton.onclick=reset;
@@ -354,6 +363,7 @@ export function createGpuMemoryInspector(device){
     if(live&&!panel.hidden&&!document.hidden&&!busy&&performance.now()-lastRead>=LIVE_PERIOD)void capture();
   },350);
   return {registerBuffer,registerTexture,unregister,capture,
+    setFrame(value){if(Number.isFinite(value))tick=value;},
     dispose(){clearInterval(clock);clearTimeout(scheduled);panel.remove();open.remove();sheet.remove()},
     get resources(){return [...registry.values()].map(r=>({id:r.id,name:r.name,kind:r.kind,
       size:r.size,width:r.width,height:r.height,readable:readable(r),writer:r.writer}))}};

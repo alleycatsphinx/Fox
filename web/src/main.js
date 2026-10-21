@@ -8548,6 +8548,11 @@ async function initializePublishedConfigurations() {
   }
 }
 
+// Initialize status metrics before any saved configuration refreshes the HUD.
+let cameraMeasuredVelocity = 0;
+let cameraVelocitySamplePosition = [...state.cameraPosition.slice(0, 3)];
+let cameraVelocitySampleTime = performance.now();
+
 let encodingRestartSnapshot = null;
 try {
   encodingRestartSnapshot = sessionStorage.getItem("fox.encodingRestart");
@@ -8562,9 +8567,6 @@ if (cpuInput.demoModeOnReload) {
 }
 refreshConfigHistoryButtons();
 
-let cameraMeasuredVelocity = 0;
-let cameraVelocitySamplePosition = [...state.cameraPosition.slice(0, 3)];
-let cameraVelocitySampleTime = performance.now();
 const keys = new Set();
 
 function scheduleParticleStartupReset() {
