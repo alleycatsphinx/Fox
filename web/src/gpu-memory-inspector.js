@@ -134,10 +134,13 @@ export function createGpuMemoryInspector(device){
     registry.delete(id);if(selected===id)selected=null;updatePicker();
   }
   async function bufferRead(r){
-    const unit=Math.ceil(r.record/4)*4;
+    // Read whole semantic records for a distant overview, but switch to
+    // aligned 4-byte words at high zoom. This allows inspecting every neighbor
+    // slot and every component of particle state, not only record starts.
+    const exact=range.extent<=16384;
+    const unit=exact?4:Math.ceil(r.record/4)*4;
     const aligned=clamp(Math.floor(range.begin/unit)*unit,0,Math.max(0,r.size-unit));
     const extent=clamp(Math.ceil(range.extent/unit)*unit,unit,r.size-aligned);
-    const exact=extent<=16384;
     const offsets=exact?[aligned]:linearSamples(aligned,extent,unit,MAX_BUFFER_SAMPLES)
       .filter((offset)=>offset+unit<=r.size);
     const length=exact?extent:offsets.length*unit;
@@ -241,9 +244,11 @@ export function createGpuMemoryInspector(device){
     const ctx=spatial.getContext("2d");
     ctx.fillStyle="#090e17";ctx.fillRect(0,0,512,120);
     const dv=new DataView(snapshot.data.buffer,snapshot.data.byteOffset,snapshot.data.byteLength);
-    const n=snapshot.sourceCount, points=[];
+    const step=snapshot.exact?32:snapshot.unit;
+    const first=snapshot.exact?(32-(snapshot.first%32))%32:0;
+    const n=Math.max(0,Math.floor((snapshot.data.length-first)/step)),points=[];
     for(let i=0;i<n;i++){
-      const at=i*snapshot.unit;
+      const at=first+i*step;
       if(at+12>dv.byteLength)break;
       const ix=axes.value==="yz"?4:0,iy=axes.value==="xz"?8:axes.value==="yz"?8:4;
       const x=dv.getFloat32(at+ix,true),y=dv.getFloat32(at+iy,true);
@@ -280,18 +285,20 @@ export function createGpuMemoryInspector(device){
     if(r.semantic==="neighbors"){
       const dv=new DataView(snapshot.data.buffer,snapshot.data.byteOffset,snapshot.data.byteLength);
       let valid=0,invalid=0,changed=0,compared=0,sum=0;
-      for(let i=0;i<snapshot.sourceCount;i++){
-        const at=i*snapshot.unit;
-        for(let slot=0;slot<24&&at+slot*4+4<=dv.byteLength;slot++){
-          const v=dv.getUint32(at+slot*4,true);
-          if(v===0xFFFFFFFF){invalid++;continue}
-          valid++;
-          const owner=(snapshot.exact?(snapshot.first+at):snapshot.offsets[i])/96;
-          sum+=Math.abs(v-owner);
-          if(previous?.data.length===snapshot.data.length){
-            const old=new DataView(previous.data.buffer,previous.data.byteOffset,previous.data.byteLength).getUint32(at+slot*4,true);
-            changed+=(v!==old);compared++;
-          }
+      const slots=snapshot.exact?snapshot.sourceCount:snapshot.sourceCount*24;
+      for(let i=0;i<slots;i++){
+        const recordIndex=Math.floor(i/24),slot=i%24;
+        const at=snapshot.exact?i*4:recordIndex*snapshot.unit+slot*4;
+        if(at+4>dv.byteLength)continue;
+        const address=snapshot.exact?snapshot.first+at:snapshot.offsets[recordIndex]+slot*4;
+        const v=dv.getUint32(at,true);
+        if(v===0xFFFFFFFF){invalid++;continue}
+        valid++;
+        const owner=Math.floor(address/96);
+        sum+=Math.abs(v-owner);
+        if(previous?.id===snapshot.id&&previous.data.length===snapshot.data.length){
+          const old=new DataView(previous.data.buffer,previous.data.byteOffset,previous.data.byteLength).getUint32(at,true);
+          changed+=(v!==old);compared++;
         }
       }
       stats.textContent+="\nNeighborhood sampled: "+valid+" linked, "+invalid+
