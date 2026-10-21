@@ -7407,7 +7407,21 @@ fn particleCollectMain(@builtin(global_invocation_id) id: vec3<u32>) {
   if (!particleInsideCollector(state.positionRadius.xyz)) { return; }
   let method = particleEmissionConfig.control.y;
   if (method == 2u) {
+    // Motion: collect particles moving more slowly than the shared threshold.
     if (length(state.velocityLife.xyz) >= particleEmissionConfig.settings.x) { return; }
+  } else if (method == 3u) {
+    // Density: the resolved adjacency count is a bounded local-density proxy.
+    // Examine only this particle's neighbor slots. Each invocation owns its
+    // own slots, so no cross-invocation read/write race is introduced here.
+    var resolved = 0u;
+    let firstNeighbor = index * PARTICLE_NEIGHBOR_SLOTS;
+    for (var slot = 0u; slot < PARTICLE_NEIGHBOR_SLOTS; slot = slot + 1u) {
+      if (particleNeighbors[firstNeighbor + slot] != PARTICLE_EMPTY) {
+        resolved += 1u;
+      }
+    }
+    // Collect from over-dense neighborhoods within the collector volume.
+    if (f32(resolved) < particleEmissionConfig.settings.x) { return; }
   } else if (method == 1u) {
     let seed = particleHash(index ^ u32(particleEmissionConfig.settings.z));
     if (particleRandom01(seed) >= particleEmissionConfig.settings.y) { return; }

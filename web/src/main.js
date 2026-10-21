@@ -2127,9 +2127,9 @@ const CONFIG_GROUPS = [
           subgroup("collector", [
             field("show bounds", "particleCollectorShowBounds", null, { cpuOnly: true, boolean: true }),
             field("method","particleCollectorMethod",null,{cpuOnly:true,integer:true,choices:[
-              {value:0,label:"none"},{value:1,label:"random"},{value:2,label:"motion threshold"}
+              {value:0,label:"none"},{value:1,label:"random"},{value:2,label:"motion threshold"},{value:3,label:"density threshold"}
             ]}),
-            field("motion threshold","particleCollectorThreshold",null,{cpuOnly:true,min:0,max:100,step:0.01}),
+            field("collection threshold","particleCollectorThreshold",null,{cpuOnly:true,min:0,max:100,step:0.01}),
             field("shape","particleCollectorShape",null,{cpuOnly:true,integer:true,choices:[{value:0,label:"box"},{value:1,label:"sphere"},{value:2,label:"camera"}]}),
             subgroup("transform", [
               subgroup("position", [
@@ -4594,7 +4594,7 @@ function configSnapshot() {
           collector: {
             showBounds: cpuInput.particleCollectorShowBounds,
             method: cpuInput.particleCollectorMethod,
-            motionThreshold: cpuInput.particleCollectorThreshold,
+            collectionThreshold: cpuInput.particleCollectorThreshold,
             shape: cpuInput.particleCollectorShape,
             transform: {
               position: [...cpuInput.particleCollectorPosition],
@@ -6381,9 +6381,12 @@ function applyConfig(
   cpuInput.particleCollectorShowBounds = collector.showBounds === true;
   if (Number.isFinite(emitter.rate)) cpuInput.particleEmitterRate = Math.max(0, Math.min(emitter.rate, 262144));
   if (Number.isInteger(emitter.shape)) cpuInput.particleEmitterShape = Math.max(0, Math.min(emitter.shape, 2));
-  if (Number.isInteger(collector.method)) cpuInput.particleCollectorMethod = Math.max(0, Math.min(collector.method, 2));
+  if (Number.isInteger(collector.method)) cpuInput.particleCollectorMethod = Math.max(0, Math.min(collector.method, 3));
   if (Number.isInteger(collector.shape)) cpuInput.particleCollectorShape = Math.max(0, Math.min(collector.shape, 2));
-  if (Number.isFinite(collector.motionThreshold)) cpuInput.particleCollectorThreshold = Math.max(0, Math.min(collector.motionThreshold, 100));
+  // Old configurations used motionThreshold; the same coefficient now also sets density.
+  const collectionThreshold = Number.isFinite(collector.collectionThreshold)
+    ? collector.collectionThreshold : collector.motionThreshold;
+  if (Number.isFinite(collectionThreshold)) cpuInput.particleCollectorThreshold = Math.max(0, Math.min(collectionThreshold, 100));
   for (const [target, source] of [
     [cpuInput.particleEmitterVelocity, emitter.velocity],
     [cpuInput.particleEmitterNoise, emitter.noise],
@@ -10230,7 +10233,7 @@ function frame(now) {
         mouse: { position: cpuInput.particleEmitterMousePosition, rotation: cpuInput.particleEmitterMouseRotation, scale: cpuInput.particleEmitterMouseScale },
       },
       collector: {
-        method: cpuInput.particleCollectorMethod, motionThreshold: cpuInput.particleCollectorThreshold,
+        method: cpuInput.particleCollectorMethod, collectionThreshold: cpuInput.particleCollectorThreshold,
         shape: cpuInput.particleCollectorShape,
         transform: { position: cpuInput.particleCollectorPosition, rotation: cpuInput.particleCollectorRotation, scale: cpuInput.particleCollectorScale },
       },

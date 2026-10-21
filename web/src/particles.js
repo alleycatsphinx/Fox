@@ -1153,7 +1153,7 @@ export function createParticleSystem(
     emissionTick = (emissionTick + 1) >>> 0;
     lu32.set([emissionBudget, collectionMethod, emitterShape, collectorShape], 0);
     lf32.set([
-      Math.max(Number(collector.motionThreshold) || 0, 0),
+      Math.max(Number(collector.collectionThreshold ?? collector.motionThreshold) || 0, 0),
       Math.min(rate * emissionDelta / Math.max(count, 1), 1),
       emissionTick, Math.max(radius, 1e-6),
     ], 4);
