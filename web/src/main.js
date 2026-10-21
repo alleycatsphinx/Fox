@@ -6,7 +6,7 @@ import {
   XYZ_CAPTURE_RESOLUTIONS,
 } from "./encoding.js?v=20261021-195";
 import { createGpuProfiler } from "./gpu-profiler.js";
-import { createGpuMemoryInspector } from "./gpu-memory-inspector.js?v=20261021-195";
+import { createGpuMemoryInspector } from "./gpu-memory-inspector.js?v=20261021-196";
 import { CONFIG, CONFIG_BYTES, createDefaultState, packConfig } from "./config.js?v=20261021-195";
 import { createVoxelSystem } from "./voxel.js?v=20261021-195";
 import { createNavigationSystem } from "./navigation.js";
@@ -16,7 +16,7 @@ import { createFluidSystem } from "./fluid.js?v=20261021-195";
 import { normalizeFoxImport, mergeFoxEntries } from "./config-import.js?v=20261021-195";
 
 const CONFIG_SCHEMA_VERSION = 45;
-const FOX_BUILD_VERSION = 195;
+const FOX_BUILD_VERSION = 196;
 const DEMO_DURATION_SECONDS = 24;
 
 const CAMERA_SPEED_GEARS = [0.00025, 0.0025, 0.025, 0.25, 2.5];
@@ -10580,6 +10580,7 @@ function frame(now) {
       "WASDQE / Z reset / right faster / X or left slower / up-down sculpt / shift turbo";
   }
 
+  gpuMemoryInspector.renderGpu();
   animationFrameId = requestAnimationFrame(frame);
 }
 

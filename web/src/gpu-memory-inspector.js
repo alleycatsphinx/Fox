@@ -1,4 +1,5 @@
-// FOX GPU memory atlas. Every capture is bounded and asynchronous.
+// FOX GPU memory atlas. GPU-native live view is default; CPU readback optional.
+import { createGpuMemoryLive } from "./gpu-memory-live.js?v=20261021-196";
 // Overview cells represent sampled regions; exact values require zooming in.
 export function zoomWindow(begin, extent, total, focus, factor) {
   if (!(total > 0)) return { begin: 0, extent: 0 };
@@ -54,7 +55,7 @@ export function createGpuMemoryInspector(device){
   "#fox-inspect select{max-width:100%;min-width:0;flex:1}",
   "#fox-inspect canvas{display:block;width:100%;height:256px;image-rendering:pixelated;touch-action:none;cursor:crosshair;border:1px solid #52647c;background:#0a0d13}",
   "#fox-inspect #fox-inspect-spatial{height:120px;margin-top:8px}",
-  "#fox-inspect #fox-inspect-spatial[hidden]{display:none}",
+  "#fox-inspect #fox-inspect-spatial[hidden],#fox-inspect canvas[hidden]{display:none}",
   "#fox-inspect .status{white-space:pre-wrap;overflow-wrap:anywhere;font-size:11px;color:#b2c2d6;margin:7px 0}",
   "#fox-inspect pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#080c14;border:1px solid #52647c88;padding:8px;margin:8px 0 0}",
   "#fox-inspect .note{font-size:10px;color:#99abc0}"
@@ -65,6 +66,10 @@ export function createGpuMemoryInspector(device){
   el("h3",header,"GPU MEMORY INSPECTOR");
   const close=el("button",header,"×");close.title="Close inspector";
   const pickerLine=el("div",panel);pickerLine.className="tools";
+  const viewMode=el("select",pickerLine,undefined,"fox-inspect-view-mode");
+  for(const [value,label] of [["gpu","GPU LIVE"],["cpu","CPU READBACK"]]){
+    const option=el("option",viewMode,label);option.value=value;
+  }
   const picker=el("select",pickerLine,undefined,"fox-inspect-resource");
   const mode=el("select",pickerLine);
   for(const [value,label] of [["bytes","Bytes"],["uint","U32"],["float","Float"],["delta","Δ Changed"]]){
@@ -82,7 +87,11 @@ export function createGpuMemoryInspector(device){
   const plus=el("button",toolbar,"+");
   const info=el("div",panel);info.className="status";
   const atlas=el("canvas",panel,undefined,"fox-inspect-atlas");
-  atlas.width=512;atlas.height=256;
+  atlas.width=512;atlas.height=256;atlas.hidden=true;
+  const gpuCanvas=el("canvas",panel,undefined,"fox-inspect-gpu");
+  gpuCanvas.width=512;gpuCanvas.height=256;
+  const gpuView=createGpuMemoryLive(device,gpuCanvas);
+  let gpuPointer=null;
   const spatial=el("canvas",panel,undefined,"fox-inspect-spatial");
   spatial.width=512;spatial.height=120;spatial.hidden=true;
   const stats=el("div",panel);stats.className="status";
@@ -90,6 +99,22 @@ export function createGpuMemoryInspector(device){
   const note=el("div",panel,
     "Overview = bounded samples; zoom for detail. Exact bytes are only claimed for sampled values. Wheel: zoom · drag: pan. Readback does not pause simulation.");
   note.className="note";
+  let gpuMode=true;
+  function setViewMode(){
+    gpuMode=viewMode.value!=="cpu";
+    gpuCanvas.hidden=!gpuMode;atlas.hidden=gpuMode;spatial.hidden=gpuMode;
+    captureButton.hidden=gpuMode;liveButton.hidden=gpuMode;
+    detail.hidden=gpuMode;axes.hidden=gpuMode;
+    for(const option of mode.options){if(option.value==="delta")option.disabled=gpuMode;}
+    if(gpuMode&&mode.value==="delta")mode.value="bytes";
+    if(gpuMode){live=false;liveButton.textContent="Live: off";}
+    note.textContent=gpuMode
+      ?"GPU LIVE — full-coverage GPU reduction every frame, no CPU readback. Hover text is drawn on the GPU. Wheel zooms; drag pans."
+      :"CPU READBACK — optional snapshots, exported for agents and exact analysis.";
+    draw();
+    if(gpuMode)renderGpu();else void capture();
+  }
+  viewMode.onchange=setViewMode;
   function total(r){return r.kind==="texture"?r.width*r.height:r.size}
   function readable(r){return !!(r.usage & (r.kind==="texture"?GPUTextureUsage.COPY_SRC:GPUBufferUsage.COPY_SRC))}
   function selectedResource(){return registry.get(selected)}
@@ -97,7 +122,7 @@ export function createGpuMemoryInspector(device){
     const r=selectedResource(); if(!r)return;
     range={begin:0,extent:total(r)};
     texView=r.kind==="texture"?{x:0,y:0,w:r.width,h:r.height}:null;
-    snapshot=null;previous=null;draw(); if(!panel.hidden)void capture();
+    snapshot=null;previous=null;draw(); if(!panel.hidden&&!gpuMode)void capture();
   }
   function updatePicker(){
     const chosen=selected;
@@ -126,12 +151,13 @@ export function createGpuMemoryInspector(device){
       width,height,usage:meta.usage??texture.usage,format:meta.format||"rgba8unorm",
       semantic:"texture",writer:meta.writer||"untracked"});
     updatePicker();
+    gpuView.invalidate();
     // A render target can be recreated at a new resolution. Never display
     // an old snapshot under its replacement texture's identity.
     if(replacesSelection)reset();
   }
   function unregister(id){
-    registry.delete(id);if(selected===id)selected=null;updatePicker();
+    registry.delete(id);if(selected===id)selected=null;gpuView.invalidate();updatePicker();
   }
   async function bufferRead(r){
     // Read whole semantic records for a distant overview, but switch to
@@ -187,7 +213,7 @@ export function createGpuMemoryInspector(device){
   }
   async function capture(){
     const r=selectedResource();
-    if(panel.hidden||busy||!r)return false;
+    if(panel.hidden||gpuMode||busy||!r)return false;
     if(!readable(r)){info.textContent=r.name+" is not readable (missing COPY_SRC at creation).";return false}
     busy=true;captureButton.disabled=true;
     const ticket=++serial, submittedTick=tick;
@@ -271,6 +297,10 @@ export function createGpuMemoryInspector(device){
       :("bytes 0x"+range.begin.toString(16)+"..0x"+(range.begin+range.extent).toString(16));
     info.textContent=r.name+" | "+(r.kind==="texture"?r.width+"×"+r.height+" "+r.format:short(r.size))+
       " | "+visible+" | last writer: "+r.writer;
+    if(gpuMode){
+      stats.textContent="GPU LIVE · "+(tick||0)+" / direct GPU resource rendering · no CPU transfer";
+      return;
+    }
     const ctx=atlas.getContext("2d");
     ctx.fillStyle="#0a0e14";ctx.fillRect(0,0,512,256);
     if(!snapshot){stats.textContent="Capture to inspect this resource.";spatial.hidden=true;return}
@@ -318,10 +348,10 @@ export function createGpuMemoryInspector(device){
       texView={x:clamp(Math.round(old.x+old.w*pivot-w*pivot),0,r.width-w),
         y:clamp(Math.round(old.y+old.h*.5-h*.5),0,r.height-h),w,h};
     }
-    snapshot=null;draw();queueCapture();
+    snapshot=null;draw();if(gpuMode)renderGpu();else queueCapture();
   }
   let scheduled=null;
-  function queueCapture(){clearTimeout(scheduled);scheduled=setTimeout(()=>void capture(),250)}
+  function queueCapture(){if(gpuMode)return;clearTimeout(scheduled);scheduled=setTimeout(()=>void capture(),250)}
   function selectAt(event){
     if(!snapshot)return;
     const rect=atlas.getBoundingClientRect();
@@ -337,11 +367,11 @@ export function createGpuMemoryInspector(device){
   open.onclick=()=>{panel.hidden=false;open.hidden=true;reset()};
   close.onclick=()=>{panel.hidden=true;open.hidden=false;live=false;liveButton.textContent="Live: off"};
   picker.onchange=()=>{selected=picker.value;reset()};
-  mode.onchange=draw;
+  mode.onchange=()=>{draw();if(gpuMode)renderGpu()};
   axes.onchange=draw;
   captureButton.onclick=()=>void capture();
   liveButton.onclick=()=>{live=!live;liveButton.textContent="Live: "+(live?"on":"off");if(live)void capture()};
-  fitButton.onclick=reset;
+  fitButton.onclick=()=>{reset();if(gpuMode)renderGpu()};
   minus.onclick=()=>zoom(2);plus.onclick=()=>zoom(.5);
   atlas.addEventListener("wheel",e=>{
     e.preventDefault();const box=atlas.getBoundingClientRect();
@@ -366,12 +396,60 @@ export function createGpuMemoryInspector(device){
   atlas.addEventListener("pointerup",()=>{if(pointer){pointer=null;queueCapture()}});
   atlas.addEventListener("pointercancel",()=>{pointer=null});
   atlas.addEventListener("click",selectAt);
+  function renderGpu(){
+    const resource=selectedResource();
+    if(!resource||!gpuMode||panel.hidden)return;
+    gpuView.render(resource,{
+      begin:range.begin,extent:range.extent,texture:texView,mode:mode.value,frame:tick
+    });
+    if(gpuView.error)stats.textContent=gpuView.error;
+  }
+  const gpuPos=e=>{
+    const box=gpuCanvas.getBoundingClientRect();
+    return {
+      x:Math.max(0,Math.min(gpuCanvas.width-1,
+        (e.clientX-box.left)*gpuCanvas.width/Math.max(1,box.width))),
+      y:Math.max(0,Math.min(gpuCanvas.height-1,
+        (e.clientY-box.top)*gpuCanvas.height/Math.max(1,box.height)))
+    };
+  };
+  gpuCanvas.addEventListener("wheel",e=>{
+    e.preventDefault();const p=gpuPos(e);
+    zoom(e.deltaY>0?2:.5,p.x/gpuCanvas.width);
+  },{passive:false});
+  gpuCanvas.addEventListener("pointerdown",e=>{
+    const p=gpuPos(e);
+    gpuPointer={...p,begin:range.begin,tex:texView&&{...texView}};
+    gpuCanvas.setPointerCapture(e.pointerId);
+    gpuView.pointer(p.x,p.y,true);renderGpu();
+  });
+  gpuCanvas.addEventListener("pointermove",e=>{
+    const p=gpuPos(e);
+    gpuView.pointer(p.x,p.y,true);
+    if(gpuPointer){
+      const r=selectedResource(),dx=(p.x-gpuPointer.x)/gpuCanvas.width,
+        dy=(p.y-gpuPointer.y)/gpuCanvas.height;
+      if(r?.kind==="buffer"){
+        range.begin=clamp(Math.floor((gpuPointer.begin-dx*range.extent)/4)*4,
+          0,r.size-range.extent);
+      }else if(r?.kind==="texture"&&texView&&gpuPointer.tex){
+        texView.x=clamp(Math.round(gpuPointer.tex.x-dx*texView.w),0,r.width-texView.w);
+        texView.y=clamp(Math.round(gpuPointer.tex.y-dy*texView.h),0,r.height-texView.h);
+      }
+      draw();
+    }
+    renderGpu();
+  });
+  gpuCanvas.addEventListener("pointerup",()=>{gpuPointer=null;renderGpu()});
+  gpuCanvas.addEventListener("pointercancel",()=>{gpuPointer=null});
+  gpuCanvas.addEventListener("pointerleave",()=>{gpuView.pointer(0,0,false);renderGpu()});
   const clock=setInterval(()=>{
     if(live&&!panel.hidden&&!document.hidden&&!busy&&performance.now()-lastRead>=LIVE_PERIOD)void capture();
   },350);
-  return {registerBuffer,registerTexture,unregister,capture,
+  setViewMode();
+  return {registerBuffer,registerTexture,unregister,capture,renderGpu,
     setFrame(value){if(Number.isFinite(value))tick=value;},
-    dispose(){clearInterval(clock);clearTimeout(scheduled);panel.remove();open.remove();sheet.remove()},
+    dispose(){clearInterval(clock);clearTimeout(scheduled);gpuView.dispose();panel.remove();open.remove();sheet.remove()},
     get resources(){return [...registry.values()].map(r=>({id:r.id,name:r.name,kind:r.kind,
       size:r.size,width:r.width,height:r.height,readable:readable(r),writer:r.writer}))}};
 }
