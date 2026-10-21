@@ -8555,6 +8555,7 @@ async function initializePublishedConfigurations() {
 let cameraMeasuredVelocity = 0;
 let cameraVelocitySamplePosition = [...state.cameraPosition.slice(0, 3)];
 let cameraVelocitySampleTime = performance.now();
+const keys = new Set();
 
 let encodingRestartSnapshot = null;
 try {
@@ -8569,8 +8570,6 @@ if (cpuInput.demoModeOnReload) {
   cpuInput.demoModeEnabled = true;
 }
 refreshConfigHistoryButtons();
-
-const keys = new Set();
 
 function scheduleParticleStartupReset() {
   window.setTimeout(() => {
@@ -10096,6 +10095,7 @@ function frame(now) {
   rebuildTargets();
 
   state.frame++;
+  gpuMemoryInspector.setFrame(state.frame);
   state.time = now * 0.001;
   state.resolution[0] = renderWidth;
   state.resolution[1] = renderHeight;
