@@ -3,7 +3,14 @@ import { readFile } from "node:fs/promises";
 const main=await readFile(new URL("../src/main.js",import.meta.url),"utf8");
 const bundle=JSON.parse(await readFile(new URL("../fox-configurations.json",import.meta.url),"utf8"));
 assert.equal(bundle.kind,"fox-configuration-library");
-assert.equal(bundle.library.entries.length,21);
+assert.equal(bundle.library.entries.length,12);
+assert.equal(bundle.library.entries.filter(e=>e.kind==="full").length,10);
+assert.equal(bundle.library.entries.filter(e=>e.kind==="sub").length,1);
+assert.equal(bundle.library.entries.filter(e=>e.kind==="quick").length,1);
+assert.equal(bundle.currentConfig.gpu.implicitFunction.threshold,0);
+for (const name of ["RTS - Basic Plane","RTS - Complex Terrain"]) {
+  assert(bundle.library.entries.some(e=>e.kind==="full"&&e.name===name), name + " scene must be published");
+}
 const helios=bundle.library.entries.find(e=>e.name==="Helios"&&e.kind==="full");
 assert(helios,"Helios system-test scene must be saved");
 assert.equal(helios.config.gpu.implicitFunction.map,0);
@@ -11,7 +18,7 @@ assert.equal(helios.config.cpu.particles.gravity,0);
 assert.equal(helios.config.cpu.particles.emission.emitter.shape,1);
 assert.equal(helios.config.cpu.particles.edges,true);
 assert.equal(bundle.demos.presets.length,1);
-assert.equal(bundle.exportedAt,"2026-10-20T23:32:36.804Z");
+assert.equal(bundle.exportedAt,"2026-10-22T22:11:02.189Z");
 const cedar=bundle.library.entries.find(e=>e.name==="Cedar Mill Creek Falls");
 assert(cedar&&cedar.kind==="full");
 assert.equal(cedar.config.version,45);
