@@ -1,0 +1,21 @@
+# Per-machine/browser state; never include Chrome auth tokens or profiles.
+.DS_Store
+__pycache__/
+*.pyc
+.wrangler/
+tools/fox-chrome-kit/.local/
+tools/fox-backups/
+
+# Local runtime, diagnostics and snapshots.
+web/server.log
+web/fox-memory-*.jpg
+web/fox-memory-*.png
+web/*-capture.jpg
+web/*-system-test.jpg
+web/helios-config.json
+
+# Oversized legacy Unity asset tree (17 GB); preserve locally, out of browser release.
+Unity Assets/
+
+# Standalone local experiment / helper.
+.blake3_pure.py
