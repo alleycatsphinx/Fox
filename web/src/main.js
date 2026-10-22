@@ -1,22 +1,26 @@
-import { createGpuSceneGuides } from "./scene-guides.js?v=20261020-194";
-import { createXYZOccupancyEncoder } from "./xyz-occupancy.js?v=20261020-194";
+import { createGpuSceneGuides } from "./scene-guides.js?v=20261021-195";
+import { createXYZOccupancyEncoder } from "./xyz-occupancy.js?v=20261021-195";
 import {
   GAUSSIAN_ENCODING_DIM,
   XYZ_CAPTURE_DIM,
   XYZ_CAPTURE_RESOLUTIONS,
-} from "./encoding.js?v=20261020-194";
+} from "./encoding.js?v=20261021-195";
 import { createGpuProfiler } from "./gpu-profiler.js";
-import { CONFIG, CONFIG_BYTES, createDefaultState, packConfig } from "./config.js?v=20261020-194";
-import { createVoxelSystem } from "./voxel.js?v=20261020-194";
+import { createGpuMemoryInspector } from "./gpu-memory-inspector.js?v=20261021-196";
+import { CONFIG, CONFIG_BYTES, createDefaultState, packConfig, getSdfThreshold } from "./config.js?v=20261021-200";
+import { createVoxelSystem } from "./voxel.js?v=20261021-195";
 import { createNavigationSystem } from "./navigation.js";
-import { createGaussianSplatSystem } from "./splat.js?v=20261020-194";
-import { createParticleSystem } from "./particles.js?v=20261020-194";
-import { createFluidSystem } from "./fluid.js?v=20261020-194";
-import { normalizeFoxImport, mergeFoxEntries } from "./config-import.js?v=20261020-194";
+import { createGaussianSplatSystem } from "./splat.js?v=20261021-195";
+import { createParticleSystem } from "./particles.js?v=20261021-195";
+import { createFluidSystem } from "./fluid.js?v=20261021-195";
+import { normalizeFoxImport, mergeFoxEntries, selectFoxExportEntries } from "./config-import.js?v=20261022-201";
 
 const CONFIG_SCHEMA_VERSION = 45;
-const FOX_BUILD_VERSION = 194;
+const FOX_BUILD_VERSION = 199;
 const DEMO_DURATION_SECONDS = 24;
+// UI exists before the module is fetched, including the large WGSL compilation.
+const startupProgress = window.__foxStartup;
+startupProgress?.update("Requesting WebGPU adapter…", 5);
 
 const CAMERA_SPEED_GEARS = [0.00025, 0.0025, 0.025, 0.25, 2.5];
 const CAMERA_SPEED_GEAR_LABELS = ["SLOWEST", "SLOWER", "MID", "FAST", "FASTEST"];
@@ -230,6 +234,7 @@ precisionMax.step = "any";
 precisionPanel.append(precisionMin, precisionRange, precisionMax);
 document.body.append(precisionPanel);
 const fail = (message) => {
+  startupProgress?.fail();
   errorPanel.style.display = "grid";
   errorPanel.textContent = message;
   throw new Error(message);
@@ -269,6 +274,7 @@ const device = await adapter.requestDevice({
   requiredFeatures: optionalFeatures,
   requiredLimits,
 });
+startupProgress?.update("Fetching shader sources…", 12);
 device.lost.then((info) => fail("WebGPU device lost: " + (info.message || info.reason)));
 let firstGpuError = null;
 function reportGpuError(stage, error) {
@@ -336,7 +342,7 @@ const [
   refineSelectWGSL,
   refineSelectSubgroupWGSL,
 ] = await Promise.all([
-  fetch("./src/shaders/field.wgsl?v=20261020-194", { cache: "no-store" }).then((r) => {
+  fetch("./src/shaders/field.wgsl?v=20261021-198", { cache: "no-store" }).then((r) => {
     if (!r.ok) throw new Error("field.wgsl: " + r.status);
     return r.text().then(code => code
       .replace("const SPLAT_VOXEL_DIM: u32 = 128u;",
@@ -345,27 +351,27 @@ const [
         `const XYZ_VOXEL_DIM: u32 = ${XYZ_CAPTURE_DIM}u;`)
     );
   }),
-  fetch("./src/shaders/present.wgsl?v=20261020-194").then((r) => {
+  fetch("./src/shaders/present.wgsl?v=20261021-195").then((r) => {
     if (!r.ok) throw new Error("present.wgsl: " + r.status);
     return r.text();
   }),
-  fetch("./src/shaders/particles.wgsl?v=20261020-194", { cache: "no-store" }).then((r) => {
+  fetch("./src/shaders/particles.wgsl?v=20261021-195", { cache: "no-store" }).then((r) => {
     if (!r.ok) throw new Error("particles.wgsl: " + r.status);
     return r.text();
   }),
-  fetch("./src/shaders/fluid-sim.wgsl?v=20261020-194", { cache: "no-store" }).then((r) => {
+  fetch("./src/shaders/fluid-sim.wgsl?v=20261021-195", { cache: "no-store" }).then((r) => {
     if (!r.ok) throw new Error("fluid-sim.wgsl: " + r.status);
     return r.text();
   }),
-  fetch("./src/shaders/fluid-render.wgsl?v=20261020-194", { cache: "no-store" }).then((r) => {
+  fetch("./src/shaders/fluid-render.wgsl?v=20261021-195", { cache: "no-store" }).then((r) => {
     if (!r.ok) throw new Error("fluid-render.wgsl: " + r.status);
     return r.text();
   }),
-  fetch("./src/shaders/refine-select.wgsl?v=20261020-194").then((r) => {
+  fetch("./src/shaders/refine-select.wgsl?v=20261021-195").then((r) => {
     if (!r.ok) throw new Error("refine-select.wgsl: " + r.status);
     return r.text();
   }),
-  fetch("./src/shaders/refine-select-subgroups.wgsl?v=20261020-194").then((r) => {
+  fetch("./src/shaders/refine-select-subgroups.wgsl?v=20261021-195").then((r) => {
     if (!r.ok) throw new Error(
       "refine-select-subgroups.wgsl: " + r.status
     );
@@ -373,7 +379,10 @@ const [
   }),
 ]);
 
+startupProgress?.update("Shader sources ready", 20);
+let compiledStartupShaders = 0;
 const shaderModule = async (label, code) => {
+  startupProgress?.update("Compiling " + label + "…", 20 + compiledStartupShaders * 7);
   const module = device.createShaderModule({ label, code });
   const info = module.getCompilationInfo
     ? await module.getCompilationInfo()
@@ -384,10 +393,13 @@ const shaderModule = async (label, code) => {
       label + ":" + m.lineNum + ":" + m.linePos + " " + m.message
     ).join("\n"));
   }
+  compiledStartupShaders++;
+  startupProgress?.update(label + " ready", 20 + compiledStartupShaders * 7);
   return module;
 };
 
 const optionalShaderModule = async (label, code) => {
+  startupProgress?.update("Compiling " + label + "…", 20 + compiledStartupShaders * 7);
   const module = device.createShaderModule({ label, code });
   const info = module.getCompilationInfo
     ? await module.getCompilationInfo()
@@ -402,6 +414,8 @@ const optionalShaderModule = async (label, code) => {
     );
     return null;
   }
+  compiledStartupShaders++;
+  startupProgress?.update(label + " ready", 20 + compiledStartupShaders * 7);
   return module;
 };
 
@@ -430,6 +444,7 @@ const refineSelectSubgroupModule =
       )
     : null;
 
+startupProgress?.update("Building GPU pipelines…", 69);
 const configBuffer = device.createBuffer({
   label: "Fox Configuration",
   size: CONFIG_BYTES,
@@ -466,6 +481,7 @@ const xyzOccupancy = await createXYZOccupancyEncoder(
     get hasPositionView() { return false; },
   };
 });
+startupProgress?.update("Building voxel pipelines…", 76);
 const voxelSystem = await createVoxelSystem(
   device,
   fieldModule,
@@ -487,6 +503,7 @@ const voxelSystem = await createVoxelSystem(
   }
 );
 navigationSystem.setVoxelResources(voxelSystem.particleCollisionResources);
+startupProgress?.update("Preparing fluid simulation…", 85);
 device.pushErrorScope("validation");
 let fluidSystem = createFluidSystem(
   device,
@@ -503,6 +520,7 @@ if (fluidPipelineError) {
   fail("Fox Fluid pipeline validation failed: " + fluidPipelineError.message);
 }
 
+startupProgress?.update("Preparing particle systems…", 90);
 const particleSystem = createParticleSystem(
   device,
   fieldModule,
@@ -514,6 +532,30 @@ const particleSystem = createParticleSystem(
   "rgba8unorm"
 );
 
+startupProgress?.update("Setting up controls and renderer…", 95);
+// GPU Memory Inspector: explicit readback-capable resources, independent of V2.
+const gpuMemoryInspector = createGpuMemoryInspector(device);
+gpuMemoryInspector.registerBuffer("particle-state", particleSystem.stateBuffer, {
+  name:"Particles / Position + Velocity", record:32, semantic:"particles", writer:"particle simulation"
+});
+gpuMemoryInspector.registerBuffer("particle-neighbors", particleSystem.neighborBuffer, {
+  name:"Particles / 24 Neighbors", record:96, semantic:"neighbors", writer:"neighbor rebuild / relaxation"
+});
+gpuMemoryInspector.registerBuffer("particle-agents", particleSystem.agentStateBuffer, {
+  name:"Particles / Agent RGB", record:16, semantic:"agents", writer:"agent communication"
+});
+const inspectVoxel = voxelSystem.particleCollisionResources;
+for (const [id, key, name, record, writer] of [
+  ["voxel-pages","pageTableBuffer","Voxel / Virtual Page Table",4,"voxel encode"],
+  ["voxel-distance","brickDistanceBuffer","Voxel / Base Distance Bricks",4,"voxel encode"],
+  ["voxel-refined","refinedDistanceBuffer","Voxel / Adaptive L1 Distance Bricks",4,"refinement"],
+  ["voxel-deep","grandchildDistanceBuffer","Voxel / Adaptive L2-L5 Distance Bricks",4,"deep refinement"],
+  ["voxel-nodes","refinedNodeBuffer","Voxel / Recursive Refinement Nodes",16,"refinement"],
+]) {
+  if (inspectVoxel[key]) gpuMemoryInspector.registerBuffer(id, inspectVoxel[key], {
+    name, record, writer
+  });
+}
 const FLUID_RESOLUTION_CANDIDATES = [32, 64, 96, 128, 160, 192, 256];
 const fluidResolutionChoices = FLUID_RESOLUTION_CANDIDATES
   .filter((dimension) => {
@@ -605,6 +647,7 @@ const pickBindGroup = device.createBindGroup({
     { binding: 0, resource: { buffer: configBuffer } },
     { binding: 2, resource: { buffer: pickRequestBuffer } },
     { binding: 3, resource: { buffer: pickResultBuffer } },
+    { binding: 6, resource: { buffer: voxelSystem.particleCollisionResources.voxelConfigBuffer } },
     { binding: 30, resource: { buffer: navigationSystem.stateBuffer } },
   ],
 });
@@ -915,6 +958,7 @@ const cpuInput = {
   sculptRadius: 0.05,
   voxelWireframeTint: [1, 1, 1],
   fieldRenderEnabled: true,
+  fieldCullOutsideRenderVolume: false,
   fieldVoxelizeEnabled: false,
   splatEnabled: false,
   splatVoxelizeEnabled: false,
@@ -1746,6 +1790,9 @@ const CONFIG_GROUPS = [
             { value: 5, label: "asteroid" },
           ],
         }),
+        field("threshold", "fractalBRotationB", 3, {
+          min: -10, max: 10, step: 0.001,
+        }),
         subgroup("transform", [
           field("scale", "sceneTranslationScale", 3, {
             min: 0.001, max: 100, step: 0.01,
@@ -2103,9 +2150,9 @@ const CONFIG_GROUPS = [
           subgroup("collector", [
             field("show bounds", "particleCollectorShowBounds", null, { cpuOnly: true, boolean: true }),
             field("method","particleCollectorMethod",null,{cpuOnly:true,integer:true,choices:[
-              {value:0,label:"none"},{value:1,label:"random"},{value:2,label:"motion threshold"}
+              {value:0,label:"none"},{value:1,label:"random"},{value:2,label:"motion threshold"},{value:3,label:"density threshold"}
             ]}),
-            field("motion threshold","particleCollectorThreshold",null,{cpuOnly:true,min:0,max:100,step:0.01}),
+            field("collection threshold","particleCollectorThreshold",null,{cpuOnly:true,min:0,max:100,step:0.01}),
             field("shape","particleCollectorShape",null,{cpuOnly:true,integer:true,choices:[{value:0,label:"box"},{value:1,label:"sphere"},{value:2,label:"camera"}]}),
             subgroup("transform", [
               subgroup("position", [
@@ -2671,7 +2718,13 @@ function restructureConfigGroups() {
 
     const distanceFieldRender =
       removeDirectSubgroup(rendering.fields, "sphere trace");
-    if (distanceFieldRender) distanceFieldRender.name = "distance field";
+    if (distanceFieldRender) {
+      distanceFieldRender.name = "distance field";
+      distanceFieldRender.fields.unshift(field(
+        "cull outside render volume", "fieldCullOutsideRenderVolume", null,
+        { cpuOnly: true, boolean: true }
+      ));
+    }
     const splatRender =
       removeDirectSubgroup(rendering.fields, "gaussian splat");
     const particlesRender =
@@ -4355,6 +4408,9 @@ function configSnapshot() {
       },
       implicitFunction: {
         map: state.implicitMap,
+        // Only this explicit key sets the shared SDF iso-offset. Legacy
+        // gpu.field.threshold and fractalB.rotationB[3] stay ignored.
+        threshold: state.fractalBRotationB[3],
         fractalB: {
           iterations: state.fractalBIterations,
           rotationA: [...state.fractalBRotationA],
@@ -4477,6 +4533,7 @@ function configSnapshot() {
       },
       sources: {
         fieldRender: cpuInput.fieldRenderEnabled,
+        fieldCullOutsideRenderVolume: cpuInput.fieldCullOutsideRenderVolume,
         fieldVoxelize: cpuInput.fieldVoxelizeEnabled,
       },
       motion: {
@@ -4570,7 +4627,7 @@ function configSnapshot() {
           collector: {
             showBounds: cpuInput.particleCollectorShowBounds,
             method: cpuInput.particleCollectorMethod,
-            motionThreshold: cpuInput.particleCollectorThreshold,
+            collectionThreshold: cpuInput.particleCollectorThreshold,
             shape: cpuInput.particleCollectorShape,
             transform: {
               position: [...cpuInput.particleCollectorPosition],
@@ -6011,6 +6068,10 @@ function applyConfig(
   }
   assignVector(state.fractalBRotationA, fractalB.rotationA);
   assignVector(state.fractalBRotationB, fractalB.rotationB);
+  // Threshold used to be a dead/legacy field in older configs. Never inherit
+  // its value from fractalB.rotationB[3] or a previous loaded scene.
+  // Only explicitly-authored modern implicitFunction.threshold may override 0.
+  state.fractalBRotationB[3] = getSdfThreshold(implicitFunction);
   assignVector(state.fractalBRotationC, fractalB.rotationC);
   assignVector(state.fractalBTranslationScale, fractalB.translationScale);
   if (Number.isFinite(fractalB.iterations)) {
@@ -6143,6 +6204,9 @@ function applyConfig(
   if (typeof sources.fieldRender === "boolean") {
     cpuInput.fieldRenderEnabled = sources.fieldRender;
   }
+  // Old configurations intentionally default to the uncropped SDF renderer.
+  cpuInput.fieldCullOutsideRenderVolume =
+    sources.fieldCullOutsideRenderVolume === true;
   if (typeof sources.fieldVoxelize === "boolean") {
     cpuInput.fieldVoxelizeEnabled = sources.fieldVoxelize;
   }
@@ -6357,9 +6421,12 @@ function applyConfig(
   cpuInput.particleCollectorShowBounds = collector.showBounds === true;
   if (Number.isFinite(emitter.rate)) cpuInput.particleEmitterRate = Math.max(0, Math.min(emitter.rate, 262144));
   if (Number.isInteger(emitter.shape)) cpuInput.particleEmitterShape = Math.max(0, Math.min(emitter.shape, 2));
-  if (Number.isInteger(collector.method)) cpuInput.particleCollectorMethod = Math.max(0, Math.min(collector.method, 2));
+  if (Number.isInteger(collector.method)) cpuInput.particleCollectorMethod = Math.max(0, Math.min(collector.method, 3));
   if (Number.isInteger(collector.shape)) cpuInput.particleCollectorShape = Math.max(0, Math.min(collector.shape, 2));
-  if (Number.isFinite(collector.motionThreshold)) cpuInput.particleCollectorThreshold = Math.max(0, Math.min(collector.motionThreshold, 100));
+  // Old configurations used motionThreshold; the same coefficient now also sets density.
+  const collectionThreshold = Number.isFinite(collector.collectionThreshold)
+    ? collector.collectionThreshold : collector.motionThreshold;
+  if (Number.isFinite(collectionThreshold)) cpuInput.particleCollectorThreshold = Math.max(0, Math.min(collectionThreshold, 100));
   for (const [target, source] of [
     [cpuInput.particleEmitterVelocity, emitter.velocity],
     [cpuInput.particleEmitterNoise, emitter.noise],
@@ -7863,7 +7930,7 @@ function renameLibraryEntry(entry) {
   return true;
 }
 
-function exportConfigurationBundle(prefix = "fox-configurations") {
+function exportConfigurationBundle(prefix = "fox-configurations", { includeAllQuicks = false } = {}) {
   const exportedAt = new Date().toISOString();
   const bundle = {
     kind: "fox-configuration-library",
@@ -7878,7 +7945,7 @@ function exportConfigurationBundle(prefix = "fox-configurations") {
     })(),
     library: {
       version: CONFIG_LIBRARY_VERSION,
-      entries: readConfigLibrary(),
+      entries: selectFoxExportEntries(readConfigLibrary(), { includeAllQuicks }),
     },
     demos: {
       version: PRESET_STORAGE_VERSION,
@@ -7933,7 +8000,7 @@ function importConfigurationBundle() {
         ? {entries:plan.presets, added:plan.presets.length, skipped:0}
         : mergeFoxEntries(readPresetStore(), plan.presets, "presets");
       // A separate download captures the prior live state and complete library.
-      exportConfigurationBundle("fox-before-import");
+      exportConfigurationBundle("fox-before-import", { includeAllQuicks: true });
       backup = [CONFIG_LIBRARY_STORAGE_KEY, PRESET_STORAGE_KEY, CONFIG_STORAGE_KEY]
         .map(key => [key, localStorage.getItem(key)]);
       recordConfigHistory("import:" + file.name, false);
@@ -8108,7 +8175,7 @@ function renderConfigPanelMode() {
   if (configurationMode) {
     controlsTitleText.textContent =
       "FOX CONFIGURATION \u00b7 v" + FOX_BUILD_VERSION;
-    configActions.append(saveConfigButton, loadConfigButton, configModeButton("IMPORT FILE", importConfigurationBundle), configStatus);
+    configActions.append(saveConfigButton, loadConfigButton, configStatus);
     configFooter.append(undoConfigButton, redoConfigButton);
     return;
   }
@@ -8385,7 +8452,8 @@ function rebuildTargets() {
     usage:
       GPUTextureUsage.STORAGE_BINDING |
       GPUTextureUsage.TEXTURE_BINDING |
-      GPUTextureUsage.RENDER_ATTACHMENT,
+      GPUTextureUsage.RENDER_ATTACHMENT |
+      GPUTextureUsage.COPY_SRC,
   });
   fieldView = fieldTexture.createView();
 
@@ -8395,9 +8463,18 @@ function rebuildTargets() {
     format: "r32float",
     usage:
       GPUTextureUsage.STORAGE_BINDING |
-      GPUTextureUsage.TEXTURE_BINDING,
+      GPUTextureUsage.TEXTURE_BINDING |
+      GPUTextureUsage.COPY_SRC,
   });
   fieldDepthView = fieldDepthTexture.createView();
+  gpuMemoryInspector.registerTexture("field-color", fieldTexture, {
+    name:"Render Pass / Field Color", width:renderWidth, height:renderHeight,
+    format:"rgba8unorm", writer:"field shader + compositing"
+  });
+  gpuMemoryInspector.registerTexture("field-depth", fieldDepthTexture, {
+    name:"Render Pass / Field Depth", width:renderWidth, height:renderHeight,
+    format:"r32float", writer:"field shader"
+  });
 
   voxelSystem.createRenderBindGroup(fieldView, fieldDepthView);
   sceneGuides.setDepthView(fieldDepthView);
@@ -8476,10 +8553,10 @@ const travel = {
 
 async function initializePublishedConfigurations() {
   const bundleMarkerKey = "fox.published.bundle";
-  const bundleVersion = "2026-10-20T23:32:36.804Z";
+  const bundleVersion = "2026-10-21T22:00:00Z-helios";
   try {
     if (localStorage.getItem(bundleMarkerKey) === bundleVersion) return;
-    const response = await fetch("./fox-configurations.json?v=20261020-194", {
+    const response = await fetch("./fox-configurations.json?v=20261021-helios", {
       cache: "no-store",
       signal: AbortSignal.timeout(10000),
     });
@@ -8514,6 +8591,12 @@ async function initializePublishedConfigurations() {
   }
 }
 
+// Initialize status metrics before any saved configuration refreshes the HUD.
+let cameraMeasuredVelocity = 0;
+let cameraVelocitySamplePosition = [...state.cameraPosition.slice(0, 3)];
+let cameraVelocitySampleTime = performance.now();
+const keys = new Set();
+
 let encodingRestartSnapshot = null;
 try {
   encodingRestartSnapshot = sessionStorage.getItem("fox.encodingRestart");
@@ -8527,11 +8610,6 @@ if (cpuInput.demoModeOnReload) {
   cpuInput.demoModeEnabled = true;
 }
 refreshConfigHistoryButtons();
-
-let cameraMeasuredVelocity = 0;
-let cameraVelocitySamplePosition = [...state.cameraPosition.slice(0, 3)];
-let cameraVelocitySampleTime = performance.now();
-const keys = new Set();
 
 function scheduleParticleStartupReset() {
   window.setTimeout(() => {
@@ -9669,7 +9747,9 @@ function updateInteractionCrosshair(now) {
 }
 
 
+let orbitCollisionTarget = null;
 function updateCamera(dt, suppressMovement = false) {
+  orbitCollisionTarget = null;
   const cp = Math.cos(camera.pitch);
   const forward = normalize3([
     Math.sin(camera.yaw) * cp,
@@ -9714,10 +9794,16 @@ function updateCamera(dt, suppressMovement = false) {
       camera.orbitTarget[1] - forward[1] * camera.orbitRadius,
       camera.orbitTarget[2] - forward[2] * camera.orbitRadius,
     ];
-    state.cameraPosition[0] = nextPosition[0];
-    state.cameraPosition[1] = nextPosition[1];
-    state.cameraPosition[2] = nextPosition[2];
-    navigationSystem.setPosition(nextPosition);
+    if (cpuInput.collisionDistanceFieldEnabled || cpuInput.collisionVoxelsEnabled) {
+      // Orbit must never teleport through the scene when collision is on.
+      // Ask the existing GPU navigation kernel to resolve the orbit target.
+      orbitCollisionTarget = nextPosition;
+    } else {
+      state.cameraPosition[0] = nextPosition[0];
+      state.cameraPosition[1] = nextPosition[1];
+      state.cameraPosition[2] = nextPosition[2];
+      navigationSystem.setPosition(nextPosition);
+    }
     camera.velocity.fill(0);
     return [0, 0, 0];
   }
@@ -10051,17 +10137,22 @@ function frame(now) {
     movement,
     collisionDistanceField: cpuInput.collisionDistanceFieldEnabled,
     collisionVoxels: cpuInput.collisionVoxelsEnabled,
-    travelTarget: travelIntent.target,
-    travelAlpha: travelIntent.alpha,
+    travelTarget: travelIntent.active ? travelIntent.target : orbitCollisionTarget,
+    travelAlpha: travelIntent.active ? travelIntent.alpha :
+      (orbitCollisionTarget ? 1 : 0),
   });
   rebuildTargets();
 
   state.frame++;
+  gpuMemoryInspector.setFrame(state.frame);
   state.time = now * 0.001;
   state.resolution[0] = renderWidth;
   state.resolution[1] = renderHeight;
   state.sourceControl[0] =
     cpuInput.fieldRenderEnabled ? 1 : 0;
+  // The fourth component of voxelFieldColor is reserved and available in
+  // Config already; no new buffer/bindings needed for the SDF render flag.
+  state.voxelFieldColor[3] = cpuInput.fieldCullOutsideRenderVolume ? 1 : 0;
   state.sourceControl[1] = cpuInput.fieldVoxelizeEnabled ? 1 : 0;
   // Distinguish an explicitly selected Gaussian source from a published XYZ
   // source: the latter keeps the shared source flag on independently.
@@ -10194,7 +10285,7 @@ function frame(now) {
         mouse: { position: cpuInput.particleEmitterMousePosition, rotation: cpuInput.particleEmitterMouseRotation, scale: cpuInput.particleEmitterMouseScale },
       },
       collector: {
-        method: cpuInput.particleCollectorMethod, motionThreshold: cpuInput.particleCollectorThreshold,
+        method: cpuInput.particleCollectorMethod, collectionThreshold: cpuInput.particleCollectorThreshold,
         shape: cpuInput.particleCollectorShape,
         transform: { position: cpuInput.particleCollectorPosition, rotation: cpuInput.particleCollectorRotation, scale: cpuInput.particleCollectorScale },
       },
@@ -10541,6 +10632,7 @@ function frame(now) {
       "WASDQE / Z reset / right faster / X or left slower / up-down sculpt / shift turbo";
   }
 
+  gpuMemoryInspector.renderGpu();
   animationFrameId = requestAnimationFrame(frame);
 }
 
@@ -10764,6 +10856,10 @@ document.addEventListener("visibilitychange", () => {
   }
 });
 
+startupProgress?.update("Rendering first frame…", 98);
 rebuildTargets();
 startRendering();
 window.__foxReady = true;
+// The rendering callback was queued by startRendering(); dismiss the overlay
+// after it has had an opportunity to submit the first real scene frame.
+requestAnimationFrame(() => startupProgress?.complete());

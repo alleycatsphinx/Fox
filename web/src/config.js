@@ -1,5 +1,14 @@
 export const CONFIG_BYTES = 784;
 
+// Configs predating explicit SDF threshold could carry nonzero values in
+// gpu.field.threshold or fractalB.rotationB[3]. Those slots never affected
+// their rendered surface, so old scenes must continue to load at threshold 0.
+export function getSdfThreshold(implicitFunction) {
+  return Number.isFinite(implicitFunction?.threshold)
+    ? implicitFunction.threshold : 0;
+}
+
+
 // One canonical host layout mirrored exactly by Config in WGSL.
 // All vec3-like values are stored as vec4-aligned fields.
 export const CONFIG = Object.freeze({

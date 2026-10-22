@@ -25,7 +25,7 @@ const context = {
   voxelizePipeline: pipeline("voxelize"),
   voxelFinalizePipeline: pipeline("finalize"),
   uniformBuffer: {}, splatBuffer: {}, orderBuffer: {},
-  projectedBuffer: {}, activeCameraBuffer: {},
+  projectedBuffer: {}, activeCameraBuffer: {}, shBuffer: {},
   voxelBuffer: {}, opticalDepthBuffer: {},
   fieldDepthView: {name:"depth"},
   particleSurfaceError: "",
@@ -35,12 +35,14 @@ const setup = `let projectBindGroup, renderBindGroup, particleSurfaceBindGroup, 
 let clearBindGroup, voxelizeBindGroup, voxelFinalizeBindGroup;
 ` + source.slice(begin, end) + `
 rebuildBindGroups();
-globalThis.bindings={normal:renderBindGroup,particleSurface:particleSurfaceBindGroup,xyz:xyzRenderBindGroup};
+globalThis.bindings={project:projectBindGroup,normal:renderBindGroup,particleSurface:particleSurfaceBindGroup,xyz:xyzRenderBindGroup};
 `;
 vm.runInNewContext(setup, context);
+assert.equal(context.bindings.project.layout.owner, "project");
 assert.equal(context.bindings.normal.layout.owner, "normal");
 assert.equal(context.bindings.particleSurface.layout.owner, "particle-surface");
 assert.equal(context.bindings.xyz.layout.owner, "xyz");
+assert.deepEqual([...context.bindings.project.entries.map(x=>x.binding)], [0, 1, 3, 6, 8, 9]);
 assert.deepEqual([...context.bindings.normal.entries.map(x=>x.binding)], [0, 5, 7, 8]);
 assert.deepEqual([...context.bindings.particleSurface.entries.map(x=>x.binding)], [0, 5, 7, 8]);
 assert.deepEqual([...context.bindings.xyz.entries.map(x=>x.binding)], [0, 7, 8]);

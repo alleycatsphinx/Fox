@@ -9,6 +9,7 @@ const fieldShader = await readFile(new URL("../src/shaders/field.wgsl", import.m
 const voxelHost = await readFile(new URL("../src/voxel.js", import.meta.url), "utf8");
 const mainHost = await readFile(new URL("../src/main.js", import.meta.url), "utf8");
 const sortWorker = await readFile(new URL("../src/splat-sort-worker.js", import.meta.url), "utf8");
+const indexHtml = await readFile(new URL("../index.html", import.meta.url), "utf8");
 
 assert.match(splatHost, /SPLAT_RECORD_BYTES = 32/);
 assert.match(splatHost, /parseSplatBuffer/);
@@ -17,7 +18,7 @@ assert.match(splatHost, /loadFile/);
 assert.match(splatHost, /\{ onLoadProgress = null \} = \{\}/);
 assert.match(splatHost, /async function readLoadStream\([\s\S]*generation,[\s\S]*signal = null/);
 assert.match(splatHost, /activeLoadAbortController\.abort\(superseded\)/);
-assert.match(splatHost, /activeLoadReader\.cancel\(superseded\)/);
+assert.match(splatHost, /activeLoadReader\.cancel\(\"Superseded Gaussian load\"\)\.catch\(\(\) => \{\}\)/);
 assert.match(splatHost, /if \(!loadIsCurrent\(generation\)\) return/);
 assert.match(splatHost, /fetch\(fetchUrl, \{ mode: "cors", signal \}\)/);
 assert.match(splatHost, /error\?\.name !== "AbortError"/);
@@ -71,9 +72,20 @@ assert.match(
 );
 assert.match(splatHost, /byType\.get\("gs_point_cloud"\)/);
 assert.match(splatHost, /byType\.get\("gs_point_cloud_meta"\)/);
+assert.match(splatHost, /const resolved = fullPly \?\? directPly/);
+assert.match(splatHost, /SH_PACKED_U32_PER_SPLAT = 23/);
+assert.match(splatHost, /binding: 9, resource: \{ buffer: shBuffer \}/);
+assert.match(splatHost, /Splat \/ Sorted Render Target[\s\S]*format: "rgba16float"/);
+assert.match(splatHost, /Splat \/ Composite[\s\S]*format: "rgba8unorm"/);
+assert.match(splatShader, /@binding\(9\) var<storage, read> splatShPacked/);
+assert.match(splatShader, /unpack2x16float/);
+assert.match(splatShader, /fn sphericalHarmonicColor/);
+assert.match(splatShader, /SH_C3_6/);
 assert.match(splatHost, /Quantized Gaussian PLY requires Luma/);
 assert.match(splatHost, /const lumaQuantization/);
-assert.match(splatHost, /const fetchUrl = luma\?\.url \?\? trimmed/);
+assert.match(splatHost, /let fetchUrl = luma\?\.url \?\? trimmed/);
+assert.match(splatHost, /fallbackUrl:/);
+assert.match(splatHost, /fetchUrl = luma\.fallbackUrl/);
 assert.match(splatHost, /type: "recycle"/);
 assert.match(
   splatHost,
@@ -138,10 +150,67 @@ assert.ok(Math.abs(parsedPly.data[3] - 0.5) < 1e-6);
 assert.ok(Math.abs(parsedPly.data[4] - 2) < 1e-6);
 assert.ok(Math.abs(parsedPly.data[5] - 3) < 1e-6);
 assert.ok(Math.abs(parsedPly.data[6] - 4) < 1e-6);
-assert.ok(Math.abs(parsedPly.data[8] - 0.5) < 1e-6);
+assert.ok(Math.abs(parsedPly.data[8]) < 1e-6);
+assert.equal(parsedPly.data[11], 1);
 assert.deepEqual(Array.from(parsedPly.data.slice(12, 16)), [0, 0, 0, 1]);
 assert.deepEqual(parsedPly.boundsMin, [1, 2, 3]);
 assert.deepEqual(parsedPly.boundsMax, [1, 2, 3]);
+
+const shProperties = Array.from({ length: 45 }, (_, index) =>
+  `property float f_rest_${index}`
+);
+const shHeader = [
+  "ply",
+  "format binary_little_endian 1.0",
+  "element vertex 1",
+  "property float x",
+  "property float y",
+  "property float z",
+  "property float f_dc_0",
+  "property float f_dc_1",
+  "property float f_dc_2",
+  ...shProperties,
+  "property float opacity",
+  "property float scale_0",
+  "property float scale_1",
+  "property float scale_2",
+  "property float rot_0",
+  "property float rot_1",
+  "property float rot_2",
+  "property float rot_3",
+  "end_header",
+  "",
+].join("\n");
+const shRest = new Float32Array(45);
+shRest[0] = 1;
+shRest[15] = 2;
+shRest[30] = 3;
+const shRecord = new Float32Array([
+  0, 0, 0,
+  0.1, 0.2, 0.3,
+  ...shRest,
+  0,
+  0, 0, 0,
+  1, 0, 0, 0,
+]);
+const shHeaderBytes = new TextEncoder().encode(shHeader);
+const shBytes = new Uint8Array(shHeaderBytes.byteLength + shRecord.byteLength);
+shBytes.set(shHeaderBytes, 0);
+shBytes.set(new Uint8Array(shRecord.buffer), shHeaderBytes.byteLength);
+const parsedSh = parseGaussianSplatBuffer(shBytes.buffer);
+assert.equal(parsedSh.shDegree, 3);
+assert.equal(parsedSh.shData.length, 23);
+const halfToFloat = (bits) => {
+  const sign = (bits & 0x8000) ? -1 : 1;
+  const exponent = (bits >>> 10) & 0x1f;
+  const fraction = bits & 0x3ff;
+  if (exponent === 0) return sign * Math.pow(2, -14) * (fraction / 1024);
+  if (exponent === 0x1f) return fraction ? NaN : sign * Infinity;
+  return sign * Math.pow(2, exponent - 15) * (1 + fraction / 1024);
+};
+assert.equal(halfToFloat(parsedSh.shData[0] & 0xffff), 1);
+assert.equal(halfToFloat(parsedSh.shData[0] >>> 16), 2);
+assert.equal(halfToFloat(parsedSh.shData[1] & 0xffff), 3);
 function makeZip(entries) {
   const localParts = [];
   const centralParts = [];
@@ -293,7 +362,8 @@ assert.ok(Math.abs(parsedLuma.data[3] - 0.5) < 1e-6);
 assert.ok(Math.abs(parsedLuma.data[4] - 2) < 1e-6);
 assert.ok(Math.abs(parsedLuma.data[5] - 3) < 1e-6);
 assert.ok(Math.abs(parsedLuma.data[6] - 4) < 1e-6);
-assert.ok(Math.abs(parsedLuma.data[8] - 0.5) < 1e-6);
+assert.ok(Math.abs(parsedLuma.data[8]) < 1e-6);
+assert.equal(parsedLuma.data[11], 1);
 assert.deepEqual(Array.from(parsedLuma.data.slice(12, 16)), [0, 0, 0, 1]);
 
 assert.match(splatShader, /fn worldCenter/);
@@ -340,7 +410,9 @@ assert.match(mainHost, /splatSourceNormalization,[\s\S]*cpuInput\.splatSourceUrl
 assert.match(splatShader, /outputResolutionVoxel/);
 assert.match(splatShader, /const VOXEL_DIM: u32 = 128u/);
 assert.match(fieldShader, /const SPLAT_VOXEL_DIM: u32 = 128u/);
-assert.match(sortWorker, /BIN_COUNT = 16384/);
+assert.match(sortWorker, /BIN_COUNT = 65536/);
+assert.match(mainHost, /splatSortHz: 120/);
+assert.match(splatHost, /sortHz = 120/);
 assert.match(sortWorker, /for \(let bin = BIN_COUNT - 1; bin >= 0; bin--\)/);
 assert.match(sortWorker, /type === "geometry"/);
 assert.match(sortWorker, /candidateWorld/);
@@ -603,7 +675,7 @@ assert.match(
 );
 assert.match(
   splatHost,
-  /activeLoadReader\.cancel\(superseded\)/
+  /activeLoadReader\.cancel\(\"Superseded Gaussian load\"\)\.catch\(\(\) => \{\}\)/
 );
 assert.match(
   mainHost,
@@ -630,3 +702,23 @@ assert.match(
   mainHost,
   /window\.addEventListener\("unhandledrejection"[\s\S]*isIntentionalAbortError\(event\.reason\)[\s\S]*event\.preventDefault\(\)/
 );
+
+// Deferred Gaussian loading and split Gaussian diagnostic.
+assert.match(mainHost, /field\("download on load", "splatDownloadOnLoad"/);
+assert.match(mainHost, /field\("split gaussian", "splatSplitCompare"/);
+assert.match(mainHost, /async function ensureConfiguredSplatLoaded\(reason = "scene"\)/);
+assert.match(mainHost, /cpuInput\.splatDownloadOnLoad \|\| splatRequiredByScene/);
+assert.match(mainHost, /downloadOnLoad: cpuInput\.splatDownloadOnLoad/);
+assert.match(mainHost, /splitCompare: cpuInput\.splatSplitCompare/);
+assert.match(mainHost, /return \(cpuInput\.voxelSplitCompare \|\| cpuInput\.splatSplitCompare\) \? 2 : 1/);
+assert.match(mainHost, /cpuInput\.fieldRenderEnabled \? 1 : 0/);
+assert.match(mainHost, /const xyzOnly = cpuInput\.splatSplitCompare \|\|/);
+assert.match(splatHost, /splitCompare = false/);
+assert.match(splatHost, /boundsMin\[2\], splitCompare \? 1 : 0/);
+assert.match(
+  splatShader,
+  /splatUniforms\.boundsMin\.w > 0\.5[\s\S]*in\.position\.x >= splatUniforms\.resolutionFovOpacity\.x \* 0\.5/
+);
+assert.match(indexHtml, /const intentionalAbort = \(error, message = ""\)/);
+assert.match(indexHtml, /Superseded Gaussian load/);
+assert.match(indexHtml, /unhandledrejection[\s\S]*intentionalAbort\(reason\)[\s\S]*event\.preventDefault\(\)/);

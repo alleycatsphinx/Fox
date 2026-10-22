@@ -7,8 +7,8 @@ const shader = await readFile(new URL("../src/shaders/field.wgsl", import.meta.u
 const html = await readFile(new URL("../index.html", import.meta.url), "utf8");
 
 assert.equal(CONFIG_BYTES, 784);
-assert.match(main, /CONFIG_SCHEMA_VERSION = 43/);
-const schemaDeclarationIndex = main.indexOf("const CONFIG_SCHEMA_VERSION = 43;");
+assert.match(main, /CONFIG_SCHEMA_VERSION = 45/);
+const schemaDeclarationIndex = main.indexOf("const CONFIG_SCHEMA_VERSION = 45;");
 const schemaFirstUseIndex = main.indexOf('version: CONFIG_SCHEMA_VERSION', schemaDeclarationIndex);
 assert.ok(schemaDeclarationIndex >= 0);
 assert.ok(schemaFirstUseIndex > schemaDeclarationIndex);
@@ -33,6 +33,9 @@ assert.match(main, /function migrateV39ToV40/);
 assert.match(main, /function migrateV40ToV41/);
 assert.match(main, /function migrateV41ToV42/);
 assert.match(main, /function migrateV42ToV43/);
+assert.match(main, /function migrateV43ToV44/);
+assert.match(main, /if \(migratedSplat\.sortHz === 30\) migratedSplat\.sortHz = 120/);
+assert.match(main, /splatSortHz: 120/);
 assert.match(main, /e\.code === "KeyP"/);
 assert.match(main, /function togglePause\(\)/);
 assert.match(main, /if \(paused\) return/);
@@ -119,8 +122,8 @@ assert.doesNotMatch(main, /subgroup\("rotation of rotation"/);
 
 const thresholdControls = main.match(/field\("threshold", "field", 0/g) ?? [];
 assert.equal(thresholdControls.length, 0);
-assert.doesNotMatch(shader, /thresholdOffset|thresholdScale|shiftedDistance/);
-assert.match(shader, /localSample\.distance \* worldScale/);
+assert.match(shader, /let shiftedDistance = localSample\.distance - threshold/);
+assert.match(shader, /shiftedDistance \* worldScale/);
 assert.match(main, /fieldToggle\.label = "distance field"/);
 assert.match(main, /distanceFieldRender\.name = "distance field"/);
 assert.match(main, /nestedConfigGroup\(ui\)/);
@@ -237,6 +240,7 @@ assert.match(main, /function migrateV39ToV40\(/);
 assert.match(main, /function migrateV40ToV41\(/);
 assert.match(main, /function migrateV41ToV42\(/);
 assert.match(main, /function migrateV42ToV43\(/);
+assert.match(main, /function migrateV43ToV44\(/);
 assert.match(main, /voxelShading: \{/);
 
 assert.match(main, /field\("splats", "particleSplatsEnabled"/);
@@ -319,7 +323,7 @@ assert.match(main, /function quickLoadConfiguration\(\)/);
 assert.match(main, /function exportConfigurationBundle/);
 assert.match(main, /function importConfigurationBundle/);
 assert.match(main, /kind: "fox-configuration-library"/);
-assert.match(main, /exportConfigurationBundle\("fox-before-import"\)/);
+assert.match(main, /exportConfigurationBundle\("fox-before-import", \{ includeAllQuicks: true \}\)/);
 assert.match(html, /id="preset-modal" hidden/);
 assert.doesNotMatch(html, /id="save-preset"/);
 assert.match(html, /id="preset-list"/);

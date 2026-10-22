@@ -133,7 +133,7 @@ assert.match(main, /fluidSystem\.updateFrame/);
 assert.match(main, /fluidSystem\.setFieldDepthView/);
 assert.match(main, /fluidSystem\.requestReset/);
 assert.match(main, /function migrateV33ToV34/);
-assert.match(main, /CONFIG_SCHEMA_VERSION = 43/);
+assert.match(main, /CONFIG_SCHEMA_VERSION = 45/);
 
 assert.match(field, /havePreviousDistance/);
 assert.match(field, /crossingT = mix\(previousT, localT, alpha\)/);

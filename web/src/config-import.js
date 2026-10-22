@@ -15,6 +15,28 @@ export function normalizeFoxImport(data,migrate){
  const state=bare?{currentConfig:data}:data;
  return {kind:bare?"single-config":kind,currentConfig:state.currentConfig==null?null:config(state.currentConfig,"Current"),savedConfig:state.savedConfig==null?null:config(state.savedConfig,"Saved"),libraryEntries:kind==="fox-configuration-library"?entries(data.library?.entries):null,presets:kind==="fox-configuration-library"?(data.demos?.presets===undefined?null:presets(data.demos.presets)):kind==="fox-state-export"?(data.presetStore?.presets===undefined?null:presets(data.presetStore.presets)):null};
 }
+// Preserve the full library in storage. Ordinary exported bundles keep every
+// sub/full configuration but only the most recently updated quicksave.
+// Returning entries in their original order also preserves display order on import.
+export function selectFoxExportEntries(entries, { includeAllQuicks = false } = {}) {
+ const source = Array.isArray(entries) ? entries : [];
+ if (includeAllQuicks) return [...source]; // lossless pre-import safety backup
+ let latestIndex = -1;
+ let latestTime = "";
+ for (let index = 0; index < source.length; index++) {
+  const entry = source[index];
+  if (entry?.kind !== "quick") continue;
+  const time = String(entry.updatedAt ?? entry.createdAt ?? "");
+  if (latestIndex < 0 || time > latestTime) {
+   latestIndex = index;
+   latestTime = time;
+  }
+ }
+ return source.filter((entry, index) =>
+  entry?.kind !== "quick" || index === latestIndex
+ );
+}
+
 export function mergeFoxEntries(existing,incoming,type){
  const out=[...existing],ids=new Set(existing.map(x=>x.id)),key=x=>type==="library"?x.kind+"|"+x.path+"|"+x.name.toLowerCase():x.name.toLowerCase(),keys=new Set(existing.map(key));let added=0,skipped=0;
  for(const x of incoming){const k=key(x);if(ids.has(x.id)||keys.has(k)){skipped++;continue}out.push(x);ids.add(x.id);keys.add(k);added++}

@@ -1,0 +1,25 @@
+name: FOX Release Validation
+on:
+  push:
+    branches:
+      - release/fox-v199-source-20261022
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Check JavaScript syntax
+        run: node --check web/src/main.js
+      - name: FOX regression suite
+        run: node --test web/tests/*.mjs
+      - name: FOX Chrome bridge unit tests
+        run: node --test tools/fox-chrome-kit/test/bridge.test.mjs

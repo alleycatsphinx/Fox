@@ -130,7 +130,7 @@ export function createParticleSystem(
   const particleBuffer = device.createBuffer({
     label: "Particles / State",
     size: PARTICLE_MAX_COUNT * PARTICLE_STATE_BYTES,
-    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
   });
   const cellHeadBuffer = device.createBuffer({
     label: "Particles / Cell Heads 64^3",
@@ -146,7 +146,7 @@ export function createParticleSystem(
   const neighborBuffer = device.createBuffer({
     label: "Particles / Nearest Neighbors",
     size: PARTICLE_MAX_COUNT * PARTICLE_NEIGHBOR_SLOTS * 4,
-    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
   });
   const neighborScratchBuffer = device.createBuffer({
     label: "Particles / Neighbor Relaxation Scratch",
@@ -161,7 +161,7 @@ export function createParticleSystem(
   const agentStateBuffer = device.createBuffer({
     label: "Particles / Agent State",
     size: PARTICLE_MAX_COUNT * 16,
-    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
   });
   const agentScratchBuffer = device.createBuffer({
     label: "Particles / Agent State Scratch",
@@ -1153,7 +1153,7 @@ export function createParticleSystem(
     emissionTick = (emissionTick + 1) >>> 0;
     lu32.set([emissionBudget, collectionMethod, emitterShape, collectorShape], 0);
     lf32.set([
-      Math.max(Number(collector.motionThreshold) || 0, 0),
+      Math.max(Number(collector.collectionThreshold ?? collector.motionThreshold) || 0, 0),
       Math.min(rate * emissionDelta / Math.max(count, 1), 1),
       emissionTick, Math.max(radius, 1e-6),
     ], 4);
@@ -1691,6 +1691,7 @@ export function createParticleSystem(
     get edgeEnabled() { return edgeEnabled; },
     get stateBuffer() { return particleBuffer; },
     get neighborBuffer() { return neighborBuffer; },
+    get agentStateBuffer() { return agentStateBuffer; },
     get cellCount() { return PARTICLE_CELL_COUNT; },
   };
 }

@@ -26,7 +26,9 @@ const opts = {
   sceneGridResolution: 16, sceneGridFade: 0.5,
 };
 guides.update(opts, [-0.5,-0.5,-0.5], [0.5,0.5,0.5]);
-assert.equal(buffers[0].size, 80);
+assert.equal(buffers[0].size, 160);
+assert.equal(buffers[1].size, 160);
+assert.equal(buffers[2].size, 160);
 assert.equal(updates.length, 1);
 assert.deepEqual(updates[0].slice(12,15), [-0.5,-0.5,-0.5]);
 const encoder = { beginRenderPass() {
@@ -55,11 +57,39 @@ opts.sceneGridEnabled = false;
 guides.encode(encoder, colorView, opts);
 assert.equal(drawCalls.length, drawCount);
 
+opts.particleEmitterShowBounds = true;
+opts.particleCollectorShowBounds = true;
+opts.particleEmitterShape = 0;
+opts.particleCollectorShape = 2;
+opts.particleEmitterPosition = [1,2,3];
+opts.particleEmitterRotation = [0,0,0];
+opts.particleEmitterScale = [0.2,0.3,0.4];
+opts.particleEmitterMousePosition = [0,0,0];
+opts.particleEmitterMouseRotation = [0,0,0];
+opts.particleEmitterMouseScale = [1,1,1];
+opts.particleCollectorPosition = [0,0,-2];
+opts.particleCollectorRotation = [0,0,0];
+opts.particleCollectorScale = [0.5,0.5,0.5];
+guides.update(opts, [-0.5,-0.5,-0.5], [0.5,0.5,0.5], [1,2,3], [0,0,-1]);
+assert.equal(updates.length, 5);
+assert.equal(updates[3][23], 0, "emitter shape 0 uses box edges");
+assert.equal(updates[4][23], 2, "camera collector uses circle edges");
+assert.ok(Math.abs(updates[4][22] - 1) < 1e-6, "collector is camera-relative");
+guides.encode(encoder, colorView, opts);
+assert.deepEqual(drawCalls.slice(-2), [
+  ["Scene Guides / Particle Volume Bounds", 24],
+  ["Scene Guides / Particle Volume Bounds", 192],
+]);
+assert.match(source, /fn particleVolumeVertex/);
+assert.match(source, /fn particleVolumeFragment/);
 const main = await readFile(new URL("../src/main.js", import.meta.url), "utf8");
 const html = await readFile(new URL("../index.html", import.meta.url), "utf8");
 assert(main.includes("createGpuSceneGuides("));
 assert(main.includes("sceneGuides.setDepthView(fieldDepthView)"));
-assert(main.includes("sceneGuides.update(cpuInput, voxelSystem.volumeMin, voxelSystem.volumeMax)"));
+assert(main.includes("sceneGuides.update(cpuInput, voxelSystem.volumeMin, voxelSystem.volumeMax,"));
+assert(main.includes("particleEmitterShowBounds"));
+assert(main.includes("particleCollectorShowBounds"));
+assert.match(main, /enabled: \(\) => cpuInput\.sceneCubeEnabled \|\| cpuInput\.sceneGridEnabled \|\|[\s\S]*cpuInput\.particleEmitterShowBounds \|\| cpuInput\.particleCollectorShowBounds/);
 const fieldStart = main.indexOf('    name: "field",');
 const guidesStart = main.indexOf('    name: "scene-guides",');
 const splatStart = main.indexOf('    name: "splat-render",');

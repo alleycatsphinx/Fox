@@ -104,7 +104,7 @@ assert.match(xyzEntry,/xyzIndependentPages\[XYZ_VOXEL_COUNT \+ 1u \+ index\]/);
 assert.doesNotMatch(xyzEntry,/voxelizePage\(/,
   "standalone XYZ entry must not call conventional materializer");
 assert.match(field,/voxelizePage\(pageCoord, localIndex, false\)/);
-assert.match(host,/const xyzOnly = xyzMerged/);
+assert.match(host,/const xyzOnly = cpuInput\.splatSplitCompare \|\|[\s\S]*xyzMerged/);
 assert.match(host,/cpuInput\.voxelRefinementEnabled/);
 assert.match(host,/cpuInput\.voxelRefinementDepth/);
 assert.match(field,/return sampleMake\(1e6, 1e6, 1e6, 0u\)/);

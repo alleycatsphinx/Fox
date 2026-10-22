@@ -1,4 +1,4 @@
-import { GAUSSIAN_ENCODING_DIM } from "./encoding.js?v=20261020-194";
+import { GAUSSIAN_ENCODING_DIM } from "./encoding.js?v=20261021-195";
 const SPLAT_RECORD_BYTES = 32;
 const GPU_RECORD_FLOATS = 16;
 const GPU_RECORD_BYTES = GPU_RECORD_FLOATS * 4;
@@ -839,11 +839,11 @@ export async function createGaussianSplatSystem(
   }
 
   const [shaderCode, compositeCode] = await Promise.all([
-    fetch("./src/shaders/splat.wgsl?v=20261020-194", { cache: "no-store" }).then((response) => {
+    fetch("./src/shaders/splat.wgsl?v=20261021-195", { cache: "no-store" }).then((response) => {
       if (!response.ok) throw new Error("splat.wgsl: " + response.status);
       return response.text();
     }),
-    fetch("./src/shaders/splat-composite.wgsl?v=20261020-194").then((response) => {
+    fetch("./src/shaders/splat-composite.wgsl?v=20261021-195").then((response) => {
       if (!response.ok) throw new Error("splat-composite.wgsl: " + response.status);
       return response.text();
     }),
@@ -903,7 +903,7 @@ export async function createGaussianSplatSystem(
   });
 
   const sortWorker = new Worker(
-    "./src/splat-sort-worker.js?v=20261020-194",
+    "./src/splat-sort-worker.js?v=20261021-195",
     { name: "Fox Splat Depth Sort" }
   );
   let sortGeneration = 0;

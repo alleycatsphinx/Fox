@@ -97,6 +97,36 @@
       0% { left:-32%; }
       100% { left:100%; }
     }
+    #fox-startup {
+      position:fixed; left:50%; top:50%; transform:translate(-50%,-50%);
+      z-index:110; width:min(360px,calc(100vw - 30px)); box-sizing:border-box;
+      padding:16px 18px; border:1px solid rgb(255 255 255 / .23);
+      background:rgb(8 12 18 / .94); box-shadow:0 18px 52px rgb(0 0 0 / .6);
+      backdrop-filter:blur(8px); pointer-events:none; user-select:none;
+    }
+    #fox-startup[hidden] { display:none; }
+    #fox-startup-title { font-weight:700; letter-spacing:.13em; color:#e6ddaa; }
+    #fox-startup-stage { margin:8px 0; color:#d8d8dc; font-size:12px; }
+    #fox-startup-track {
+      height:7px; overflow:hidden; background:rgb(255 255 255 / .12);
+      border:1px solid rgb(255 255 255 / .12);
+    }
+    #fox-startup-fill {
+      position:relative; width:3%; height:100%;
+      background:rgb(224 200 113 / .88); transition:width 160ms ease-out;
+    }
+    #fox-startup-fill::after {
+      content:""; position:absolute; inset:0; width:45%;
+      background:linear-gradient(90deg,transparent,rgb(255 255 255 / .28),transparent);
+      animation:fox-startup-shimmer 1.5s ease-in-out infinite;
+    }
+    #fox-startup-hint { margin-top:7px; font-size:10px; opacity:.55; }
+    @keyframes fox-startup-shimmer {
+      from { transform:translateX(-100%); } to { transform:translateX(310%); }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      #fox-startup-fill, #fox-startup-fill::after { transition:none; animation:none; }
+    }
     #demo-preset-status { position:fixed; left:50%; top:12px; transform:translateX(-50%); z-index:18; margin:0; padding:5px 9px; border:1px solid rgb(255 255 255 / .12); background:rgb(0 0 0 / .48); backdrop-filter:blur(5px); font-weight:700; letter-spacing:.05em; pointer-events:none; }
     #stop-demo {
       position:fixed; right:12px; top:12px; z-index:40;
@@ -375,9 +405,41 @@
   </div>
   <button id="stop-demo" type="button" hidden>Stop Demo</button>
   <div id="error"></div>
+  <div id="fox-startup" role="status" aria-live="polite" aria-label="FOX initialization">
+    <div id="fox-startup-title">COMPILING SHADERS</div>
+    <div id="fox-startup-stage">Preparing WebGPU…</div>
+    <div id="fox-startup-track"><div id="fox-startup-fill"></div></div>
+    <div id="fox-startup-hint">Initialization stages · not elapsed-time progress</div>
+  </div>
+  <script>
+    (() => {
+      const overlay = document.querySelector("#fox-startup");
+      const stage = document.querySelector("#fox-startup-stage");
+      const fill = document.querySelector("#fox-startup-fill");
+      let progress = 3;
+      window.__foxStartup = {
+        update(message, value) {
+          if (overlay.hidden) return;
+          stage.textContent = String(message);
+          if (Number.isFinite(value)) {
+            progress = Math.max(progress, Math.min(Math.max(value, 0), 99));
+            fill.style.width = progress + "%";
+          }
+        },
+        complete() {
+          if (overlay.hidden) return;
+          stage.textContent = "Ready";
+          fill.style.width = "100%";
+          overlay.hidden = true;
+        },
+        fail() { overlay.hidden = true; },
+      };
+    })();
+  </script>
   <script>
     (() => {
       const showStartupError = (message) => {
+        window.__foxStartup?.fail();
         const error = document.querySelector("#error");
         if (!error) return;
         const controls = document.querySelector("#controls");
@@ -444,7 +506,7 @@
       });
     })();
   </script>
-  <script src="./deployment-state.js?v=20261020-194"></script>
+  <script src="./deployment-state.js?v=20261021-195"></script>
   <script>
     (() => {
       const deployment = window.__FOX_DEPLOYMENT_STATE;
@@ -472,6 +534,6 @@
       }
     })();
   </script>
-  <script type="module" src="./src/main.js?v=20261020-194"></script>
+  <script type="module" src="./src/main.js?v=20261021-199"></script>
 </body>
 </html>
