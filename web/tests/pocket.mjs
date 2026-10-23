@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {readFileSync} from "node:fs";
+import {Script} from "node:vm";
 import {selectFoxMode, fullFoxUrl, pocketFoxUrl, POCKET_QUALITY,
   clampPocketQuality} from "../src/pocket-profile.js";
 
@@ -53,4 +54,15 @@ test("Pocket renders a constrained interactive sphere/particle scene",()=>{
   assert.match(wgsl,/@fragment fn backgroundFragment/);
   assert.match(wgsl,/fn pointOnSphere/);
   assert.doesNotMatch(wgsl,/var<storage/);
+});
+
+
+test("every inline classic script parses without duplicate declarations",()=>{
+  const inline = html.split("<script>").slice(1).map(part=>part.split("</script>")[0]).filter(Boolean);
+  assert(inline.length >= 3, "expected startup, error-handler and deployment inline scripts");
+  for (const [index, source] of inline.entries()) {
+    assert.doesNotThrow(()=>new Script(source,{filename:"FOX inline script "+index}));
+  }
+  // The deployment seed must not overwrite a Pocket visitor's saved config.
+  assert.equal(html.split("const phone = ").length-1,1);
 });

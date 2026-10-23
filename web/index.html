@@ -565,12 +565,6 @@
       const tablet = /iPad|Android/i.test(ua) &&
         matchMedia("(pointer: coarse)").matches && innerWidth <= 900;
       if (foxMode === "pocket" || (foxMode !== "full" && (phone || tablet))) return;
-      // Pocket does not seed or replace a visitor's full configuration.
-      const forcedMode = new URLSearchParams(location.search).get("fox")?.toLowerCase();
-      const phone = /iPhone|iPod|Android.*Mobile|Mobile.*Android|Windows Phone/i.test(navigator.userAgent);
-      const tablet = /iPad|Android/i.test(navigator.userAgent) &&
-        matchMedia("(pointer: coarse)").matches && innerWidth <= 900;
-      if (forcedMode === "pocket" || (forcedMode !== "full" && (phone || tablet))) return;
       const deployment = window.__FOX_DEPLOYMENT_STATE;
       if (!deployment) return;
       const seedId = "fox-deploy-v167-config-20261016-221939";
