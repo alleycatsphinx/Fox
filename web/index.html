@@ -360,6 +360,37 @@
       0% { opacity:1; transform:translate(-50%,-35%) scale(.8); }
       100% { opacity:0; transform:translate(-50%,-180%) scale(1.2); }
     }
+    /* Pocket is an independent low-allocation renderer, not a full FOX preset. */
+    .fox-pocket #controls, .fox-pocket #hud-stack, .fox-pocket #camera-speed-hud,
+    .fox-pocket #collision-hud, .fox-pocket #sculpt-hud,
+    .fox-pocket #systems-panel, .fox-pocket #preset-modal,
+    .fox-pocket #stop-demo, .fox-pocket #splat-load-hud,
+    .fox-pocket #interaction-crosshair, .fox-pocket #analysis { display:none !important; }
+    .fox-pocket #view { touch-action:none; cursor:grab; }
+    .fox-pocket #view:active { cursor:grabbing; }
+    #pocket-ui { display:none; position:fixed; inset:0; pointer-events:none; z-index:40;
+      padding: max(14px,env(safe-area-inset-top)) max(14px,env(safe-area-inset-right))
+               max(14px,env(safe-area-inset-bottom)) max(14px,env(safe-area-inset-left));
+      box-sizing:border-box; flex-direction:column; justify-content:space-between; }
+    .fox-pocket #pocket-ui { display:flex; }
+    #pocket-ui .pocket-heading { color:#f0eedf; font-size:14px; letter-spacing:.16em;
+      font-weight:700; text-shadow:0 2px 8px #000; }
+    #pocket-ui .pocket-caption { font-size:11px; opacity:.75; margin-top:4px; line-height:1.4; }
+    #pocket-ui .pocket-footer { display:flex; gap:7px; align-items:center; flex-wrap:wrap;
+      pointer-events:auto; }
+    #pocket-ui button, #pocket-ui select, #pocket-ui a { appearance:none; -webkit-appearance:none;
+      font:inherit; color:#e9ecec; background:rgb(11 20 24 / .85);
+      border:1px solid rgb(198 236 232 / .28); border-radius:5px;
+      min-height:42px; padding:8px 11px; box-sizing:border-box; text-decoration:none;
+      backdrop-filter:blur(7px); cursor:pointer; }
+    #pocket-ui button:focus-visible, #pocket-ui select:focus-visible,
+    #pocket-ui a:focus-visible { outline:2px solid #d8e6ae; outline-offset:2px; }
+    #pocket-quality { max-width:130px; }
+    #pocket-ui .pocket-top { pointer-events:none; }
+    #pocket-status { font-size:11px; opacity:.7; margin-top:7px; }
+    #pocket-ui a { margin-left:auto; display:inline-flex; align-items:center; }
+    @media (max-width:430px) { #pocket-ui .pocket-footer { gap:6px; }
+      #pocket-ui button, #pocket-ui select, #pocket-ui a { padding:7px 9px; } }
     #error {
       position:fixed; inset:0; display:none; padding:24px; box-sizing:border-box;
       overflow:auto; z-index:1000; align-content:start; justify-content:start;
@@ -404,6 +435,24 @@
     </div>
   </div>
   <button id="stop-demo" type="button" hidden>Stop Demo</button>
+  <div id="pocket-ui" aria-label="FOX Pocket controls">
+    <div class="pocket-top">
+      <div class="pocket-heading">🦊 FOX POCKET</div>
+      <div class="pocket-caption">Drag to orbit · Tap to stir the particles</div>
+      <div id="pocket-status" role="status" aria-live="polite">Starting a smaller universe…</div>
+    </div>
+    <div class="pocket-footer">
+      <label for="pocket-quality" style="position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)">Quality</label>
+      <select id="pocket-quality" aria-label="Rendering quality">
+        <option value="eco">Eco · 1K</option>
+        <option value="balanced" selected>Balanced · 2K</option>
+        <option value="high">High · 4K</option>
+      </select>
+      <button id="pocket-reset" type="button">Reset</button>
+      <button id="pocket-pause" type="button" aria-pressed="false">Pause</button>
+      <a id="pocket-full" href="?fox=full">Full FOX ↗</a>
+    </div>
+  </div>
   <div id="error"></div>
   <div id="fox-startup" role="status" aria-live="polite" aria-label="FOX initialization">
     <div id="fox-startup-title">COMPILING SHADERS</div>
@@ -509,6 +558,19 @@
   <script src="./deployment-state.js?v=20261021-195"></script>
   <script>
     (() => {
+      // Pocket never loads or overwrites the user's full FOX configuration.
+      const foxMode = new URLSearchParams(location.search).get("fox")?.toLowerCase();
+      const ua = navigator.userAgent;
+      const phone = /iPhone|iPod|Android.*Mobile|Mobile.*Android|Windows Phone/i.test(ua);
+      const tablet = /iPad|Android/i.test(ua) &&
+        matchMedia("(pointer: coarse)").matches && innerWidth <= 900;
+      if (foxMode === "pocket" || (foxMode !== "full" && (phone || tablet))) return;
+      // Pocket does not seed or replace a visitor's full configuration.
+      const forcedMode = new URLSearchParams(location.search).get("fox")?.toLowerCase();
+      const phone = /iPhone|iPod|Android.*Mobile|Mobile.*Android|Windows Phone/i.test(navigator.userAgent);
+      const tablet = /iPad|Android/i.test(navigator.userAgent) &&
+        matchMedia("(pointer: coarse)").matches && innerWidth <= 900;
+      if (forcedMode === "pocket" || (forcedMode !== "full" && (phone || tablet))) return;
       const deployment = window.__FOX_DEPLOYMENT_STATE;
       if (!deployment) return;
       const seedId = "fox-deploy-v167-config-20261016-221939";
@@ -534,6 +596,6 @@
       }
     })();
   </script>
-  <script type="module" src="./src/main.js?v=20261021-199"></script>
+  <script type="module" src="./src/boot.js?v=20261022-pocket1"></script>
 </body>
 </html>
