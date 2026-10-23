@@ -6351,6 +6351,8 @@ function applyConfig(
   cpuInput.particleSortNeighborSubgraphEnabled =
     typeof sortSettings.neighborSubgraph === "boolean" ? sortSettings.neighborSubgraph : true;
   cpuInput.particleSortDimensionality = sortSettings.dimensionality === 6 ? 6 : 3;
+  // Older presets must restore a one-search baseline, not inherit a prior experiment.
+  cpuInput.particleNeighborSearches = 1;
   const particleBooleans = [
     ["simulate", "particleSimEnabled"],
     ["render", "particleRenderEnabled"],
