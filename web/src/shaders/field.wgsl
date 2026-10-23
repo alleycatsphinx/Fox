@@ -5863,6 +5863,11 @@ fn particleCellCoord(position: vec3<f32>) -> vec3<u32> {
 }
 
 fn particleCellIndex(coord: vec3<u32>) -> u32 {
+  // A/B baseline: linear cube cell ordering versus 3D Morton/Z ordering.
+  // 6D is a persisted UI stub for now; it deliberately uses this 3D path.
+  if ((particleConfig.renderControl.y & 1u) == 0u) {
+    return coord.x + coord.y * 64u + coord.z * 4096u;
+  }
   // The prefix-sum compaction stage doubles as a spatial sort. Interleave
   // the six bits of each 64^3 cell coordinate so adjacent output ranges
   // follow a Morton/Z curve rather than raster-order slabs.
