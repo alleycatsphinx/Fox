@@ -11,7 +11,7 @@ import { CONFIG, CONFIG_BYTES, createDefaultState, packConfig, getSdfThreshold }
 import { createVoxelSystem } from "./voxel.js?v=20261021-195";
 import { createNavigationSystem } from "./navigation.js";
 import { createGaussianSplatSystem } from "./splat.js?v=20261021-195";
-import { createParticleSystem } from "./particles.js?v=20261021-195";
+import { createParticleSystem } from "./particles.js?v=20261023-sort201";
 import { createFluidSystem } from "./fluid.js?v=20261021-195";
 import { normalizeFoxImport, mergeFoxEntries, selectFoxExportEntries } from "./config-import.js?v=20261022-201";
 
@@ -998,6 +998,11 @@ const cpuInput = {
   splatFlipY: false,
   splatStatus: "drop .ply/.splat, Load File..., or enter a URL",
   particleSimEnabled: false,
+  particleSortSpaceFillingCurveEnabled: true,
+  particleSortCurveRotationEnabled: true,
+  particleSortDimensionality: 3,
+  particleSortNeighborSubgraphEnabled: true,
+  particleNeighborSearches: 1,
   particleSimulationSpeed: 1,
   particlePhysicsPasses: 1,
   particleCommunicationPasses: 1,
@@ -1935,7 +1940,27 @@ const CONFIG_GROUPS = [
         field("simulate", "particleSimEnabled", null, {
           cpuOnly: true, boolean: true,
         }),
+        subgroup("sort", [
+          field("space filling curve", "particleSortSpaceFillingCurveEnabled", null, {
+            cpuOnly: true, boolean: true,
+          }),
+          field("curve rotation", "particleSortCurveRotationEnabled", null, {
+            cpuOnly: true, boolean: true,
+          }),
+          field("dimensionality", "particleSortDimensionality", null, {
+            cpuOnly: true, integer: true, choices: [
+              { value: 3, label: "3D" },
+              { value: 6, label: "6D (stub: uses 3D)" },
+            ],
+          }),
+          field("neighbor subgraph", "particleSortNeighborSubgraphEnabled", null, {
+            cpuOnly: true, boolean: true,
+          }),
+        ]),
         subgroup("updates", [
+          field("neighbor searches", "particleNeighborSearches", null, {
+            cpuOnly: true, min: 1, max: 8, step: 1, integer: true,
+          }),
           field("simulation speed", "particleSimulationSpeed", null, {
             cpuOnly: true, min: 0.1, max: 16, step: 0.1,
           }),
@@ -4586,6 +4611,13 @@ function configSnapshot() {
       },
       particles: {
         simulate: cpuInput.particleSimEnabled,
+        sort: {
+          spaceFillingCurve: cpuInput.particleSortSpaceFillingCurveEnabled,
+          curveRotation: cpuInput.particleSortCurveRotationEnabled,
+          dimensionality: cpuInput.particleSortDimensionality,
+          neighborSubgraph: cpuInput.particleSortNeighborSubgraphEnabled,
+        },
+        neighborSearches: cpuInput.particleNeighborSearches,
         simulationSpeed: cpuInput.particleSimulationSpeed,
         physicsPasses: cpuInput.particlePhysicsPasses,
         communicationPasses: cpuInput.particleCommunicationPasses,
@@ -6310,6 +6342,15 @@ function applyConfig(
     );
   }
   const particles = cpu.particles ?? {};
+  const sortSettings = particles.sort ?? {};
+  // Preserve the established algorithm for all older saved configurations.
+  cpuInput.particleSortSpaceFillingCurveEnabled =
+    typeof sortSettings.spaceFillingCurve === "boolean" ? sortSettings.spaceFillingCurve : true;
+  cpuInput.particleSortCurveRotationEnabled =
+    typeof sortSettings.curveRotation === "boolean" ? sortSettings.curveRotation : true;
+  cpuInput.particleSortNeighborSubgraphEnabled =
+    typeof sortSettings.neighborSubgraph === "boolean" ? sortSettings.neighborSubgraph : true;
+  cpuInput.particleSortDimensionality = sortSettings.dimensionality === 6 ? 6 : 3;
   const particleBooleans = [
     ["simulate", "particleSimEnabled"],
     ["render", "particleRenderEnabled"],
@@ -6339,6 +6380,7 @@ function applyConfig(
   }
   const particleNumbers = [
     ["count", "particleCount", 1024, 262144, true],
+    ["neighborSearches", "particleNeighborSearches", 1, 8, true],
     ["simulationSpeed", "particleSimulationSpeed", 0.1, 16, false],
     ["physicsPasses", "particlePhysicsPasses", 1, 16, true],
     ["communicationPasses", "particleCommunicationPasses", 1, 16, true],
@@ -10299,6 +10341,11 @@ function frame(now) {
     cameraForward: particleInjectionDirection,
     dt,
     simulationRate: cpuInput.particleSimulationSpeed,
+    neighborSearchUpdates: cpuInput.particleNeighborSearches,
+    sortSpaceFillingCurve: cpuInput.particleSortSpaceFillingCurveEnabled,
+    sortCurveRotation: cpuInput.particleSortCurveRotationEnabled,
+    sortDimensionalityRequested: cpuInput.particleSortDimensionality,
+    sortNeighborSubgraph: cpuInput.particleSortNeighborSubgraphEnabled,
     physicsUpdates: cpuInput.particlePhysicsPasses,
     communicationUpdates: cpuInput.particleCommunicationPasses,
     lightingUpdates: cpuInput.particleLightingPasses,
