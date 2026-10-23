@@ -1281,11 +1281,14 @@ export function createParticleSystem(
     encodeCellGrid(
       encoder,
       workgroups,
-      "Particles / Build 64^3 Morton Locality"
+      "Particles / Build 64^3 " +
+        (spaceFillingCurveEnabled ? "Morton" : "Linear") + " Locality"
     );
 
     const neighbors = encoder.beginComputePass({
-      label: "Particles / Morton Local KNN",
+      label: "Particles / " +
+        (spaceFillingCurveEnabled ? "Morton" : "Linear") +
+        " Local KNN " + searchConfigCursor,
     });
     neighbors.setPipeline(neighborPipeline);
     neighbors.setBindGroup(0, neighborBindGroup);
