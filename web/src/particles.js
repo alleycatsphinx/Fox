@@ -3,6 +3,7 @@ const PARTICLE_CELL_DIM = 64;
 const PARTICLE_CELL_COUNT = PARTICLE_CELL_DIM ** 3;
 const PARTICLE_NEIGHBOR_SLOTS = 24;
 const PARTICLE_NEIGHBOR_RELAXATIONS = 2;
+const PARTICLE_MAX_NEIGHBOR_SEARCHES = 8;
 const PARTICLE_STATE_BYTES = 32;
 const PARTICLE_CONFIG_BYTES = 384;
 
@@ -685,6 +686,20 @@ export function createParticleSystem(
   let capsuleVelocityVector = [0, 0, 0];
   let capsuleLength = 0;
   let localityRotationIndex = 0;
+  let neighborSearches = 1;
+  let spaceFillingCurveEnabled = true;
+  let curveRotationEnabled = true;
+  let neighborSubgraphEnabled = true;
+  let sortDimensionality = 3; // 6D selection is a saved stub; the 3D path remains active.
+  let searchConfigCursor = 0;
+  // Up to eight complete uniform snapshots keep GPU locality rotations distinct
+  // within one command encoder. No intermediate CPU readback or queue.submit.
+  const searchConfigBuffers = Array.from({length:PARTICLE_MAX_NEIGHBOR_SEARCHES},
+    (_, index) => device.createBuffer({
+      label: "Particles / Locality Search Config " + (index + 1),
+      size: PARTICLE_CONFIG_BYTES,
+      usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+    }));
   let emissionAccumulator = 0;
   let wasEmissionEnabled = false;
   let emissionTick = 0;
@@ -741,6 +756,11 @@ export function createParticleSystem(
     agentInjectionAmount = 1,
     agentInjectionRadius = 0.05,
     simulationRate = 1,
+    neighborSearchUpdates = 1,
+    sortSpaceFillingCurve = true,
+    sortCurveRotation = true,
+    sortDimensionalityRequested = 3,
+    sortNeighborSubgraph = true,
     physicsUpdates = 1,
     communicationUpdates = 1,
     lightingUpdates = 1,
@@ -851,6 +871,17 @@ export function createParticleSystem(
       PARTICLE_NEIGHBOR_SLOTS
     );
     renderModeValue = Math.min(Math.max(Math.floor(renderMode), 0), 6);
+    const previousSort = spaceFillingCurveEnabled + ":" + curveRotationEnabled +
+      ":" + sortDimensionality + ":" + neighborSubgraphEnabled;
+    spaceFillingCurveEnabled = !!sortSpaceFillingCurve;
+    curveRotationEnabled = !!sortCurveRotation;
+    neighborSubgraphEnabled = !!sortNeighborSubgraph;
+    sortDimensionality = sortDimensionalityRequested === 6 ? 6 : 3;
+    if (previousSort !== spaceFillingCurveEnabled + ":" + curveRotationEnabled +
+      ":" + sortDimensionality + ":" + neighborSubgraphEnabled) spatialDirty = true;
+    neighborSearches = Math.min(Math.max(Math.round(Number(neighborSearchUpdates) || 1), 1),
+      PARTICLE_MAX_NEIGHBOR_SEARCHES);
+    searchConfigCursor = 0;
     graphDynamicsActive =
       Math.abs(graphCompression) +
       Math.abs(graphTension) +
@@ -1083,7 +1114,9 @@ export function createParticleSystem(
 
     // Equidistribute locality-frame orientations per graph rebuild. Morton
     // binning sees this quaternion; physical particle state remains world-space.
-    f32.set(localityQuaternion(localityRotationIndex), 60);
+    f32.set(curveRotationEnabled
+      ? localityQuaternion(localityRotationIndex)
+      : [0, 0, 0, 1], 60);
     f32.set([
       Math.max(Number(graphCompression) || 0, 0),
       Math.max(Number(graphTension) || 0, 0),
@@ -1116,7 +1149,10 @@ export function createParticleSystem(
     ], 80);
     u32.set([
       renderNeighborCount,
-      0,
+      (spaceFillingCurveEnabled ? 1 : 0) |
+      (curveRotationEnabled ? 2 : 0) |
+      (neighborSubgraphEnabled ? 4 : 0) |
+      (sortDimensionality === 6 ? 8 : 0),
       0,
       0,
     ], 84);
@@ -1170,6 +1206,15 @@ export function createParticleSystem(
     for (let axis=0;axis<3;axis++) pack4(44+axis*4, collectorFrame.inverse[axis]);
     device.queue.writeBuffer(emissionConfigBuffer, 0, lifecycle);
     device.queue.writeBuffer(particleConfigBuffer, 0, buffer);
+    if (neighborSearches > 1) {
+      for (let search = 0; search < neighborSearches; search++) {
+        const snapshot = buffer.slice(0);
+        new Float32Array(snapshot).set(curveRotationEnabled
+          ? localityQuaternion((localityRotationIndex + search) >>> 0)
+          : [0, 0, 0, 1], 60);
+        device.queue.writeBuffer(searchConfigBuffers[search], 0, snapshot);
+      }
+    }
   }
 
   function encodeCellGrid(encoder, workgroups, label) {
@@ -1221,6 +1266,16 @@ export function createParticleSystem(
   }
 
   function encodeNeighborGraph(encoder, workgroups) {
+    if (neighborSearches > 1) {
+      // Each pass consumes a different SO(3) locality frame while preserving
+      // the candidate KNN from previous passes. The configuration is copied
+      // before the pass, not overwritten by subsequent queue.writeBuffer calls.
+      encoder.copyBufferToBuffer(
+        searchConfigBuffers[searchConfigCursor % neighborSearches],
+        0, particleConfigBuffer, 0, PARTICLE_CONFIG_BYTES
+      );
+    }
+    searchConfigCursor++;
     encodeCellGrid(
       encoder,
       workgroups,
@@ -1237,7 +1292,7 @@ export function createParticleSystem(
 
     for (
       let iteration = 0;
-      iteration < PARTICLE_NEIGHBOR_RELAXATIONS;
+      iteration < (neighborSubgraphEnabled ? PARTICLE_NEIGHBOR_RELAXATIONS : 0);
       iteration++
     ) {
       const relax = encoder.beginComputePass({
@@ -1258,7 +1313,13 @@ export function createParticleSystem(
     }
 
     spatialDirty = false;
-    localityRotationIndex = (localityRotationIndex + 1) >>> 0;
+    if (curveRotationEnabled) localityRotationIndex = (localityRotationIndex + 1) >>> 0;
+  }
+
+  function encodeNeighborSearches(encoder, workgroups) {
+    for (let search = 0; search < neighborSearches; search++) {
+      encodeNeighborGraph(encoder, workgroups);
+    }
   }
 
   function encodeSimulation(encoder) {
@@ -1333,7 +1394,7 @@ export function createParticleSystem(
       // frozen. Each encodeNeighborGraph call advances the locality rotation,
       // so N settle frames genuinely refine the neighborhood instead of merely
       // waiting N frames before simulation.
-      encodeNeighborGraph(encoder, workgroups);
+      encodeNeighborSearches(encoder, workgroups);
       initializationSettleRemaining--;
 
       if (topologyActive) {
@@ -1376,7 +1437,7 @@ export function createParticleSystem(
         initializationLightingWarmupRemaining = 0;
       } else {
         if (spatialDirty) {
-          encodeNeighborGraph(encoder, workgroups);
+          encodeNeighborSearches(encoder, workgroups);
         }
 
         if (topologyActive) {
@@ -1451,7 +1512,7 @@ export function createParticleSystem(
         (graphDynamicsActive || surfaceAttractionNeighborGraphActive) &&
         spatialDirty
       ) {
-        encodeNeighborGraph(encoder, workgroups);
+        encodeNeighborSearches(encoder, workgroups);
         graphBuiltForSimulation = true;
       }
 
@@ -1508,7 +1569,7 @@ export function createParticleSystem(
       spatialDirty &&
       !graphBuiltForSimulation
     ) {
-      encodeNeighborGraph(encoder, workgroups);
+      encodeNeighborSearches(encoder, workgroups);
     }
 
     if (topologyActive) {
