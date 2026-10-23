@@ -879,8 +879,10 @@ export function createParticleSystem(
     sortDimensionality = sortDimensionalityRequested === 6 ? 6 : 3;
     if (previousSort !== spaceFillingCurveEnabled + ":" + curveRotationEnabled +
       ":" + sortDimensionality + ":" + neighborSubgraphEnabled) spatialDirty = true;
-    neighborSearches = Math.min(Math.max(Math.round(Number(neighborSearchUpdates) || 1), 1),
+    const nextSearches = Math.min(Math.max(Math.round(Number(neighborSearchUpdates) || 1), 1),
       PARTICLE_MAX_NEIGHBOR_SEARCHES);
+    if (nextSearches !== neighborSearches) spatialDirty = true;
+    neighborSearches = nextSearches;
     searchConfigCursor = 0;
     graphDynamicsActive =
       Math.abs(graphCompression) +
