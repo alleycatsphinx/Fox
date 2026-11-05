@@ -49,6 +49,7 @@ const splatLoadTitle = document.querySelector("#splat-load-title");
 const splatLoadFill = document.querySelector("#splat-load-fill");
 const splatLoadMeta = document.querySelector("#splat-load-meta");
 let splatLoadHudHideTimer = null;
+let splatLoadHudDismissed = false;
 function formatLoadBytes(bytes) {
   const value = Number(bytes);
   if (!Number.isFinite(value) || value < 0) return "";
@@ -60,14 +61,28 @@ function formatLoadBytes(bytes) {
 
 function updateSplatLoadProgress(progress = {}) {
   if (!splatLoadHud) return;
-  if (splatLoadHudHideTimer !== null) {
-    window.clearTimeout(splatLoadHudHideTimer);
-    splatLoadHudHideTimer = null;
-  }
-
   const phase = String(progress.phase ?? "loading");
-  const label = String(progress.label ?? "Gaussian splat");
   const loaded = Number(progress.loaded);
+  // URL requests begin with "resolving"; local files begin with "read".
+  // Schedule exactly one hide per load, never one per progress update.
+  const beginsLoad = phase === "resolving" ||
+    (phase === "read" && loaded === 0);
+  if (beginsLoad) {
+    if (splatLoadHudHideTimer !== null) {
+      window.clearTimeout(splatLoadHudHideTimer);
+    }
+    splatLoadHudDismissed = false;
+    splatLoadHud.hidden = false;
+    splatLoadHudHideTimer = window.setTimeout(() => {
+      splatLoadHud.hidden = true;
+      splatLoadHudDismissed = true;
+      splatLoadHudHideTimer = null;
+    }, 3000);
+  }
+  // Do not redisplay for late streaming progress, success, or errors.
+  if (splatLoadHudDismissed) return;
+
+  const label = String(progress.label ?? "Gaussian splat");
   const total = Number(progress.total);
   const determinate =
     Number.isFinite(loaded) && loaded >= 0 &&
@@ -84,10 +99,6 @@ function updateSplatLoadProgress(progress = {}) {
       (Number.isFinite(progress.count)
         ? Number(progress.count).toLocaleString() + " splats"
         : label);
-    splatLoadHudHideTimer = window.setTimeout(() => {
-      splatLoadHud.hidden = true;
-      splatLoadHudHideTimer = null;
-    }, 450);
     return;
   }
 
@@ -96,10 +107,6 @@ function updateSplatLoadProgress(progress = {}) {
     splatLoadFill.style.width = "100%";
     splatLoadTitle.textContent = "GAUSSIAN / load failed";
     splatLoadMeta.textContent = String(progress.message ?? label);
-    splatLoadHudHideTimer = window.setTimeout(() => {
-      splatLoadHud.hidden = true;
-      splatLoadHudHideTimer = null;
-    }, 2600);
     return;
   }
 
@@ -110,7 +117,7 @@ function updateSplatLoadProgress(progress = {}) {
     extract: "extracting",
     parse: "parsing / uploading",
   }[phase] ?? "loading";
-  splatLoadTitle.textContent = "GAUSSIAN / " + phaseLabel;
+  splatLoadTitle.textContent = "LOADING GAUSSIAN SPLAT / " + phaseLabel;
 
   if (determinate) {
     const ratio = Math.min(Math.max(loaded / total, 0), 1);
