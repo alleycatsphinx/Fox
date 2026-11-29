@@ -14273,6 +14273,2207 @@
             }
           }
         }
+      },
+      {
+        "id": "e9fdaadb-9f52-4000-8004-019bd35412d8",
+        "createdAt": "2026-10-24T21:35:31.360Z",
+        "kind": "full",
+        "path": "__full__",
+        "name": "Crystal",
+        "updatedAt": "2026-11-15T01:56:27.006Z",
+        "config": {
+          "version": 48,
+          "savedAt": "2026-11-15T01:56:27.006Z",
+          "gpu": {
+            "projection": {
+              "maxIterations": 1024,
+              "fovY": 1.0471975511965976,
+              "nearPlane": 0.0001,
+              "farPlane": 40
+            },
+            "camera": {
+              "position": [
+                -0.004804641008377075,
+                0.11385378986597061,
+                -0.4127621352672577,
+                0
+              ],
+              "forward": [
+                -0.24494775293720733,
+                -0.5487268141830931,
+                0.7993118801365873,
+                0
+              ]
+            },
+            "fractal": {
+              "iterations": 38,
+              "rotationScale": [
+                16.8,
+                0.59,
+                8.83,
+                1.4
+              ],
+              "rotationAnimation": [
+                0,
+                0,
+                0,
+                0
+              ],
+              "translationScale": [
+                0.99,
+                1.04,
+                1,
+                0.9
+              ]
+            },
+            "implicitFunction": {
+              "map": 3,
+              "threshold": 1e-7,
+              "fractalB": {
+                "iterations": 21,
+                "rotationA": [
+                  22.93,
+                  2.38,
+                  7.95,
+                  1.71
+                ],
+                "rotationB": [
+                  19.87,
+                  4.15,
+                  9.88,
+                  1e-7
+                ],
+                "rotationC": [
+                  23.65,
+                  5.45,
+                  11.76,
+                  0
+                ],
+                "translationScale": [
+                  1.13,
+                  0.57,
+                  1.1,
+                  0.4
+                ]
+              },
+              "asteroid": {
+                "iterations": 16,
+                "rotationScale": [
+                  0.1,
+                  -0.42,
+                  -0.99,
+                  2.11
+                ],
+                "positionScale": [
+                  0,
+                  0,
+                  0,
+                  0.27
+                ],
+                "foldWeight": [
+                  -0.013,
+                  0.63,
+                  9.11,
+                  -0.726
+                ],
+                "field": [
+                  3.54,
+                  0.015,
+                  -0.0061,
+                  -1.19
+                ]
+              }
+            },
+            "sceneTransform": {
+              "translationScale": [
+                -0.03,
+                -6.06,
+                0.08,
+                2
+              ],
+              "rotation": [
+                0,
+                0,
+                0,
+                0
+              ],
+              "rotationAnimation": [
+                0,
+                0,
+                0,
+                0
+              ]
+            },
+            "march": {
+              "hitEpsilon": 1e-8,
+              "normalEpsilon": 5e-7,
+              "safeStepMultiplier": 0.61,
+              "maxStepLength": 32
+            },
+            "light": {
+              "position": [
+                7.94,
+                10.68,
+                2.93
+              ],
+              "intensity": 3,
+              "color": [
+                1,
+                0.9882352941176471,
+                0.9215686274509803
+              ],
+              "flareSize": 0.011,
+              "rotationAnimation": [
+                0,
+                0,
+                0,
+                0
+              ]
+            },
+            "material": {
+              "color": [
+                0.14901960784313725,
+                0.14901960784313725,
+                0.14901960784313725
+              ],
+              "roughness": 0.535,
+              "refractiveIndex": 3.96,
+              "metallic": 0.18,
+              "function": {
+                "active": false,
+                "weight": 1,
+                "coefficients": {
+                  "sphere": [
+                    3,
+                    0.65,
+                    0.5,
+                    0
+                  ],
+                  "cube": [
+                    4,
+                    0.75,
+                    0.55,
+                    0
+                  ],
+                  "bunny": [
+                    5,
+                    0.35,
+                    1.2,
+                    0
+                  ],
+                  "fractal": [
+                    14.451,
+                    0.621,
+                    0.61,
+                    0.76
+                  ],
+                  "fractalB": [
+                    1,
+                    1,
+                    1,
+                    0.6
+                  ],
+                  "asteroid": [
+                    0,
+                    0,
+                    4.18,
+                    1
+                  ]
+                }
+              }
+            },
+            "voxelShading": {
+              "material": {
+                "color": [
+                  1,
+                  1,
+                  1
+                ],
+                "refractiveIndex": 1.93,
+                "roughness": 0.61
+              },
+              "field": {
+                "density": 0.61,
+                "color": [
+                  1,
+                  0.8980392156862745,
+                  0.8980392156862745
+                ]
+              }
+            },
+            "ambient": {
+              "intensity": 0.4,
+              "color": [
+                0.7647058823529411,
+                0.7607843137254902,
+                0.9607843137254902
+              ]
+            },
+            "levels": {
+              "brightness": 1,
+              "contrast": 1,
+              "exposure": 1,
+              "gamma": 1,
+              "renderScale": 0.86
+            },
+            "field": {
+              "tintSteps": 1024,
+              "hitSpread": 0.70710678118,
+              "normalSpread": 0.70710678118,
+              "shadowSpread": 0.92,
+              "density": 8.08,
+              "color": [
+                0.4549019607843137,
+                0.4470588235294118,
+                0.6549019607843137
+              ]
+            },
+            "haze": {
+              "density": 1.648,
+              "color": [
+                0,
+                0,
+                0
+              ]
+            },
+            "curvature": {
+              "weight": 2.75,
+              "minimum": 0.221,
+              "maximum": 4,
+              "spread": 4.86
+            },
+            "occlusion": {
+              "ambientOcclusionStrength": 0.86,
+              "ambientOcclusionSpread": 1
+            },
+            "navigation": {
+              "collisionRadius": 0.0000013
+            },
+            "sky": {
+              "stars": 5.8,
+              "starNumber": 5.52,
+              "starScale": 32,
+              "rotationAnimation": [
+                0.03,
+                0.01,
+                0,
+                0
+              ],
+              "fieldMultiplier": 2.98
+            },
+            "diagnostic": {
+              "multiplier": 1.07,
+              "minimum": 0.203,
+              "maximum": 0.828
+            }
+          },
+          "cpu": {
+            "flipX": true,
+            "flipY": false,
+            "collision": {
+              "distanceField": false,
+              "voxels": false
+            },
+            "encoding": {
+              "streaming": false,
+              "blitOnLoad": false
+            },
+            "sources": {
+              "fieldRender": false,
+              "fieldCullOutsideRenderVolume": false,
+              "fieldVoxelize": false
+            },
+            "motion": {
+              "acceleration": 8,
+              "deceleration": 10,
+              "gear": 3,
+              "turboMultiplier": 4
+            },
+            "effects": {
+              "light": true,
+              "diffuse": true,
+              "material": true,
+              "curvature": true,
+              "ambientOcclusion": true,
+              "shadows": true,
+              "field": true,
+              "haze": true,
+              "sky": true,
+              "stars": false,
+              "lightFlare": true,
+              "diagnosticDepth": false,
+              "diagnosticPosition": false,
+              "diagnosticNormal": false,
+              "diagnosticCompute": false,
+              "diagnosticReverse": false
+            },
+            "voxel": {
+              "preview": false,
+              "splitCompare": false,
+              "wireframes": false,
+              "cellWireframes": false,
+              "cellSurfaceBand": 0,
+              "traversalMode": 0,
+              "refinementEnabled": true,
+              "refinementThreshold": 0,
+              "refinementBudget": 32768,
+              "grandchildBudget": 8192,
+              "minimumSurfaceDepth": 2,
+              "refinementDepth": 5,
+              "refinedParentWireframes": false,
+              "childBrickWireframes": false,
+              "adaptiveCellWireframes": false,
+              "adaptiveWireframeXray": false,
+              "tint": [
+                0.6784313725490196,
+                0.6431372549019608,
+                0.6431372549019608
+              ],
+              "sculpt": {
+                "enabled": false,
+                "add": false,
+                "radius": 0.037
+              }
+            },
+            "particles": {
+              "simulate": true,
+              "physicsIntegration": true,
+              "neighborhoodRebuild": true,
+              "simulationSpeed": 1.5,
+              "physicsPasses": 4,
+              "communicationPasses": 1,
+              "lightingPasses": 1,
+              "initializationMode": 0,
+              "initializationSettleFrames": 4,
+              "initializationLightingWarmupFrames": 4,
+              "render": true,
+              "splats": false,
+              "edges": true,
+              "renderEdgeCount": 6,
+              "edgeOpacity": 1,
+              "edgeMaxLength": 0.0131,
+              "receiveShadows": false,
+              "lighting": true,
+              "visualSmoothing": 0.6,
+              "colorSmoothing": 0.66,
+              "haze": 0.53,
+              "fluidInfluence": 0,
+              "fluidVisual": 0,
+              "emission": {
+                "emit": true,
+                "collect": false,
+                "emitter": {
+                  "showBounds": false,
+                  "rate": 262144,
+                  "velocity": [
+                    0,
+                    0,
+                    0
+                  ],
+                  "noise": [
+                    0,
+                    0,
+                    0
+                  ],
+                  "shape": 1,
+                  "transform": {
+                    "position": [
+                      0,
+                      0,
+                      0
+                    ],
+                    "rotation": [
+                      0,
+                      0,
+                      0
+                    ],
+                    "scale": [
+                      0.25,
+                      0.25,
+                      0.25
+                    ]
+                  },
+                  "mouse": {
+                    "position": [
+                      0,
+                      0,
+                      0
+                    ],
+                    "rotation": [
+                      0,
+                      0,
+                      0
+                    ],
+                    "scale": [
+                      1,
+                      1,
+                      1
+                    ]
+                  }
+                },
+                "collector": {
+                  "showBounds": false,
+                  "method": 0,
+                  "collectionThreshold": 0.1,
+                  "shape": 0,
+                  "transform": {
+                    "position": [
+                      0,
+                      0,
+                      0
+                    ],
+                    "rotation": [
+                      0,
+                      0,
+                      0
+                    ],
+                    "scale": [
+                      0.5,
+                      0.5,
+                      0.5
+                    ]
+                  }
+                }
+              },
+              "implicitCollision": false,
+              "voxelCollision": false,
+              "count": 65536,
+              "radius": 0.001,
+              "neighborRadius": 0.2491,
+              "neighborCount": 12,
+              "localityMode": 1,
+              "localityVaryFrame": true,
+              "q18PhaseShift": false,
+              "localitySort": true,
+              "localKnn": true,
+              "neighborPersistence": true,
+              "neighborRelax": true,
+              "neighborRelaxPasses": 2,
+              "gravity": 0,
+              "damping": 0.41,
+              "restitution": 0.56,
+              "wallRestitution": 0.85,
+              "surfaceAttraction": 0,
+              "graphCompression": 8192,
+              "graphTension": 1,
+              "graphNormalDamping": 20,
+              "bondLength": 0.01,
+              "graphCrystal": 0,
+              "graphBondStrength": 0,
+              "graphCrystalSpacing": 0,
+              "graphHierarchyStrength": 0,
+              "valenceMode": 2,
+              "valenceInterpolant": 1,
+              "valenceWeight": 2.195,
+              "valenceWidth": 0.009,
+              "valenceStiffness": 2848,
+              "valenceCutoff": 0.02,
+              "valenceInertia": 1,
+              "valenceSpinDamping": 10,
+              "valenceCooperativeStrength": 512,
+              "valenceCooperativeExponent": 14.95,
+              "valenceBondGrowth": 1388,
+              "valenceBondDecay": 2,
+              "valenceLegacyGeometry": true,
+              "valenceTorsionRatio": 4.13,
+              "valenceGrainWidth": 0.35,
+              "valenceGrainSpinDamping": 0,
+              "valenceGrainInfluence": 0,
+              "communication": false,
+              "agentRate": 0,
+              "agentSelfWeight": 0.04,
+              "agentSource": 0,
+              "agentLoss": 0.01,
+              "agentInjection": false,
+              "agentInjectionColor": [
+                1,
+                0,
+                0
+              ],
+              "agentInjectionAmount": 1,
+              "agentInjectionRadius": 0.02,
+              "lightIntensity": 2.47,
+              "lightTransport": 20,
+              "lightAbsorption": 20,
+              "lightBoundaryGain": 2.74,
+              "lightSmoothing": 0.64,
+              "roughness": 1,
+              "refractiveIndex": 1.465,
+              "ambientLight": 0,
+              "mouseInjection": true,
+              "mouseRadius": 0.02,
+              "mouseRestitution": 3.66,
+              "mouseVelocity": 13.85,
+              "renderMode": 3,
+              "color": [
+                1,
+                0.68,
+                0.19,
+                0.98
+              ],
+              "velocityOpacity": 1,
+              "velocityGain": 20,
+              "velocityMinimum": 0.038,
+              "velocityMaximum": 0.794,
+              "velocityReverse": false,
+              "directionOpacity": 1,
+              "directionGain": 20,
+              "deltaOpacity": 0.48,
+              "deltaGain": 4.34,
+              "deltaMinimum": 0.129,
+              "deltaMaximum": 0.775,
+              "deltaReverse": false,
+              "densityOpacity": 1,
+              "densityGain": 12.12,
+              "densityPower": 1.25,
+              "densityMinimum": 0,
+              "densityMaximum": 1,
+              "densityReverse": true,
+              "bondOrderPalette": 0,
+              "bondOrderMinimum": 0,
+              "bondOrderMaximum": 1,
+              "bondOrderGain": 1,
+              "bondOrderReverse": false,
+              "grainOrderPalette": 0,
+              "grainOrderMinimum": 0.125,
+              "grainOrderMaximum": 0.613,
+              "grainOrderGain": 0,
+              "grainOrderReverse": false
+            },
+            "fluid": {
+              "simulate": false,
+              "resolution": 128,
+              "render": false,
+              "testRender": false,
+              "depthOcclusion": true,
+              "mouseInjection": true,
+              "implicitCollision": true,
+              "voxelCollision": true,
+              "wrapBounds": false,
+              "laminarEnabled": false,
+              "multigrid": true,
+              "pressureIterations": 12,
+              "acousticSubsteps": 16,
+              "dtScale": 1,
+              "velocityDissipation": 0.995,
+              "dyeDissipation": 0.992,
+              "vorticity": 0.25,
+              "rayForce": 16,
+              "rayDye": 16,
+              "injectionRadius": 0.3,
+              "laminarStrength": 0.2,
+              "laminarDirection": [
+                0,
+                0,
+                1
+              ],
+              "laminarDye": 0.025,
+              "acousticDt": 0.03,
+              "acousticC2": 56,
+              "acousticDamp": 0.01,
+              "acousticNormK": 0.97,
+              "acousticAdvectBlend": 0.013,
+              "acousticVelocityDissipation": 0.995,
+              "acousticRayUGain": 1,
+              "acousticRayVGain": 1,
+              "acousticToFluidForce": 0.1,
+              "acousticToFluidDye": 0,
+              "collisionBounce": 1,
+              "collisionAbsorption": 0,
+              "collisionThickness": 1,
+              "dyeEnabled": true,
+              "pressureEnabled": true,
+              "uvEnabled": false,
+              "velocityEnabled": true,
+              "vorticityEnabled": true,
+              "densityGain": 9.62,
+              "pressureOpacity": 0.72,
+              "pressureGain": 7.26,
+              "uvOpacity": 0.78,
+              "uvGain": 18,
+              "velocityOpacity": 1,
+              "velocityGain": 8.35,
+              "velocityReverse": false,
+              "vorticityOpacity": 1,
+              "vorticityGain": 14.43,
+              "vorticityReverse": true,
+              "vorticityMinimum": 0,
+              "vorticityMaximum": 0.669,
+              "colorLow": [
+                1,
+                1,
+                1,
+                0.23
+              ],
+              "colorDye": [
+                1,
+                1,
+                1,
+                0.12
+              ],
+              "colorSpeed": [
+                1,
+                1,
+                1,
+                1
+              ],
+              "colorAcousticU": [
+                1,
+                0,
+                0,
+                1
+              ],
+              "colorAcousticV": [
+                0,
+                0,
+                1,
+                1
+              ],
+              "colorPressureNegative": [
+                1,
+                1,
+                1,
+                1
+              ],
+              "colorPressurePositive": [
+                1,
+                1,
+                1,
+                1
+              ]
+            },
+            "splat": {
+              "sourceUrl": "",
+              "enabled": false,
+              "voxelize": false,
+              "downloadOnLoad": false,
+              "splitCompare": false,
+              "depthOcclusion": true,
+              "cullToEncoding": true,
+              "opacity": 1,
+              "renderScale": 1,
+              "sortHz": 120,
+              "nearFadeDistance": 0.05,
+              "voxelIsoAlpha": 0.15,
+              "translation": [
+                0.092,
+                -0.161,
+                -0.359
+              ],
+              "rotation": [
+                0,
+                0,
+                0
+              ],
+              "scale": 1.7911,
+              "flipYAxis": true,
+              "scaleSpace": "normalized"
+            },
+            "telemetryUi": false,
+            "bitmapDiagnostics": {
+              "fontmap": false,
+              "particleNeighborhood": false,
+              "drawDistance": 0.01
+            },
+            "cameraStatus": true,
+            "cameraSpeedHud": true,
+            "cameraCollisionHud": false,
+            "presetsPanel": false,
+            "presetsPanelPosition": [
+              437,
+              122.14845275878906
+            ],
+            "sceneGuides": {
+              "sceneCubeEnabled": true,
+              "sceneCubeColor": [
+                0.4117647058823529,
+                0.4117647058823529,
+                0.4117647058823529
+              ],
+              "sceneGridEnabled": false,
+              "sceneGridColor": [
+                0.12156862745098039,
+                0.12156862745098039,
+                0.13725490196078433
+              ],
+              "sceneGridResolution": 64,
+              "sceneGridFade": 0.51
+            },
+            "xyzCapture": {
+              "resolution": 512,
+              "coverageThreshold": 0.01,
+              "surfaceAlphaThreshold": 0.23,
+              "tsdfTruncationCells": 8,
+              "accumulate": true
+            },
+            "kernelsUi": false,
+            "demo": {
+              "onReload": false,
+              "durationSeconds": 24
+            },
+            "adaptiveFps": {
+              "enabled": true,
+              "target": 60,
+              "minimum": 0.34
+            }
+          },
+          "ui": {
+            "panel": {
+              "x": 0.0001808449074074074,
+              "y": 0.006096414242728184,
+              "width": 0.33873607494212965,
+              "height": 0.9499984327983951,
+              "collapsed": false
+            },
+            "fontSize": 9,
+            "sliderWidth": 48,
+            "tints": {
+              "view": [
+                0.984313725490196,
+                0.5764705882352941,
+                0.5764705882352941
+              ],
+              "data": [
+                0.8862745098039215,
+                0.7764705882352941,
+                0.21176470588235294
+              ],
+              "rendering": [
+                0.21568627450980393,
+                0.8235294117647058,
+                0.5098039215686274
+              ],
+              "simulation": [
+                0.22745098039215686,
+                0.5607843137254902,
+                0.9921568627450981
+              ],
+              "display": [
+                0.6509803921568628,
+                0.47058823529411764,
+                0.7686274509803922
+              ],
+              "diagnostics": [
+                0.5882352941176471,
+                0.5882352941176471,
+                0.5882352941176471
+              ]
+            },
+            "systems": false,
+            "expertMode": false,
+            "dropdowns": {
+              "view": true,
+              "view/input": true,
+              "view/motion": true,
+              "view/collision": true,
+              "view/position": false,
+              "view/position/position": false,
+              "view/position/orientation": false,
+              "data": true,
+              "data/encoding": false,
+              "data/encoding/adaptive subdivision": false,
+              "data/encoding/camera TSDF capture": true,
+              "data/sculpt": false,
+              "data/distance field": true,
+              "data/distance field/transform": true,
+              "data/distance field/transform/rotation": false,
+              "data/distance field/transform/rotation animation": false,
+              "data/distance field/transform/translation": true,
+              "data/distance field/coefficients": true,
+              "data/distance field/coefficients/fractal": true,
+              "data/distance field/coefficients/fractal/rotation": true,
+              "data/distance field/coefficients/fractal/rotation/rotation animation": true,
+              "data/distance field/coefficients/fractal/translation": true,
+              "data/distance field/coefficients/fractal b": false,
+              "data/distance field/coefficients/fractal b/branch a rotation": false,
+              "data/distance field/coefficients/fractal b/branch b rotation": false,
+              "data/distance field/coefficients/fractal b/branch c rotation": false,
+              "data/distance field/coefficients/fractal b/translation": true,
+              "data/distance field/coefficients/asteroid": false,
+              "data/distance field/coefficients/asteroid/rotation": false,
+              "data/distance field/coefficients/asteroid/position": false,
+              "data/gaussian splat": false,
+              "data/gaussian splat/translation": false,
+              "data/gaussian splat/rotation": false,
+              "rendering": true,
+              "rendering/systems": true,
+              "rendering/systems/distance field": true,
+              "rendering/systems/distance field/precision": true,
+              "rendering/systems/distance field/precision/intersection": true,
+              "rendering/systems/distance field/precision/normal": true,
+              "rendering/systems/gaussian splat": false,
+              "rendering/systems/particles": true,
+              "rendering/systems/particles/volumetric lighting": true,
+              "rendering/systems/particles/color": false,
+              "rendering/systems/particles/velocity": false,
+              "rendering/systems/particles/velocity/gradient": true,
+              "rendering/systems/particles/direction": false,
+              "rendering/systems/particles/delta": true,
+              "rendering/systems/particles/delta/gradient": true,
+              "rendering/systems/particles/density": true,
+              "rendering/systems/particles/density/gradient": true,
+              "rendering/systems/particles/bond order": true,
+              "rendering/systems/particles/grain order": true,
+              "rendering/systems/fluid": false,
+              "rendering/systems/fluid/dye": true,
+              "rendering/systems/fluid/pressure": true,
+              "rendering/systems/fluid/uv": false,
+              "rendering/systems/fluid/velocity": false,
+              "rendering/systems/fluid/vorticity": false,
+              "rendering/systems/fluid/vorticity/gradient": true,
+              "rendering/levels": false,
+              "rendering/shading": true,
+              "rendering/shading/features": false,
+              "rendering/shading/light": false,
+              "rendering/shading/light/position": true,
+              "rendering/shading/light/rotation animation": false,
+              "rendering/shading/light/flare": false,
+              "rendering/shading/ambient": false,
+              "rendering/shading/material": false,
+              "rendering/shading/material/function": false,
+              "rendering/shading/material/function/coefficients": true,
+              "rendering/shading/material/function/coefficients/sphere": false,
+              "rendering/shading/material/function/coefficients/cube": false,
+              "rendering/shading/material/function/coefficients/bunny": false,
+              "rendering/shading/material/function/coefficients/fractal": true,
+              "rendering/shading/material/function/coefficients/fractal b": false,
+              "rendering/shading/material/function/coefficients/asteroid": true,
+              "rendering/shading/curvature": false,
+              "rendering/shading/shadow": false,
+              "rendering/shading/ambient occlusion": false,
+              "rendering/shading/field": false,
+              "rendering/shading/haze": false,
+              "rendering/shading/sky": false,
+              "rendering/shading/sky/rotation animation": true,
+              "rendering/shading/voxels": false,
+              "rendering/shading/voxels/material": true,
+              "rendering/shading/voxels/field": true,
+              "rendering/adaptive fps": false,
+              "simulation": true,
+              "simulation/particles": true,
+              "simulation/particles/updates": true,
+              "simulation/particles/dynamics": true,
+              "simulation/particles/dynamics/collision": true,
+              "simulation/particles/dynamics/collision/mouse": true,
+              "simulation/particles/dynamics/communication": false,
+              "simulation/particles/dynamics/communication/mouse": true,
+              "simulation/particles/dynamics/graph material": true,
+              "simulation/particles/dynamics/graph material/polytope valence (experimental)": true,
+              "simulation/particles/neighbors": true,
+              "simulation/particles/neighbors/diagnostics": false,
+              "simulation/particles/emission": true,
+              "simulation/particles/emission/emitter": false,
+              "simulation/particles/emission/emitter/velocity": true,
+              "simulation/particles/emission/emitter/noise": true,
+              "simulation/particles/emission/emitter/transform": true,
+              "simulation/particles/emission/emitter/transform/position": true,
+              "simulation/particles/emission/emitter/transform/rotation": true,
+              "simulation/particles/emission/emitter/transform/scale": true,
+              "simulation/particles/emission/emitter/mouse": false,
+              "simulation/particles/emission/emitter/mouse/position": false,
+              "simulation/particles/emission/emitter/mouse/rotation": false,
+              "simulation/particles/emission/emitter/mouse/scale": false,
+              "simulation/particles/emission/collector": false,
+              "simulation/particles/emission/collector/transform": true,
+              "simulation/particles/emission/collector/transform/position": true,
+              "simulation/particles/emission/collector/transform/rotation": false,
+              "simulation/particles/emission/collector/transform/scale": true,
+              "simulation/fluid / acoustic": false,
+              "simulation/fluid / acoustic/collision": true,
+              "simulation/fluid / acoustic/fluid": true,
+              "simulation/fluid / acoustic/mouse injection": true,
+              "simulation/fluid / acoustic/laminar flow": false,
+              "simulation/fluid / acoustic/laminar flow/direction": false,
+              "simulation/fluid / acoustic/acoustic / S1": true,
+              "display": false,
+              "display/scene": true,
+              "display/demos": false,
+              "display/ui": false,
+              "display/ui/tint": true,
+              "diagnostics": false,
+              "diagnostics/display": true,
+              "diagnostics/rendering": true,
+              "diagnostics/rendering/gradient": false,
+              "diagnostics/voxels": true,
+              "diagnostics/bitmaps": false,
+              "diagnostics/tests": false
+            },
+            "numericRanges": {
+              "cpu:motionAcceleration:": {
+                "min": 0.01,
+                "max": 30
+              },
+              "cpu:motionDeceleration:": {
+                "min": 0.01,
+                "max": 30
+              },
+              "cpu:cameraTurboMultiplier:": {
+                "min": 1,
+                "max": 20
+              },
+              "gpu:reserved:0": {
+                "min": 1e-8,
+                "max": 1
+              },
+              "gpu:cameraPosition:0": {
+                "min": -67.47913360595703,
+                "max": 39.105535437092016
+              },
+              "gpu:cameraPosition:1": {
+                "min": -0.9548331499099731,
+                "max": 49.268586942233945
+              },
+              "gpu:cameraPosition:2": {
+                "min": -13.429842948913574,
+                "max": 41.5118767043898
+              },
+              "cpu:voxelRefinementThreshold:": {
+                "min": 0,
+                "max": 16
+              },
+              "cpu:voxelRefinementBudget:": {
+                "min": 0,
+                "max": 32768
+              },
+              "cpu:voxelGrandchildBudget:": {
+                "min": 0,
+                "max": 8192
+              },
+              "cpu:voxelRefinementDepth:": {
+                "min": 1,
+                "max": 5
+              },
+              "cpu:xyzSurfaceAlphaThreshold:": {
+                "min": 0.05,
+                "max": 0.95
+              },
+              "cpu:xyzTsdfTruncationCells:": {
+                "min": 1,
+                "max": 8
+              },
+              "cpu:sculptRadius:": {
+                "min": 0.002,
+                "max": 0.25
+              },
+              "gpu:fractalBRotationB:3": {
+                "min": -0.001,
+                "max": 0.01
+              },
+              "gpu:sceneTranslationScale:3": {
+                "min": 0,
+                "max": 32
+              },
+              "gpu:sceneRotation:0": {
+                "min": -3.14,
+                "max": 3.14
+              },
+              "gpu:sceneRotation:1": {
+                "min": -3.14,
+                "max": 3.14
+              },
+              "gpu:sceneRotation:2": {
+                "min": -3.14,
+                "max": 3.14
+              },
+              "gpu:sceneRotationVelocity:0": {
+                "min": -3.14,
+                "max": 3.14
+              },
+              "gpu:sceneRotationVelocity:1": {
+                "min": -3.14,
+                "max": 3.14
+              },
+              "gpu:sceneRotationVelocity:2": {
+                "min": -3.14,
+                "max": 3.14
+              },
+              "gpu:sceneTranslationScale:0": {
+                "min": -0.5,
+                "max": 0.5
+              },
+              "gpu:sceneTranslationScale:1": {
+                "min": -23,
+                "max": 1
+              },
+              "gpu:sceneTranslationScale:2": {
+                "min": -0.5,
+                "max": 0.5
+              },
+              "gpu:fractalIterations:": {
+                "min": 1,
+                "max": 64
+              },
+              "gpu:fractalRotationScale:3": {
+                "min": 0,
+                "max": 1.9
+              },
+              "gpu:fractalRotationScale:0": {
+                "min": -3.14,
+                "max": 32.48
+              },
+              "gpu:fractalRotationScale:1": {
+                "min": -3.14,
+                "max": 5.29
+              },
+              "gpu:fractalRotationScale:2": {
+                "min": -3.14,
+                "max": 18.1
+              },
+              "gpu:fractalRotationVelocity:0": {
+                "min": -3.14,
+                "max": 3.14
+              },
+              "gpu:fractalRotationVelocity:1": {
+                "min": -3.14,
+                "max": 3.14
+              },
+              "gpu:fractalRotationVelocity:2": {
+                "min": -3.14,
+                "max": 3.14
+              },
+              "gpu:fractalTranslationScale:0": {
+                "min": -0.5,
+                "max": 1.08
+              },
+              "gpu:fractalTranslationScale:1": {
+                "min": -0.5,
+                "max": 4
+              },
+              "gpu:fractalTranslationScale:2": {
+                "min": -0.5,
+                "max": 1
+              },
+              "gpu:fractalTranslationScale:3": {
+                "min": 0,
+                "max": 1
+              },
+              "gpu:fractalBIterations:": {
+                "min": 1,
+                "max": 64
+              },
+              "gpu:fractalBRotationA:3": {
+                "min": -3.14,
+                "max": 3.14
+              },
+              "gpu:fractalBRotationA:0": {
+                "min": -3.14,
+                "max": 22.93
+              },
+              "gpu:fractalBRotationA:1": {
+                "min": -3.14,
+                "max": 3.14
+              },
+              "gpu:fractalBRotationA:2": {
+                "min": -3.14,
+                "max": 7.95
+              },
+              "gpu:fractalBRotationB:0": {
+                "min": -3.14,
+                "max": 19.87
+              },
+              "gpu:fractalBRotationB:1": {
+                "min": -3.14,
+                "max": 4.15
+              },
+              "gpu:fractalBRotationB:2": {
+                "min": -3.14,
+                "max": 9.88
+              },
+              "gpu:fractalBRotationC:0": {
+                "min": -3.14,
+                "max": 23.65
+              },
+              "gpu:fractalBRotationC:1": {
+                "min": -3.14,
+                "max": 5.45
+              },
+              "gpu:fractalBRotationC:2": {
+                "min": -3.14,
+                "max": 11.76
+              },
+              "gpu:fractalBTranslationScale:0": {
+                "min": -0.5,
+                "max": 1.13
+              },
+              "gpu:fractalBTranslationScale:1": {
+                "min": -0.5,
+                "max": 0.57
+              },
+              "gpu:fractalBTranslationScale:2": {
+                "min": -0.5,
+                "max": 1.1
+              },
+              "gpu:fractalBTranslationScale:3": {
+                "min": 0,
+                "max": 1
+              },
+              "gpu:asteroidIterations:": {
+                "min": 1,
+                "max": 64
+              },
+              "gpu:asteroidRotationScale:0": {
+                "min": -3.14,
+                "max": 3.14
+              },
+              "gpu:asteroidRotationScale:1": {
+                "min": -3.14,
+                "max": 3.14
+              },
+              "gpu:asteroidRotationScale:2": {
+                "min": -3.14,
+                "max": 3.14
+              },
+              "gpu:asteroidRotationScale:3": {
+                "min": 0,
+                "max": 2.11
+              },
+              "gpu:asteroidPositionScale:0": {
+                "min": -0.5,
+                "max": 0.5
+              },
+              "gpu:asteroidPositionScale:1": {
+                "min": -0.5,
+                "max": 0.5
+              },
+              "gpu:asteroidPositionScale:2": {
+                "min": -0.5,
+                "max": 0.5
+              },
+              "gpu:asteroidPositionScale:3": {
+                "min": 0,
+                "max": 1
+              },
+              "gpu:asteroidFoldWeight:0": {
+                "min": -1.013,
+                "max": 0.987
+              },
+              "gpu:asteroidFoldWeight:1": {
+                "min": -0.37,
+                "max": 1.63
+              },
+              "gpu:asteroidFoldWeight:2": {
+                "min": 0,
+                "max": 18.22
+              },
+              "gpu:asteroidFoldWeight:3": {
+                "min": -1.726,
+                "max": 0.274
+              },
+              "gpu:asteroidField:0": {
+                "min": 0,
+                "max": 7.08
+              },
+              "gpu:asteroidField:1": {
+                "min": -0.985,
+                "max": 1.015
+              },
+              "gpu:asteroidField:2": {
+                "min": -1.0061,
+                "max": 0.9939
+              },
+              "gpu:asteroidField:3": {
+                "min": -2.38,
+                "max": 0
+              },
+              "cpu:splatVoxelIsoAlpha:": {
+                "min": 0.01,
+                "max": 0.95
+              },
+              "cpu:splatScale:": {
+                "min": 0,
+                "max": 1.7911
+              },
+              "cpu:splatTranslation:0": {
+                "min": -0.5,
+                "max": 0.5
+              },
+              "cpu:splatTranslation:1": {
+                "min": -0.5,
+                "max": 0.5
+              },
+              "cpu:splatTranslation:2": {
+                "min": -0.5,
+                "max": 0.5
+              },
+              "cpu:splatRotation:0": {
+                "min": -3.14,
+                "max": 3.14
+              },
+              "cpu:splatRotation:1": {
+                "min": -3.14,
+                "max": 3.14
+              },
+              "cpu:splatRotation:2": {
+                "min": -3.14,
+                "max": 3.14
+              },
+              "gpu:render:0": {
+                "min": 0.1,
+                "max": 1
+              },
+              "gpu:maxSteps:": {
+                "min": 1,
+                "max": 4096
+              },
+              "gpu:march:3": {
+                "min": 1e-8,
+                "max": 32
+              },
+              "gpu:march:2": {
+                "min": 0.001,
+                "max": 2
+              },
+              "gpu:march:0": {
+                "min": 1e-10,
+                "max": 0.01
+              },
+              "gpu:field:1": {
+                "min": 0,
+                "max": 10
+              },
+              "gpu:march:1": {
+                "min": 1e-10,
+                "max": 0.01
+              },
+              "gpu:field:2": {
+                "min": 0,
+                "max": 10
+              },
+              "cpu:splatOpacity:": {
+                "min": 0,
+                "max": 2
+              },
+              "cpu:splatRenderScale:": {
+                "min": 0.25,
+                "max": 1
+              },
+              "cpu:splatSortHz:": {
+                "min": 1,
+                "max": 120
+              },
+              "cpu:splatNearFadeDistance:": {
+                "min": 0,
+                "max": 1
+              },
+              "cpu:particleRenderEdgeCount:": {
+                "min": 1,
+                "max": 24
+              },
+              "cpu:particleLightIntensity:": {
+                "min": 0,
+                "max": 10
+              },
+              "cpu:particleAmbientLight:": {
+                "min": -1,
+                "max": 1
+              },
+              "cpu:particleRoughness:": {
+                "min": 0.045,
+                "max": 1
+              },
+              "cpu:particleRefractiveIndex:": {
+                "min": 1,
+                "max": 3
+              },
+              "cpu:particleLightTransport:": {
+                "min": 0,
+                "max": 32
+              },
+              "cpu:particleLightAbsorption:": {
+                "min": 0,
+                "max": 32
+              },
+              "cpu:particleLightBoundaryGain:": {
+                "min": 0,
+                "max": 10
+              },
+              "cpu:particleLightSmoothing:": {
+                "min": 0,
+                "max": 1
+              },
+              "cpu:particleEdgeOpacity:": {
+                "min": 0,
+                "max": 1
+              },
+              "cpu:particleEdgeMaxLength:": {
+                "min": 0.0001,
+                "max": 0.25
+              },
+              "cpu:particleVisualSmoothing:": {
+                "min": 0,
+                "max": 1
+              },
+              "cpu:particleColorSmoothing:": {
+                "min": 0,
+                "max": 1
+              },
+              "cpu:particleHaze:": {
+                "min": 0,
+                "max": 1
+              },
+              "cpu:particleFluidVisual:": {
+                "min": 0,
+                "max": 4
+              },
+              "cpu:particleVelocityOpacity:": {
+                "min": 0,
+                "max": 1
+              },
+              "cpu:particleVelocityGain:": {
+                "min": 0,
+                "max": 20
+              },
+              "cpu:particleVelocityMinimum:": {
+                "min": 0,
+                "max": 1
+              },
+              "cpu:particleVelocityMaximum:": {
+                "min": 0,
+                "max": 1
+              },
+              "cpu:particleDirectionOpacity:": {
+                "min": 0,
+                "max": 1
+              },
+              "cpu:particleDirectionGain:": {
+                "min": 0,
+                "max": 20
+              },
+              "cpu:particleDeltaOpacity:": {
+                "min": 0,
+                "max": 1
+              },
+              "cpu:particleDeltaGain:": {
+                "min": 0,
+                "max": 20
+              },
+              "cpu:particleDeltaMinimum:": {
+                "min": 0,
+                "max": 1
+              },
+              "cpu:particleDeltaMaximum:": {
+                "min": 0,
+                "max": 1
+              },
+              "cpu:particleDensityOpacity:": {
+                "min": 0,
+                "max": 1
+              },
+              "cpu:particleDensityGain:": {
+                "min": 0,
+                "max": 20
+              },
+              "cpu:particleDensityPower:": {
+                "min": 0.05,
+                "max": 64
+              },
+              "cpu:particleDensityMinimum:": {
+                "min": 0,
+                "max": 1
+              },
+              "cpu:particleDensityMaximum:": {
+                "min": 0,
+                "max": 1
+              },
+              "cpu:particleBondOrderMinimum:": {
+                "min": 0,
+                "max": 1
+              },
+              "cpu:particleBondOrderMaximum:": {
+                "min": 0,
+                "max": 1
+              },
+              "cpu:particleBondOrderGain:": {
+                "min": 0,
+                "max": 32
+              },
+              "cpu:particleGrainOrderMinimum:": {
+                "min": 0,
+                "max": 1
+              },
+              "cpu:particleGrainOrderMaximum:": {
+                "min": 0,
+                "max": 1
+              },
+              "cpu:particleGrainOrderGain:": {
+                "min": 0,
+                "max": 32
+              },
+              "cpu:fluidDensityGain:": {
+                "min": 0,
+                "max": 16
+              },
+              "cpu:fluidPressureOpacity:": {
+                "min": 0,
+                "max": 1
+              },
+              "cpu:fluidPressureGain:": {
+                "min": 0,
+                "max": 32
+              },
+              "cpu:fluidUvOpacity:": {
+                "min": 0,
+                "max": 1
+              },
+              "cpu:fluidUvGain:": {
+                "min": 0,
+                "max": 32
+              },
+              "cpu:fluidVelocityOpacity:": {
+                "min": 0,
+                "max": 1
+              },
+              "cpu:fluidVelocityGain:": {
+                "min": 0,
+                "max": 32
+              },
+              "cpu:fluidVorticityOpacity:": {
+                "min": 0,
+                "max": 1
+              },
+              "cpu:fluidVorticityGain:": {
+                "min": 0,
+                "max": 32
+              },
+              "cpu:fluidVorticityMinimum:": {
+                "min": 0,
+                "max": 1
+              },
+              "cpu:fluidVorticityMaximum:": {
+                "min": 0,
+                "max": 1
+              },
+              "gpu:atmosphere:2": {
+                "min": 0,
+                "max": 4
+              },
+              "gpu:ambientColor:3": {
+                "min": 0,
+                "max": 4
+              },
+              "gpu:render:1": {
+                "min": 0,
+                "max": 8
+              },
+              "gpu:atmosphere:3": {
+                "min": 0.01,
+                "max": 5
+              },
+              "gpu:light:3": {
+                "min": 0,
+                "max": 20
+              },
+              "gpu:light:0": {
+                "min": -20,
+                "max": 20
+              },
+              "gpu:light:1": {
+                "min": -20,
+                "max": 20
+              },
+              "gpu:light:2": {
+                "min": -20,
+                "max": 20
+              },
+              "gpu:lightRotationVelocity:0": {
+                "min": -3.14,
+                "max": 3.14
+              },
+              "gpu:lightRotationVelocity:1": {
+                "min": -3.14,
+                "max": 3.14
+              },
+              "gpu:lightRotationVelocity:2": {
+                "min": -3.14,
+                "max": 3.14
+              },
+              "gpu:hazeColor:3": {
+                "min": 0.001,
+                "max": 0.2
+              },
+              "gpu:atmosphere:0": {
+                "min": 0,
+                "max": 2
+              },
+              "gpu:render:3": {
+                "min": 0.045,
+                "max": 1
+              },
+              "gpu:paletteB:3": {
+                "min": 1,
+                "max": 17.92
+              },
+              "gpu:materialFunctionControl:1": {
+                "min": 0,
+                "max": 1
+              },
+              "gpu:materialFunctionSphere:0": {
+                "min": 0,
+                "max": 32
+              },
+              "gpu:materialFunctionSphere:1": {
+                "min": 0.05,
+                "max": 8
+              },
+              "gpu:materialFunctionSphere:2": {
+                "min": 0,
+                "max": 1
+              },
+              "gpu:materialFunctionSphere:3": {
+                "min": -1,
+                "max": 1
+              },
+              "gpu:materialFunctionCube:0": {
+                "min": 0,
+                "max": 32
+              },
+              "gpu:materialFunctionCube:1": {
+                "min": 0.05,
+                "max": 8
+              },
+              "gpu:materialFunctionCube:2": {
+                "min": 0,
+                "max": 1
+              },
+              "gpu:materialFunctionCube:3": {
+                "min": -1,
+                "max": 1
+              },
+              "gpu:materialFunctionBunny:0": {
+                "min": 0,
+                "max": 32
+              },
+              "gpu:materialFunctionBunny:1": {
+                "min": 0,
+                "max": 4
+              },
+              "gpu:materialFunctionBunny:2": {
+                "min": 0.05,
+                "max": 8
+              },
+              "gpu:materialFunctionBunny:3": {
+                "min": -1,
+                "max": 1
+              },
+              "gpu:materialFunctionFractal:0": {
+                "min": 0.001,
+                "max": 32
+              },
+              "gpu:materialFunctionFractal:1": {
+                "min": 0.001,
+                "max": 2
+              },
+              "gpu:materialFunctionFractal:2": {
+                "min": 0.05,
+                "max": 8
+              },
+              "gpu:materialFunctionFractal:3": {
+                "min": -1,
+                "max": 1
+              },
+              "gpu:materialFunctionFractalB:0": {
+                "min": 0.001,
+                "max": 32
+              },
+              "gpu:materialFunctionFractalB:1": {
+                "min": 0.001,
+                "max": 32
+              },
+              "gpu:materialFunctionFractalB:2": {
+                "min": 0.05,
+                "max": 8
+              },
+              "gpu:materialFunctionFractalB:3": {
+                "min": 0,
+                "max": 1
+              },
+              "gpu:materialFunctionAsteroid:0": {
+                "min": 0,
+                "max": 64
+              },
+              "gpu:materialFunctionAsteroid:1": {
+                "min": 0,
+                "max": 16
+              },
+              "gpu:materialFunctionAsteroid:2": {
+                "min": 0,
+                "max": 4.18
+              },
+              "gpu:materialFunctionAsteroid:3": {
+                "min": 0,
+                "max": 1
+              },
+              "gpu:reserved:3": {
+                "min": -4,
+                "max": 4
+              },
+              "gpu:lightingExtra:0": {
+                "min": 0,
+                "max": 4
+              },
+              "gpu:lightingExtra:1": {
+                "min": 0,
+                "max": 4
+              },
+              "gpu:lightingExtra:2": {
+                "min": 0,
+                "max": 10
+              },
+              "gpu:field:3": {
+                "min": 0,
+                "max": 10
+              },
+              "gpu:reserved:1": {
+                "min": 0,
+                "max": 1
+              },
+              "gpu:reserved:2": {
+                "min": 0,
+                "max": 10
+              },
+              "gpu:field:0": {
+                "min": 1,
+                "max": 1024
+              },
+              "gpu:marchDifficulty:3": {
+                "min": 0,
+                "max": 20
+              },
+              "gpu:atmosphere:1": {
+                "min": 0,
+                "max": 8
+              },
+              "gpu:diagnostic:3": {
+                "min": 0,
+                "max": 20
+              },
+              "gpu:lightingExtra:3": {
+                "min": 0,
+                "max": 8
+              },
+              "gpu:starControl:0": {
+                "min": 0,
+                "max": 8
+              },
+              "gpu:starControl:1": {
+                "min": 0.05,
+                "max": 32
+              },
+              "gpu:starRotationVelocity:0": {
+                "min": -3.14,
+                "max": 3.14
+              },
+              "gpu:starRotationVelocity:1": {
+                "min": -3.14,
+                "max": 3.14
+              },
+              "gpu:starRotationVelocity:2": {
+                "min": -3.14,
+                "max": 3.14
+              },
+              "gpu:voxelShading:0": {
+                "min": 0.045,
+                "max": 1
+              },
+              "gpu:voxelMaterial:3": {
+                "min": 1,
+                "max": 3
+              },
+              "gpu:voxelShading:1": {
+                "min": 0,
+                "max": 20
+              },
+              "cpu:adaptiveFpsTarget:": {
+                "min": 10,
+                "max": 240
+              },
+              "cpu:adaptiveFpsMinScale:": {
+                "min": 0.1,
+                "max": 1
+              },
+              "cpu:particleSimulationSpeed:": {
+                "min": 0.1,
+                "max": 16
+              },
+              "cpu:particlePhysicsPasses:": {
+                "min": 1,
+                "max": 32
+              },
+              "cpu:particleCommunicationPasses:": {
+                "min": 1,
+                "max": 16
+              },
+              "cpu:particleLightingPasses:": {
+                "min": 1,
+                "max": 16
+              },
+              "cpu:particleInitializationSettleFrames:": {
+                "min": 0,
+                "max": 120
+              },
+              "cpu:particleInitializationLightingWarmupFrames:": {
+                "min": 0,
+                "max": 120
+              },
+              "cpu:particleCount:": {
+                "min": 1024,
+                "max": 262144
+              },
+              "cpu:particleRadius:": {
+                "min": 0.00001,
+                "max": 0.1
+              },
+              "cpu:particleGravity:": {
+                "min": -10,
+                "max": 10
+              },
+              "cpu:particleDamping:": {
+                "min": 0,
+                "max": 10
+              },
+              "cpu:particleSurfaceAttraction:": {
+                "min": 0,
+                "max": 12
+              },
+              "cpu:particleFluidInfluence:": {
+                "min": 0,
+                "max": 20
+              },
+              "cpu:particleRestitution:": {
+                "min": 0,
+                "max": 1
+              },
+              "cpu:particleWallRestitution:": {
+                "min": 0,
+                "max": 1
+              },
+              "cpu:particleMouseCapsuleRadius:": {
+                "min": 0.0001,
+                "max": 1
+              },
+              "cpu:particleMouseCapsuleRestitution:": {
+                "min": 0,
+                "max": 512
+              },
+              "cpu:particleMouseCapsuleVelocity:": {
+                "min": 0.01,
+                "max": 32
+              },
+              "cpu:particleAgentRate:": {
+                "min": 0,
+                "max": 20
+              },
+              "cpu:particleAgentSelfWeight:": {
+                "min": 0,
+                "max": 1
+              },
+              "cpu:particleAgentSource:": {
+                "min": 0,
+                "max": 10
+              },
+              "cpu:particleAgentLoss:": {
+                "min": 0,
+                "max": 10
+              },
+              "cpu:particleAgentInjectionAmount:": {
+                "min": 0,
+                "max": 1
+              },
+              "cpu:particleAgentInjectionRadius:": {
+                "min": 0.001,
+                "max": 1
+              },
+              "cpu:particleGraphCompression:": {
+                "min": 0,
+                "max": 8192
+              },
+              "cpu:particleGraphTension:": {
+                "min": 0,
+                "max": 512
+              },
+              "cpu:particleGraphNormalDamping:": {
+                "min": 0,
+                "max": 512
+              },
+              "cpu:particleBondLength:": {
+                "min": 0.0001,
+                "max": 0.25
+              },
+              "cpu:particleGraphBondStrength:": {
+                "min": 0,
+                "max": 8192
+              },
+              "cpu:particleGraphCrystalSpacing:": {
+                "min": 0,
+                "max": 0.25
+              },
+              "cpu:particleGraphHierarchyStrength:": {
+                "min": 0,
+                "max": 512
+              },
+              "cpu:particleValenceInterpolant:": {
+                "min": 0,
+                "max": 32
+              },
+              "cpu:particleValenceWeight:": {
+                "min": 0,
+                "max": 256
+              },
+              "cpu:particleValenceWidth:": {
+                "min": 0.00001,
+                "max": 0.01
+              },
+              "cpu:particleValenceStiffness:": {
+                "min": 0,
+                "max": 65536
+              },
+              "cpu:particleValenceCutoff:": {
+                "min": 0.0001,
+                "max": 0.9
+              },
+              "cpu:particleValenceInertia:": {
+                "min": 0.000001,
+                "max": 512
+              },
+              "cpu:particleValenceSpinDamping:": {
+                "min": 0,
+                "max": 10
+              },
+              "cpu:particleValenceCooperativeStrength:": {
+                "min": 0,
+                "max": 512
+              },
+              "cpu:particleValenceCooperativeExponent:": {
+                "min": 0.1,
+                "max": 512
+              },
+              "cpu:particleValenceBondGrowth:": {
+                "min": 0,
+                "max": 8192
+              },
+              "cpu:particleValenceBondDecay:": {
+                "min": 0,
+                "max": 32
+              },
+              "cpu:particleValenceTorsionRatio:": {
+                "min": 0,
+                "max": 512
+              },
+              "cpu:particleValenceGrainWidth:": {
+                "min": 0.005,
+                "max": 3.14159
+              },
+              "cpu:particleValenceGrainSpinDamping:": {
+                "min": 0,
+                "max": 58192
+              },
+              "cpu:particleValenceGrainInfluence:": {
+                "min": 0,
+                "max": 1
+              },
+              "cpu:particleNeighborRelaxPasses:": {
+                "min": 0,
+                "max": 8
+              },
+              "cpu:particleNeighborRadius:": {
+                "min": 0,
+                "max": 3
+              },
+              "cpu:particleNeighborCount:": {
+                "min": 1,
+                "max": 24
+              },
+              "cpu:particleEmitterRate:": {
+                "min": 0,
+                "max": 262144
+              },
+              "cpu:particleEmitterVelocity:0": {
+                "min": -1,
+                "max": 1
+              },
+              "cpu:particleEmitterVelocity:1": {
+                "min": -1,
+                "max": 1
+              },
+              "cpu:particleEmitterVelocity:2": {
+                "min": -1,
+                "max": 1
+              },
+              "cpu:particleEmitterNoise:0": {
+                "min": -1,
+                "max": 1
+              },
+              "cpu:particleEmitterNoise:1": {
+                "min": -1,
+                "max": 1
+              },
+              "cpu:particleEmitterNoise:2": {
+                "min": -1,
+                "max": 1
+              },
+              "cpu:particleEmitterPosition:0": {
+                "min": -0.5,
+                "max": 0.5
+              },
+              "cpu:particleEmitterPosition:1": {
+                "min": -0.5,
+                "max": 0.5
+              },
+              "cpu:particleEmitterPosition:2": {
+                "min": -0.5,
+                "max": 0.5
+              },
+              "cpu:particleEmitterRotation:0": {
+                "min": -3.14,
+                "max": 3.14
+              },
+              "cpu:particleEmitterRotation:1": {
+                "min": -3.14,
+                "max": 3.14
+              },
+              "cpu:particleEmitterRotation:2": {
+                "min": -3.14,
+                "max": 3.14
+              },
+              "cpu:particleEmitterScale:0": {
+                "min": 0,
+                "max": 1
+              },
+              "cpu:particleEmitterScale:1": {
+                "min": 0,
+                "max": 1
+              },
+              "cpu:particleEmitterScale:2": {
+                "min": 0,
+                "max": 1
+              },
+              "cpu:particleEmitterMousePosition:0": {
+                "min": -0.5,
+                "max": 0.5
+              },
+              "cpu:particleEmitterMousePosition:1": {
+                "min": -0.5,
+                "max": 0.5
+              },
+              "cpu:particleEmitterMousePosition:2": {
+                "min": -0.5,
+                "max": 0.5
+              },
+              "cpu:particleEmitterMouseRotation:0": {
+                "min": -3.14,
+                "max": 3.14
+              },
+              "cpu:particleEmitterMouseRotation:1": {
+                "min": -3.14,
+                "max": 3.14
+              },
+              "cpu:particleEmitterMouseRotation:2": {
+                "min": -3.14,
+                "max": 3.14
+              },
+              "cpu:particleEmitterMouseScale:0": {
+                "min": 0,
+                "max": 1
+              },
+              "cpu:particleEmitterMouseScale:1": {
+                "min": 0,
+                "max": 1
+              },
+              "cpu:particleEmitterMouseScale:2": {
+                "min": 0,
+                "max": 1
+              },
+              "cpu:particleCollectorThreshold:": {
+                "min": -0.05,
+                "max": 100
+              },
+              "cpu:particleCollectorPosition:0": {
+                "min": -0.5,
+                "max": 1
+              },
+              "cpu:particleCollectorPosition:1": {
+                "min": -0.5,
+                "max": 1
+              },
+              "cpu:particleCollectorPosition:2": {
+                "min": -0.5,
+                "max": 1
+              },
+              "cpu:particleCollectorRotation:0": {
+                "min": -3.14,
+                "max": 3.14
+              },
+              "cpu:particleCollectorRotation:1": {
+                "min": -3.14,
+                "max": 3.14
+              },
+              "cpu:particleCollectorRotation:2": {
+                "min": -3.14,
+                "max": 3.14
+              },
+              "cpu:particleCollectorScale:0": {
+                "min": 0,
+                "max": 1
+              },
+              "cpu:particleCollectorScale:1": {
+                "min": 0,
+                "max": 1
+              },
+              "cpu:particleCollectorScale:2": {
+                "min": 0,
+                "max": 1
+              },
+              "cpu:fluidCollisionBounce:": {
+                "min": 0,
+                "max": 1
+              },
+              "cpu:fluidCollisionAbsorption:": {
+                "min": 0,
+                "max": 1
+              },
+              "cpu:fluidCollisionThickness:": {
+                "min": 0,
+                "max": 4
+              },
+              "cpu:fluidPressureIterations:": {
+                "min": 1,
+                "max": 32
+              },
+              "cpu:fluidDtScale:": {
+                "min": 0,
+                "max": 16
+              },
+              "cpu:fluidVelocityDissipation:": {
+                "min": 0,
+                "max": 1
+              },
+              "cpu:fluidDyeDissipation:": {
+                "min": 0,
+                "max": 1
+              },
+              "cpu:fluidVorticity:": {
+                "min": 0,
+                "max": 0.25
+              },
+              "cpu:fluidRayForce:": {
+                "min": 0,
+                "max": 16
+              },
+              "cpu:fluidRayDye:": {
+                "min": 0,
+                "max": 16
+              },
+              "cpu:fluidInjectionRadius:": {
+                "min": 0.25,
+                "max": 4
+              },
+              "cpu:fluidAcousticRayUGain:": {
+                "min": 0,
+                "max": 32
+              },
+              "cpu:fluidAcousticRayVGain:": {
+                "min": 0,
+                "max": 32
+              },
+              "cpu:fluidLaminarStrength:": {
+                "min": 0,
+                "max": 8
+              },
+              "cpu:fluidLaminarDye:": {
+                "min": 0,
+                "max": 1
+              },
+              "cpu:fluidLaminarDirection:0": {
+                "min": -1,
+                "max": 1
+              },
+              "cpu:fluidLaminarDirection:1": {
+                "min": -1,
+                "max": 1
+              },
+              "cpu:fluidLaminarDirection:2": {
+                "min": -1,
+                "max": 1
+              },
+              "cpu:fluidAcousticSubsteps:": {
+                "min": 0,
+                "max": 16
+              },
+              "cpu:fluidAcousticDt:": {
+                "min": 0,
+                "max": 0.1
+              },
+              "cpu:fluidAcousticC2:": {
+                "min": 0,
+                "max": 512
+              },
+              "cpu:fluidAcousticDamp:": {
+                "min": 0,
+                "max": 2
+              },
+              "cpu:fluidAcousticNormK:": {
+                "min": 0,
+                "max": 8
+              },
+              "cpu:fluidAcousticAdvectBlend:": {
+                "min": 0,
+                "max": 1
+              },
+              "cpu:fluidAcousticVelocityDissipation:": {
+                "min": 0,
+                "max": 1
+              },
+              "cpu:fluidAcousticToFluidForce:": {
+                "min": 0,
+                "max": 32
+              },
+              "cpu:fluidAcousticToFluidDye:": {
+                "min": 0,
+                "max": 32
+              },
+              "cpu:sceneGridResolution:": {
+                "min": 1,
+                "max": 128
+              },
+              "cpu:sceneGridFade:": {
+                "min": 0.01,
+                "max": 3
+              },
+              "cpu:demoDurationSeconds:": {
+                "min": 1,
+                "max": 120
+              },
+              "cpu:uiFontSize:": {
+                "min": 9,
+                "max": 20
+              },
+              "cpu:uiSliderWidth:": {
+                "min": 48,
+                "max": 140
+              },
+              "gpu:diagnostic:0": {
+                "min": 0,
+                "max": 10
+              },
+              "gpu:diagnostic:1": {
+                "min": 0,
+                "max": 1
+              },
+              "gpu:diagnostic:2": {
+                "min": 0,
+                "max": 1
+              },
+              "cpu:voxelCellSurfaceBand:": {
+                "min": 0,
+                "max": 4
+              },
+              "cpu:bitmapDrawDistance:": {
+                "min": 0.001,
+                "max": 5
+              }
+            }
+          }
+        }
       }
     ]
   },
