@@ -9195,12 +9195,18 @@ const travel = {
   hasTarget: false,
 };
 
+const isPublicFoxHost = () => ["alleycatsphinx.github.io", "fox.secantastronomy.com"].includes(location.hostname);
+const RETIRED_PUBLIC_CONFIG_IDS = new Set([
+  "af902691-17dc-4933-b021-16b3b88d1d73", // RTS - Basic Plane
+  "fddbe1b7-4e6a-4e76-a859-e3766d9f29a3", // RTS - Complex Terrain
+  "reference-crystal-cubic-grain-aligned-20261026", // incorrect generated fallback
+]);
 async function initializePublishedConfigurations() {
   const bundleMarkerKey = "fox.published.bundle";
-  const bundleVersion = "2026-10-21T22:00:00Z-helios";
+  const bundleVersion = "2026-11-29-crystal-local-v1";
   try {
     if (localStorage.getItem(bundleMarkerKey) === bundleVersion) return;
-    const response = await fetch("./fox-configurations.json?v=20261021-helios", {
+    const response = await fetch("./fox-configurations.json?v=20261129-crystal-local-v1", {
       cache: "no-store",
       signal: AbortSignal.timeout(10000),
     });
@@ -9212,8 +9218,10 @@ async function initializePublishedConfigurations() {
     );
     if (!cedar?.config) throw new Error("Cedar Mill Creek Falls scene missing from bundle");
 
+    const existingLibrary = readConfigLibrary();
     const libraryResult = mergeFoxEntries(
-      readConfigLibrary(), plan.libraryEntries, "library"
+      isPublicFoxHost() ? existingLibrary.filter(entry => !RETIRED_PUBLIC_CONFIG_IDS.has(entry.id)) : existingLibrary,
+      plan.libraryEntries, "library"
     );
     const demoResult = mergeFoxEntries(
       readPresetStore(), plan.presets ?? [], "presets"
@@ -9255,7 +9263,8 @@ if (new URLSearchParams(location.search).has("foxMaterialTrial")) {
   catch (error) { console.warn("Encoding restart configuration failed", error); loadConfig({ silent: true }); }
 } else {
   await initializePublishedConfigurations();
-  ensureCrystalCubicReferenceConfiguration();
+  // Public builds use the exported, actual local Crystal scene, never a synthesized substitute.
+  if (!isPublicFoxHost()) ensureCrystalCubicReferenceConfiguration();
   loadConfig({ silent: true });
 }
 // Isolated, opt-in Material Atlas trials. No preset or localStorage writes.
