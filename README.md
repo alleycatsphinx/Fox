@@ -14,7 +14,7 @@ FOX explores three complementary approaches to GPU-native spatial simulation:
 - **Crystalline formation:** explore directional particle bonding and material structure using the Crystal Cubic reference configuration.
 - **Rotating space-filling-curve neighbor search:** rotate the spatial ordering used to gather candidate neighbors, reducing persistent directional bias in the candidate search.
 
-The full browser demo starts with Cedar Mill Creek Falls on a fresh profile. The configuration library includes Crystal Cubic — Grain Aligned (3:10); existing visitors retain their own saved scenes.
+The full browser demo starts with Cedar Mill Creek Falls on a fresh profile. The configuration library includes the actual Crystal scene saved on November 14, 2026 (65,536 particles), with particle rendering and simulation enabled. The two retired RTS entries and the incorrect generated Grain Aligned fallback are removed from the public library; other saved scenes remain intact.
 
 ## Run
 
