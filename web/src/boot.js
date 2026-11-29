@@ -13,7 +13,7 @@ if (mode === "pocket") {
 }
 try {
   if (mode === "pocket") await import("./pocket.js?v=20261022-pocket1");
-  else await import("./main.js?v=20261027-208");
+  else await import("./main.js?v=20261129-crystal1");
 } catch (error) {
   console.error("FOX " + mode + " startup failed", error);
   window.__foxStartup?.fail();
