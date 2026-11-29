@@ -7,15 +7,22 @@ import {
 } from "./encoding.js?v=20261021-195";
 import { createGpuProfiler } from "./gpu-profiler.js";
 import { createGpuMemoryInspector } from "./gpu-memory-inspector.js?v=20261021-196";
+import { createLocalityCurveVisualizer } from "./locality-curve-visualizer.js?v=20261023-1";
 import { CONFIG, CONFIG_BYTES, createDefaultState, packConfig, getSdfThreshold } from "./config.js?v=20261021-200";
 import { createVoxelSystem } from "./voxel.js?v=20261021-195";
 import { createNavigationSystem } from "./navigation.js";
 import { createGaussianSplatSystem } from "./splat.js?v=20261021-195";
-import { createParticleSystem } from "./particles.js?v=20261021-195";
+import { createParticleSystem } from "./particles.js?v=20261027-208";
+import { createBitmapDiagnostics } from "./bitmap-diagnostics.js?v=20261103-2";
 import { createFluidSystem } from "./fluid.js?v=20261021-195";
-import { normalizeFoxImport, mergeFoxEntries, selectFoxExportEntries } from "./config-import.js?v=20261022-201";
+import {
+  normalizeFoxImport,
+  mergeFoxEntries,
+  selectFoxExportEntries,
+  restoreFoxConfigNumber,
+} from "./config-import.js?v=20261026-202";
 
-const CONFIG_SCHEMA_VERSION = 45;
+const CONFIG_SCHEMA_VERSION = 48;
 const FOX_BUILD_VERSION = 199;
 const DEMO_DURATION_SECONDS = 24;
 // UI exists before the module is fetched, including the large WGSL compilation.
@@ -49,6 +56,7 @@ const splatLoadTitle = document.querySelector("#splat-load-title");
 const splatLoadFill = document.querySelector("#splat-load-fill");
 const splatLoadMeta = document.querySelector("#splat-load-meta");
 let splatLoadHudHideTimer = null;
+let splatLoadHudDismissed = false;
 function formatLoadBytes(bytes) {
   const value = Number(bytes);
   if (!Number.isFinite(value) || value < 0) return "";
@@ -60,14 +68,28 @@ function formatLoadBytes(bytes) {
 
 function updateSplatLoadProgress(progress = {}) {
   if (!splatLoadHud) return;
-  if (splatLoadHudHideTimer !== null) {
-    window.clearTimeout(splatLoadHudHideTimer);
-    splatLoadHudHideTimer = null;
-  }
-
   const phase = String(progress.phase ?? "loading");
-  const label = String(progress.label ?? "Gaussian splat");
   const loaded = Number(progress.loaded);
+  // URL requests begin with "resolving"; local files begin with "read".
+  // Schedule exactly one hide per load, never one per progress update.
+  const beginsLoad = phase === "resolving" ||
+    (phase === "read" && loaded === 0);
+  if (beginsLoad) {
+    if (splatLoadHudHideTimer !== null) {
+      window.clearTimeout(splatLoadHudHideTimer);
+    }
+    splatLoadHudDismissed = false;
+    splatLoadHud.hidden = false;
+    splatLoadHudHideTimer = window.setTimeout(() => {
+      splatLoadHud.hidden = true;
+      splatLoadHudDismissed = true;
+      splatLoadHudHideTimer = null;
+    }, 3000);
+  }
+  // Do not redisplay for late streaming progress, success, or errors.
+  if (splatLoadHudDismissed) return;
+
+  const label = String(progress.label ?? "Gaussian splat");
   const total = Number(progress.total);
   const determinate =
     Number.isFinite(loaded) && loaded >= 0 &&
@@ -84,10 +106,6 @@ function updateSplatLoadProgress(progress = {}) {
       (Number.isFinite(progress.count)
         ? Number(progress.count).toLocaleString() + " splats"
         : label);
-    splatLoadHudHideTimer = window.setTimeout(() => {
-      splatLoadHud.hidden = true;
-      splatLoadHudHideTimer = null;
-    }, 450);
     return;
   }
 
@@ -96,10 +114,6 @@ function updateSplatLoadProgress(progress = {}) {
     splatLoadFill.style.width = "100%";
     splatLoadTitle.textContent = "GAUSSIAN / load failed";
     splatLoadMeta.textContent = String(progress.message ?? label);
-    splatLoadHudHideTimer = window.setTimeout(() => {
-      splatLoadHud.hidden = true;
-      splatLoadHudHideTimer = null;
-    }, 2600);
     return;
   }
 
@@ -110,7 +124,7 @@ function updateSplatLoadProgress(progress = {}) {
     extract: "extracting",
     parse: "parsing / uploading",
   }[phase] ?? "loading";
-  splatLoadTitle.textContent = "GAUSSIAN / " + phaseLabel;
+  splatLoadTitle.textContent = "LOADING GAUSSIAN SPLAT / " + phaseLabel;
 
   if (determinate) {
     const ratio = Math.min(Math.max(loaded / total, 0), 1);
@@ -233,6 +247,24 @@ precisionMax.type = "number";
 precisionMax.step = "any";
 precisionPanel.append(precisionMin, precisionRange, precisionMax);
 document.body.append(precisionPanel);
+
+function guardNumberInputWheel(input, scrollTarget = null) {
+  input.addEventListener("wheel", (event) => {
+    // Chrome can increment a focused number input when the operator is merely
+    // trying to scroll the FOX configuration panel. Physics controls are live,
+    // so that accidental edit can destabilize the simulation immediately.
+    event.preventDefault();
+    input.blur();
+    if (!scrollTarget) return;
+    let delta = event.deltaY;
+    if (event.deltaMode === 1) delta *= 16;
+    else if (event.deltaMode === 2) delta *= scrollTarget.clientHeight;
+    scrollTarget.scrollTop += delta;
+  }, { passive: false });
+}
+
+guardNumberInputWheel(precisionMin);
+guardNumberInputWheel(precisionMax);
 const fail = (message) => {
   startupProgress?.fail();
   errorPanel.style.display = "grid";
@@ -337,6 +369,7 @@ const [
   fieldWGSL,
   presentWGSL,
   particleRenderWGSL,
+  bitmapDiagnosticsWGSL,
   fluidSimWGSL,
   fluidRenderWGSL,
   refineSelectWGSL,
@@ -357,6 +390,10 @@ const [
   }),
   fetch("./src/shaders/particles.wgsl?v=20261021-195", { cache: "no-store" }).then((r) => {
     if (!r.ok) throw new Error("particles.wgsl: " + r.status);
+    return r.text();
+  }),
+  fetch("./src/shaders/bitmap-diagnostics.wgsl?v=20261103-2", { cache: "no-store" }).then((r) => {
+    if (!r.ok) throw new Error("bitmap-diagnostics.wgsl: " + r.status);
     return r.text();
   }),
   fetch("./src/shaders/fluid-sim.wgsl?v=20261021-195", { cache: "no-store" }).then((r) => {
@@ -423,6 +460,9 @@ const fieldModule = await shaderModule("Fox Field", fieldWGSL);
 const presentModule = await shaderModule("Fox Present", presentWGSL);
 const particleRenderModule = await shaderModule(
   "Fox Particles / Render", particleRenderWGSL
+);
+const bitmapDiagnosticsModule = await shaderModule(
+  "Fox Bitmap Diagnostics", bitmapDiagnosticsWGSL
 );
 const fluidSimulationModule = await shaderModule(
   "Fox Fluid / Simulation",
@@ -531,8 +571,29 @@ const particleSystem = createParticleSystem(
   fluidSystem.particleResources,
   "rgba8unorm"
 );
+const bitmapDiagnostics = createBitmapDiagnostics(
+  device,
+  bitmapDiagnosticsModule,
+  {
+    particleStateBuffer: particleSystem.stateBuffer,
+    particleNeighborBuffer: particleSystem.neighborBuffer,
+    maxParticleCount: particleSystem.maxCount,
+  },
+  "rgba8unorm"
+);
 
 startupProgress?.update("Setting up controls and renderer…", 95);
+const localityCurveVisualizer = createLocalityCurveVisualizer(
+  device,
+  fieldModule,
+  particleSystem.configBuffer,
+  configBuffer,
+  navigationSystem.stateBuffer,
+  particleSystem.stateBuffer,
+  particleSystem.localityOrderBuffer,
+  particleSystem.localityKeyBuffer
+);
+
 // GPU Memory Inspector: explicit readback-capable resources, independent of V2.
 const gpuMemoryInspector = createGpuMemoryInspector(device);
 gpuMemoryInspector.registerBuffer("particle-state", particleSystem.stateBuffer, {
@@ -773,15 +834,16 @@ const systems = [
     name: "fluid-sim",
     kind: "custom",
     enabled: () =>
-      cpuInput.fluidSimEnabled || cpuInput.fluidRenderEnabled,
+      !simulationFrozen &&
+      (cpuInput.fluidSimEnabled || cpuInput.fluidRenderEnabled),
     encode: (encoder) => fluidSystem.encodeSimulation(encoder),
   },
   {
     name: "particles-sim",
     kind: "custom",
     enabled: () =>
-      cpuInput.particleSimEnabled ||
-      cpuInput.particleRenderEnabled,
+      !simulationFrozen &&
+      (cpuInput.particleSimEnabled || cpuInput.particleRenderEnabled),
     encode: (encoder) => particleSystem.encodeSimulation(encoder),
   },
   {
@@ -863,6 +925,14 @@ const systems = [
     encode: (encoder) => fluidSystem.encodeRender(encoder, fieldView),
   },
   {
+    name: "bitmap-diagnostics",
+    kind: "custom",
+    enabled: () =>
+      cpuInput.bitmapFontmapEnabled ||
+      cpuInput.bitmapParticleNeighborhoodEnabled,
+    encode: (encoder) => bitmapDiagnostics.encode(encoder, fieldView),
+  },
+  {
     name: "voxel-timing-resolve",
     kind: "custom",
     enabled: () => cpuInput.voxelPreviewEnabled,
@@ -878,6 +948,18 @@ const systems = [
         encoder,
         performance.now()
       ),
+  },
+  {
+    name: "locality-curve-debug",
+    kind: "custom",
+    enabled: () => localityCurveVisualizer.visible,
+    encode: (encoder) => localityCurveVisualizer.encode(encoder, fieldView, {
+      selectedMode: particleSystem.localityMode,
+      varyFrame: particleSystem.localityVaryFrame,
+      q18PhaseShift: particleSystem.q18PhaseShiftEnabled,
+      frame: particleSystem.localityRotationIndex,
+      count: particleSystem.count,
+    }),
   },
   {
     name: "present",
@@ -912,6 +994,9 @@ const cpuInput = {
   diagnosticNormalEnabled: false,
   diagnosticComputeEnabled: false,
   diagnosticReverseEnabled: false,
+  bitmapFontmapEnabled: false,
+  bitmapParticleNeighborhoodEnabled: false,
+  bitmapDrawDistance: 0.01,
   telemetryUiEnabled: true,
   cameraStatusEnabled: false,
   cameraSpeedHudEnabled: false,
@@ -998,6 +1083,8 @@ const cpuInput = {
   splatFlipY: false,
   splatStatus: "drop .ply/.splat, Load File..., or enter a URL",
   particleSimEnabled: false,
+  particlePhysicsIntegrationEnabled: true,
+  particleNeighborhoodRebuildEnabled: true,
   particleSimulationSpeed: 1,
   particlePhysicsPasses: 1,
   particleCommunicationPasses: 1,
@@ -1043,6 +1130,14 @@ const cpuInput = {
   particleRadius: 0.002,
   particleNeighborRadius: 0.015,
   particleNeighborCount: 16,
+  particleLocalityMode: 1,
+  particleLocalityVaryFrame: true,
+  particleQ18PhaseShiftEnabled: false,
+  particleLocalitySortEnabled: true,
+  particleLocalKnnEnabled: true,
+  particleNeighborPersistenceEnabled: true,
+  particleNeighborRelaxEnabled: true,
+  particleNeighborRelaxPasses: 2,
   particleGravity: 0,
   particleDamping: 0.05,
   particleRestitution: 0.5,
@@ -1051,7 +1146,28 @@ const cpuInput = {
   particleGraphCompression: 0,
   particleGraphTension: 0,
   particleGraphNormalDamping: 0,
-  particleGraphSpacing: 0.006,
+  particleBondLength: 0.006,
+  particleGraphCrystal: 0,
+  particleGraphBondStrength: 0,
+  particleGraphCrystalSpacing: 0,
+  particleGraphHierarchyStrength: 0,
+  particleValenceMode: 0,
+  particleValenceInterpolant: 0.85,
+  particleValenceWeight: 2,
+  particleValenceWidth: 0.00105,
+  particleValenceStiffness: 0,
+  particleValenceCutoff: 0.015,
+  particleValenceInertia: 0.001,
+  particleValenceSpinDamping: 0,
+  particleValenceCooperativeStrength: 4,
+  particleValenceCooperativeExponent: 3,
+  particleValenceBondGrowth: 12,
+  particleValenceBondDecay: 2,
+  particleValenceLegacyGeometry: false,
+  particleValenceTorsionRatio: 1,
+  particleValenceGrainWidth: 0.35,
+  particleValenceGrainSpinDamping: 4,
+  particleValenceGrainInfluence: 1,
   particleCommunicationEnabled: true,
   particleAgentRate: 0,
   particleAgentSelfWeight: 0.5,
@@ -1094,6 +1210,16 @@ const cpuInput = {
   particleDensityMinimum: 0,
   particleDensityMaximum: 1,
   particleDensityReverse: false,
+  particleBondOrderPalette: 0,
+  particleBondOrderMinimum: 0,
+  particleBondOrderMaximum: 1,
+  particleBondOrderGain: 1,
+  particleBondOrderReverse: false,
+  particleGrainOrderPalette: 0,
+  particleGrainOrderMinimum: 0,
+  particleGrainOrderMaximum: 1,
+  particleGrainOrderGain: 1,
+  particleGrainOrderReverse: false,
 
   fluidSimEnabled: false,
   fluidResolution: 64,
@@ -1936,6 +2062,12 @@ const CONFIG_GROUPS = [
           cpuOnly: true, boolean: true,
         }),
         subgroup("updates", [
+          field("physics integration", "particlePhysicsIntegrationEnabled", null, {
+            cpuOnly: true, boolean: true,
+          }),
+          field("neighborhood rebuild", "particleNeighborhoodRebuildEnabled", null, {
+            cpuOnly: true, boolean: true,
+          }),
           field("simulation speed", "particleSimulationSpeed", null, {
             cpuOnly: true, min: 0.1, max: 16, step: 0.1,
           }),
@@ -1954,8 +2086,8 @@ const CONFIG_GROUPS = [
           cpuOnly: true,
           integer: true,
           choices: [
-            { value: 0, label: "random" },
-            { value: 1, label: "sphere" },
+            { value: 0, label: "random (full volume)" },
+            { value: 1, label: "sphere (hull)" },
           ],
         }),
         field("neighborhood settle frames", "particleInitializationSettleFrames", null, {
@@ -2073,7 +2205,7 @@ const CONFIG_GROUPS = [
           ]),
           subgroup("graph material", [
             field("compression", "particleGraphCompression", null, {
-              cpuOnly: true, min: 0, max: 20, step: 0.01,
+              cpuOnly: true, min: 0, max: 16384, step: 1,
             }),
             field("tension", "particleGraphTension", null, {
               cpuOnly: true, min: 0, max: 20, step: 0.01,
@@ -2081,13 +2213,127 @@ const CONFIG_GROUPS = [
             field("normal damping", "particleGraphNormalDamping", null, {
               cpuOnly: true, min: 0, max: 20, step: 0.01,
             }),
-            field("spacing", "particleGraphSpacing", null, {
+            field("bond length", "particleBondLength", null, {
               cpuOnly: true, min: 0.0001, max: 0.25, step: 0.0005,
             }),
+            field("crystal", "particleGraphCrystal", null, {
+              cpuOnly: true, integer: true, choices: [
+                { value: 0, label: "off" },
+                { value: 1, label: "diamond / tetrahedral" },
+                { value: 2, label: "simple cubic" },
+                { value: 3, label: "BCC / cube corners" },
+              ],
+            }),
+            field("bond strength", "particleGraphBondStrength", null, {
+              cpuOnly: true, min: 0, max: 50, step: 0.01,
+            }),
+            field("legacy crystal length override (0 = bond length)", "particleGraphCrystalSpacing", null, {
+              cpuOnly: true, min: 0, max: 0.25, step: 0.0005,
+            }),
+            field("multilevel force", "particleGraphHierarchyStrength", null, {
+              cpuOnly: true, min: 0, max: 50, step: 0.01,
+            }),
+            subgroup("polytope valence (experimental)", [
+              field("polytope", "particleValenceMode", null, {
+                cpuOnly: true, integer: true, choices: [
+                  { value: 0, label: "off" },
+                  { value: 1, label: "tetrahedron" },
+                  { value: 2, label: "cube" },
+                  { value: 3, label: "rhombic dodecahedron" },
+                  { value: 4, label: "octahedron (+2 legacy)" },
+                  { value: 5, label: "icosahedron" },
+                  { value: 6, label: "dodecahedron" },
+                  { value: 7, label: "rhombic triacontahedron" },
+                  { value: 8, label: "truncated icosahedron" },
+                ],
+              }),
+              field("interpolant i", "particleValenceInterpolant", null, {
+                cpuOnly: true, min: 0, max: 1, step: 0.001,
+              }),
+              field("weight w", "particleValenceWeight", null, {
+                cpuOnly: true, min: 0, max: 8, step: 0.005,
+              }),
+              field("crystal well width", "particleValenceWidth", null, {
+                cpuOnly: true, min: 0.00001, max: 0.25, step: 0.00005,
+              }),
+              field("pair stiffness", "particleValenceStiffness", null, {
+                cpuOnly: true, min: 0, max: 2000, step: 1,
+              }),
+              field("interaction cutoff", "particleValenceCutoff", null, {
+                cpuOnly: true, min: 0.0001, max: 0.5, step: 0.0005,
+              }),
+              field("spin inertia", "particleValenceInertia", null, {
+                cpuOnly: true, min: 0.000001, max: 1, step: 0.0001,
+              }),
+              field("spin damping", "particleValenceSpinDamping", null, {
+                cpuOnly: true, min: 0, max: 10, step: 0.01,
+              }),
+              field("cooperative strength", "particleValenceCooperativeStrength", null, {
+                cpuOnly: true, min: 0, max: 20, step: 0.05,
+              }),
+              field("cooperative exponent", "particleValenceCooperativeExponent", null, {
+                cpuOnly: true, min: 0.1, max: 8, step: 0.05,
+              }),
+              field("bond-order growth", "particleValenceBondGrowth", null, {
+                cpuOnly: true, min: 0, max: 50, step: 0.1,
+              }),
+              field("bond-order decay", "particleValenceBondDecay", null, {
+                cpuOnly: true, min: 0, max: 50, step: 0.1,
+              }),
+              field("legacy radial field", "particleValenceLegacyGeometry", null, {
+                cpuOnly: true, boolean: true,
+              }),
+              field("grain torsion ratio", "particleValenceTorsionRatio", null, {
+                cpuOnly: true, min: 0, max: 8, step: 0.01,
+              }),
+              field("grain angular width", "particleValenceGrainWidth", null, {
+                cpuOnly: true, min: 0.01, max: 3.14159, step: 0.01,
+              }),
+              field("grain spin damping", "particleValenceGrainSpinDamping", null, {
+                cpuOnly: true, min: 0, max: 50, step: 0.1,
+              }),
+              field("grain reinforcement", "particleValenceGrainInfluence", null, {
+                cpuOnly: true, min: 0, max: 1, step: 0.01,
+              }),
+            ]),
           ]),
 
         ]),
         subgroup("neighbors", [
+          field("locality", "particleLocalityMode", null, {
+            cpuOnly: true, integer: true, choices: [
+              { value: 5, label: "3D cube / Moore (cyclic)" },
+              { value: 4, label: "6D Q18 / Hilbert" },
+              { value: 3, label: "3D cube / Hilbert" },
+              { value: 2, label: "6D Q18 / Gray" },
+              { value: 1, label: "6D Q18 / Morton" },
+              { value: 0, label: "3D cube / Morton" },
+            ],
+          }),
+          subgroup("diagnostics", [
+            actionField("benchmark", "prepareNeighborhoodBenchmark", "Disable SDF + collisions"),
+            field("vary encoding frame", "particleLocalityVaryFrame", null, {
+              cpuOnly: true, boolean: true,
+            }),
+            field("Q18 phase shift", "particleQ18PhaseShiftEnabled", null, {
+              cpuOnly: true, boolean: true,
+            }),
+            field("prefix-sum spatial sort", "particleLocalitySortEnabled", null, {
+              cpuOnly: true, boolean: true,
+            }),
+            field("local-window KNN", "particleLocalKnnEnabled", null, {
+              cpuOnly: true, boolean: true,
+            }),
+            field("persistent / hysteresis seed", "particleNeighborPersistenceEnabled", null, {
+              cpuOnly: true, boolean: true,
+            }),
+            field("neighbor hopping / relax", "particleNeighborRelaxEnabled", null, {
+              cpuOnly: true, boolean: true,
+            }),
+            field("hop passes", "particleNeighborRelaxPasses", null, {
+              cpuOnly: true, integer: true, min: 0, max: 8, step: 1,
+            }),
+          ]),
           field("radius", "particleNeighborRadius", null, {
             cpuOnly: true, min: 0.0001, max: 0.25, step: 0.001,
           }),
@@ -2620,6 +2866,8 @@ function restructureConfigGroups() {
             { value: 4, label: "density" },
             { value: 5, label: "agent" },
             { value: 6, label: "agent delta" },
+            { value: 7, label: "bond order" },
+            { value: 8, label: "grain order" },
           ],
         }),
         subgroup("color", [
@@ -2694,6 +2942,54 @@ function restructureConfigGroups() {
               cpuOnly: true, min: 0, max: 1, step: 0.001,
             }),
           ]),
+        ]),
+        subgroup("bond order", [
+          field("palette", "particleBondOrderPalette", null, {
+            cpuOnly: true, integer: true,
+            choices: [
+              { value: 0, label: "spectral" },
+              { value: 1, label: "grayscale" },
+              { value: 2, label: "heat" },
+              { value: 3, label: "cool" },
+              { value: 4, label: "blue / red" },
+            ],
+          }),
+          field("minimum", "particleBondOrderMinimum", null, {
+            cpuOnly: true, min: 0, max: 1, step: 0.001,
+          }),
+          field("maximum", "particleBondOrderMaximum", null, {
+            cpuOnly: true, min: 0, max: 1, step: 0.001,
+          }),
+          field("gain", "particleBondOrderGain", null, {
+            cpuOnly: true, min: 0, max: 32, step: 0.01,
+          }),
+          field("reverse", "particleBondOrderReverse", null, {
+            cpuOnly: true, boolean: true,
+          }),
+        ]),
+        subgroup("grain order", [
+          field("palette", "particleGrainOrderPalette", null, {
+            cpuOnly: true, integer: true,
+            choices: [
+              { value: 0, label: "spectral" },
+              { value: 1, label: "grayscale" },
+              { value: 2, label: "heat" },
+              { value: 3, label: "cool" },
+              { value: 4, label: "blue / red" },
+            ],
+          }),
+          field("minimum", "particleGrainOrderMinimum", null, {
+            cpuOnly: true, min: 0, max: 1, step: 0.001,
+          }),
+          field("maximum", "particleGrainOrderMaximum", null, {
+            cpuOnly: true, min: 0, max: 1, step: 0.001,
+          }),
+          field("gain", "particleGrainOrderGain", null, {
+            cpuOnly: true, min: 0, max: 32, step: 0.01,
+          }),
+          field("reverse", "particleGrainOrderReverse", null, {
+            cpuOnly: true, boolean: true,
+          }),
         ]),
       ];
     }
@@ -2884,6 +3180,22 @@ function restructureConfigGroups() {
   }
 
   const diagnosticsGroup = configGroupNamed("diagnostics");
+  if (diagnosticsGroup) {
+    diagnosticsGroup.fields.push(
+      subgroup("bitmaps", [
+        field("fontmap", "bitmapFontmapEnabled", null, {
+          cpuOnly: true, boolean: true,
+        }),
+        field("particle neighborhood", "bitmapParticleNeighborhoodEnabled", null, {
+          cpuOnly: true, boolean: true,
+        }),
+        field("draw distance", "bitmapDrawDistance", null, {
+          cpuOnly: true, min: 0.001, max: 5, step: 0.001,
+        }),
+      ])
+    );
+  }
+
   if (telemetry && diagnosticsGroup) {
     const diagnosticDisplayFields = [];
     for (const key of ["telemetryUiEnabled", "kernelsUiEnabled"]) {
@@ -3396,6 +3708,20 @@ function runControlAction(action) {
     clearEncoding();
     return;
   }
+  if (action === "prepareNeighborhoodBenchmark") {
+    cpuInput.fieldRenderEnabled = false;
+    cpuInput.fieldVoxelizeEnabled = false;
+    cpuInput.collisionDistanceFieldEnabled = false;
+    cpuInput.collisionVoxelsEnabled = false;
+    cpuInput.particleImplicitCollision = false;
+    cpuInput.particleVoxelCollision = false;
+    cpuInput.particleSurfaceAttraction = 0;
+    cpuInput.particleShadowsEnabled = false;
+    cpuInput.particleRenderEnabled = true;
+    cpuInput.particleSimEnabled = true;
+    refreshControls();
+    return;
+  }
   if (action === "resetParticles") {
     particleSystem.requestReset();
     return;
@@ -3853,7 +4179,11 @@ function syncNumericControl(record) {
 }
 
 function commitNumeric(record, raw, expand = true) {
-  let value = Number(raw);
+  const text = String(raw ?? "").trim();
+  // Number("") is 0. Never let a temporarily blank numeric editor inject a
+  // live zero into physics while the operator is replacing a value.
+  if (text === "") return syncNumericControl(record);
+  let value = Number(text);
   if (!Number.isFinite(value)) return syncNumericControl(record);
   if (record.spec.integer) value = Math.round(value);
   if (expand) {
@@ -4110,6 +4440,9 @@ function buildControls() {
         const valueInput = document.createElement("input");
         valueInput.type = "number";
         valueInput.step = String(spec.step);
+        guardNumberInputWheel(minInput, controlScroll);
+        guardNumberInputWheel(maxInput, controlScroll);
+        guardNumberInputWheel(valueInput, controlScroll);
 
         Object.assign(record, {
           minInput, slider, maxInput, toggle, valueInput,
@@ -4586,6 +4919,8 @@ function configSnapshot() {
       },
       particles: {
         simulate: cpuInput.particleSimEnabled,
+        physicsIntegration: cpuInput.particlePhysicsIntegrationEnabled,
+        neighborhoodRebuild: cpuInput.particleNeighborhoodRebuildEnabled,
         simulationSpeed: cpuInput.particleSimulationSpeed,
         physicsPasses: cpuInput.particlePhysicsPasses,
         communicationPasses: cpuInput.particleCommunicationPasses,
@@ -4642,6 +4977,14 @@ function configSnapshot() {
         radius: cpuInput.particleRadius,
         neighborRadius: cpuInput.particleNeighborRadius,
         neighborCount: cpuInput.particleNeighborCount,
+        localityMode: cpuInput.particleLocalityMode,
+        localityVaryFrame: cpuInput.particleLocalityVaryFrame,
+        q18PhaseShift: cpuInput.particleQ18PhaseShiftEnabled,
+        localitySort: cpuInput.particleLocalitySortEnabled,
+        localKnn: cpuInput.particleLocalKnnEnabled,
+        neighborPersistence: cpuInput.particleNeighborPersistenceEnabled,
+        neighborRelax: cpuInput.particleNeighborRelaxEnabled,
+        neighborRelaxPasses: cpuInput.particleNeighborRelaxPasses,
         gravity: cpuInput.particleGravity,
         damping: cpuInput.particleDamping,
         restitution: cpuInput.particleRestitution,
@@ -4650,7 +4993,28 @@ function configSnapshot() {
         graphCompression: cpuInput.particleGraphCompression,
         graphTension: cpuInput.particleGraphTension,
         graphNormalDamping: cpuInput.particleGraphNormalDamping,
-        graphSpacing: cpuInput.particleGraphSpacing,
+        bondLength: cpuInput.particleBondLength,
+        graphCrystal: cpuInput.particleGraphCrystal,
+        graphBondStrength: cpuInput.particleGraphBondStrength,
+        graphCrystalSpacing: cpuInput.particleGraphCrystalSpacing,
+        graphHierarchyStrength: cpuInput.particleGraphHierarchyStrength,
+        valenceMode: cpuInput.particleValenceMode,
+        valenceInterpolant: cpuInput.particleValenceInterpolant,
+        valenceWeight: cpuInput.particleValenceWeight,
+        valenceWidth: cpuInput.particleValenceWidth,
+        valenceStiffness: cpuInput.particleValenceStiffness,
+        valenceCutoff: cpuInput.particleValenceCutoff,
+        valenceInertia: cpuInput.particleValenceInertia,
+        valenceSpinDamping: cpuInput.particleValenceSpinDamping,
+        valenceCooperativeStrength: cpuInput.particleValenceCooperativeStrength,
+        valenceCooperativeExponent: cpuInput.particleValenceCooperativeExponent,
+        valenceBondGrowth: cpuInput.particleValenceBondGrowth,
+        valenceBondDecay: cpuInput.particleValenceBondDecay,
+        valenceLegacyGeometry: cpuInput.particleValenceLegacyGeometry,
+        valenceTorsionRatio: cpuInput.particleValenceTorsionRatio,
+        valenceGrainWidth: cpuInput.particleValenceGrainWidth,
+        valenceGrainSpinDamping: cpuInput.particleValenceGrainSpinDamping,
+        valenceGrainInfluence: cpuInput.particleValenceGrainInfluence,
         communication: cpuInput.particleCommunicationEnabled,
         agentRate: cpuInput.particleAgentRate,
         agentSelfWeight: cpuInput.particleAgentSelfWeight,
@@ -4692,6 +5056,16 @@ function configSnapshot() {
         densityMinimum: cpuInput.particleDensityMinimum,
         densityMaximum: cpuInput.particleDensityMaximum,
         densityReverse: cpuInput.particleDensityReverse,
+        bondOrderPalette: cpuInput.particleBondOrderPalette,
+        bondOrderMinimum: cpuInput.particleBondOrderMinimum,
+        bondOrderMaximum: cpuInput.particleBondOrderMaximum,
+        bondOrderGain: cpuInput.particleBondOrderGain,
+        bondOrderReverse: cpuInput.particleBondOrderReverse,
+        grainOrderPalette: cpuInput.particleGrainOrderPalette,
+        grainOrderMinimum: cpuInput.particleGrainOrderMinimum,
+        grainOrderMaximum: cpuInput.particleGrainOrderMaximum,
+        grainOrderGain: cpuInput.particleGrainOrderGain,
+        grainOrderReverse: cpuInput.particleGrainOrderReverse,
       },
       fluid: {
         simulate: cpuInput.fluidSimEnabled,
@@ -4777,6 +5151,11 @@ function configSnapshot() {
         scaleSpace: "normalized",
       },
       telemetryUi: cpuInput.telemetryUiEnabled,
+      bitmapDiagnostics: {
+        fontmap: cpuInput.bitmapFontmapEnabled,
+        particleNeighborhood: cpuInput.bitmapParticleNeighborhoodEnabled,
+        drawDistance: cpuInput.bitmapDrawDistance,
+      },
       cameraStatus: cpuInput.cameraStatusEnabled,
       cameraSpeedHud: cpuInput.cameraSpeedHudEnabled,
       cameraCollisionHud: cpuInput.cameraCollisionHudEnabled,
@@ -5766,6 +6145,94 @@ function migrateV44ToV45(document) {
   };
 }
 
+function migrateV45ToV46(document) {
+  const cpu = document.cpu ?? {};
+  const particles = cpu.particles ?? {};
+  const {
+    graphSpacing,
+    valenceRadius,
+    ...retainedParticles
+  } = particles;
+  return {
+    ...document,
+    version: 46,
+    cpu: {
+      ...cpu,
+      particles: {
+        ...retainedParticles,
+        bondLength:
+          Number.isFinite(particles.bondLength)
+            ? particles.bondLength
+            : (Number.isFinite(graphSpacing) ? graphSpacing : 0.006),
+        valenceWidth:
+          Number.isFinite(particles.valenceWidth)
+            ? particles.valenceWidth
+            : (Number.isFinite(valenceRadius)
+                ? valenceRadius * 0.35
+                : 0.00105),
+        valenceLegacyGeometry: true,
+        valenceCooperativeStrength:
+          Number.isFinite(particles.valenceCooperativeStrength)
+            ? particles.valenceCooperativeStrength : 0,
+        valenceCooperativeExponent:
+          Number.isFinite(particles.valenceCooperativeExponent)
+            ? particles.valenceCooperativeExponent : 3,
+        valenceBondGrowth:
+          Number.isFinite(particles.valenceBondGrowth)
+            ? particles.valenceBondGrowth : 12,
+        valenceBondDecay:
+          Number.isFinite(particles.valenceBondDecay)
+            ? particles.valenceBondDecay : 2,
+      },
+    },
+  };
+}
+
+function migrateV46ToV47(document) {
+  const cpu = document.cpu ?? {};
+  const particles = cpu.particles ?? {};
+  return {
+    ...document,
+    version: 47,
+    cpu: {
+      ...cpu,
+      particles: {
+        ...particles,
+        valenceTorsionRatio:
+          Number.isFinite(particles.valenceTorsionRatio)
+            ? particles.valenceTorsionRatio : 0,
+        valenceGrainWidth:
+          Number.isFinite(particles.valenceGrainWidth)
+            ? particles.valenceGrainWidth : 0.35,
+        valenceGrainSpinDamping:
+          Number.isFinite(particles.valenceGrainSpinDamping)
+            ? particles.valenceGrainSpinDamping : 0,
+        valenceGrainInfluence:
+          Number.isFinite(particles.valenceGrainInfluence)
+            ? particles.valenceGrainInfluence : 0,
+      },
+    },
+  };
+}
+
+function migrateV47ToV48(document) {
+  const cpu = document.cpu ?? {};
+  const particles = cpu.particles ?? {};
+  return {
+    ...document,
+    version: 48,
+    cpu: {
+      ...cpu,
+      particles: {
+        ...particles,
+        valenceLegacyGeometry:
+          typeof particles.valenceLegacyGeometry === "boolean"
+            ? particles.valenceLegacyGeometry : false,
+      },
+    },
+  };
+}
+
 function migrateConfig(document) {
   if (!document || typeof document !== "object") {
     throw new Error("saved configuration is not an object");
@@ -5969,6 +6436,18 @@ function migrateConfig(document) {
   }
   if (version === 44) {
     current = migrateV44ToV45(current);
+    version = current.version;
+  }
+  if (version === 45) {
+    current = migrateV45ToV46(current);
+    version = current.version;
+  }
+  if (version === 46) {
+    current = migrateV46ToV47(current);
+    version = current.version;
+  }
+  if (version === 47) {
+    current = migrateV47ToV48(current);
     version = current.version;
   }
   if (version !== CONFIG_SCHEMA_VERSION) {
@@ -6248,6 +6727,19 @@ function applyConfig(
   if (typeof cpu.telemetryUi === "boolean") {
     cpuInput.telemetryUiEnabled = cpu.telemetryUi;
   }
+  const savedBitmapDiagnostics = cpu.bitmapDiagnostics ?? {};
+  if (typeof savedBitmapDiagnostics.fontmap === "boolean") {
+    cpuInput.bitmapFontmapEnabled = savedBitmapDiagnostics.fontmap;
+  }
+  if (typeof savedBitmapDiagnostics.particleNeighborhood === "boolean") {
+    cpuInput.bitmapParticleNeighborhoodEnabled = savedBitmapDiagnostics.particleNeighborhood;
+  }
+  if (Number.isFinite(savedBitmapDiagnostics.drawDistance)) {
+    cpuInput.bitmapDrawDistance = Math.min(
+      Math.max(savedBitmapDiagnostics.drawDistance, 0.001),
+      5
+    );
+  }
   if (
     Number.isFinite(cpu.xyzCapture?.resolution) &&
     xyzCaptureResolutionChoices.some(
@@ -6312,6 +6804,8 @@ function applyConfig(
   const particles = cpu.particles ?? {};
   const particleBooleans = [
     ["simulate", "particleSimEnabled"],
+    ["physicsIntegration", "particlePhysicsIntegrationEnabled"],
+    ["neighborhoodRebuild", "particleNeighborhoodRebuildEnabled"],
     ["render", "particleRenderEnabled"],
     ["splats", "particleSplatsEnabled"],
     ["receiveShadows", "particleShadowsEnabled"],
@@ -6325,6 +6819,15 @@ function applyConfig(
     ["velocityReverse", "particleVelocityReverse"],
     ["deltaReverse", "particleDeltaReverse"],
     ["densityReverse", "particleDensityReverse"],
+    ["bondOrderReverse", "particleBondOrderReverse"],
+    ["grainOrderReverse", "particleGrainOrderReverse"],
+    ["localityVaryFrame", "particleLocalityVaryFrame"],
+    ["q18PhaseShift", "particleQ18PhaseShiftEnabled"],
+    ["localitySort", "particleLocalitySortEnabled"],
+    ["localKnn", "particleLocalKnnEnabled"],
+    ["neighborPersistence", "particleNeighborPersistenceEnabled"],
+    ["neighborRelax", "particleNeighborRelaxEnabled"],
+    ["valenceLegacyGeometry", "particleValenceLegacyGeometry"],
   ];
   for (const [savedKey, inputKey] of particleBooleans) {
     if (typeof particles[savedKey] === "boolean") {
@@ -6349,6 +6852,8 @@ function applyConfig(
     ["radius", "particleRadius", 0.00001, 0.1, false],
     ["neighborRadius", "particleNeighborRadius", 0.0001, 0.25, false],
     ["neighborCount", "particleNeighborCount", 1, 24, true],
+    ["localityMode", "particleLocalityMode", 0, 5, true],
+    ["neighborRelaxPasses", "particleNeighborRelaxPasses", 0, 8, true],
     ["renderEdgeCount", "particleRenderEdgeCount", 1, 24, true],
     ["edgeOpacity", "particleEdgeOpacity", 0, 1, false],
     ["edgeMaxLength", "particleEdgeMaxLength", 0.0001, 0.25, false],
@@ -6362,10 +6867,30 @@ function applyConfig(
     ["restitution", "particleRestitution", 0, 1, false],
     ["wallRestitution", "particleWallRestitution", 0, 1, false],
     ["surfaceAttraction", "particleSurfaceAttraction", 0, 10, false],
-    ["graphCompression", "particleGraphCompression", 0, 20, false],
+    ["graphCompression", "particleGraphCompression", 0, 16384, false],
     ["graphTension", "particleGraphTension", 0, 20, false],
     ["graphNormalDamping", "particleGraphNormalDamping", 0, 20, false],
-    ["graphSpacing", "particleGraphSpacing", 0.0001, 0.25, false],
+    ["bondLength", "particleBondLength", 0.0001, 0.25, false],
+    ["graphCrystal", "particleGraphCrystal", 0, 3, true],
+    ["graphBondStrength", "particleGraphBondStrength", 0, 50, false],
+    ["graphCrystalSpacing", "particleGraphCrystalSpacing", 0, 0.25, false],
+    ["graphHierarchyStrength", "particleGraphHierarchyStrength", 0, 50, false],
+    ["valenceMode", "particleValenceMode", 0, 8, true],
+    ["valenceInterpolant", "particleValenceInterpolant", 0, 1, false],
+    ["valenceWeight", "particleValenceWeight", 0, 8, false],
+    ["valenceWidth", "particleValenceWidth", 0.00001, 0.25, false],
+    ["valenceStiffness", "particleValenceStiffness", 0, 2000, false],
+    ["valenceCutoff", "particleValenceCutoff", 0.0001, 0.5, false],
+    ["valenceInertia", "particleValenceInertia", 0.000001, 1, false],
+    ["valenceSpinDamping", "particleValenceSpinDamping", 0, 10, false],
+    ["valenceCooperativeStrength", "particleValenceCooperativeStrength", 0, 20, false],
+    ["valenceCooperativeExponent", "particleValenceCooperativeExponent", 0.1, 8, false],
+    ["valenceBondGrowth", "particleValenceBondGrowth", 0, 50, false],
+    ["valenceBondDecay", "particleValenceBondDecay", 0, 50, false],
+    ["valenceTorsionRatio", "particleValenceTorsionRatio", 0, 8, false],
+    ["valenceGrainWidth", "particleValenceGrainWidth", 0.01, 3.14159, false],
+    ["valenceGrainSpinDamping", "particleValenceGrainSpinDamping", 0, 50, false],
+    ["valenceGrainInfluence", "particleValenceGrainInfluence", 0, 1, false],
     ["agentRate", "particleAgentRate", 0, 20, false],
     ["agentSelfWeight", "particleAgentSelfWeight", 0, 1, false],
     ["agentSource", "particleAgentSource", 0, 10, false],
@@ -6383,7 +6908,7 @@ function applyConfig(
     ["mouseRadius", "particleMouseCapsuleRadius", 0.001, 1, false],
     ["mouseRestitution", "particleMouseCapsuleRestitution", 0, 4, false],
     ["mouseVelocity", "particleMouseCapsuleVelocity", 0.01, 20, false],
-    ["renderMode", "particleRenderMode", 0, 6, true],
+    ["renderMode", "particleRenderMode", 0, 8, true],
     ["velocityOpacity", "particleVelocityOpacity", 0, 1, false],
     ["velocityGain", "particleVelocityGain", 0, 20, false],
     ["velocityMinimum", "particleVelocityMinimum", 0, 1, false],
@@ -6399,13 +6924,52 @@ function applyConfig(
     ["densityPower", "particleDensityPower", 0.05, 8, false],
     ["densityMinimum", "particleDensityMinimum", 0, 1, false],
     ["densityMaximum", "particleDensityMaximum", 0, 1, false],
+    ["bondOrderPalette", "particleBondOrderPalette", 0, 4, true],
+    ["bondOrderMinimum", "particleBondOrderMinimum", 0, 1, false],
+    ["bondOrderMaximum", "particleBondOrderMaximum", 0, 1, false],
+    ["bondOrderGain", "particleBondOrderGain", 0, 32, false],
+    ["grainOrderPalette", "particleGrainOrderPalette", 0, 4, true],
+    ["grainOrderMinimum", "particleGrainOrderMinimum", 0, 1, false],
+    ["grainOrderMaximum", "particleGrainOrderMaximum", 0, 1, false],
+    ["grainOrderGain", "particleGrainOrderGain", 0, 32, false],
   ];
   for (const [savedKey, inputKey, minimum, maximum, integer] of particleNumbers) {
-    if (!Number.isFinite(particles[savedKey])) continue;
-    let value = Math.min(Math.max(particles[savedKey], minimum), maximum);
-    if (integer) value = Math.round(value);
+    const value = restoreFoxConfigNumber(particles[savedKey], {
+      integer,
+      minimum,
+      maximum,
+    });
+    if (value === null) continue;
+    // Slider min/max are editable precision-window bounds. Continuous values
+    // therefore round-trip exactly; only discrete structural values clamp.
     cpuInput[inputKey] = value;
   }
+  // Legacy material-length migration. Old saves used graphSpacing as the
+  // radial equilibrium and valenceRadius as both a field zero and Gaussian
+  // scale. Bond Length is now the only equilibrium distance; preserve the
+  // old Gaussian sigma exactly via width = 0.35 * valenceRadius.
+  if (!Number.isFinite(particles.bondLength) &&
+      Number.isFinite(particles.graphSpacing)) {
+    cpuInput.particleBondLength = Math.min(
+      Math.max(particles.graphSpacing, 0.0001), 0.25
+    );
+  }
+  if (!Number.isFinite(particles.valenceWidth) &&
+      Number.isFinite(particles.valenceRadius)) {
+    cpuInput.particleValenceWidth = Math.min(
+      Math.max(particles.valenceRadius * 0.35, 0.00001), 0.25
+    );
+  }
+  if (!Number.isFinite(particles.bondOrderPalette)) cpuInput.particleBondOrderPalette = 0;
+  if (!Number.isFinite(particles.bondOrderMinimum)) cpuInput.particleBondOrderMinimum = 0;
+  if (!Number.isFinite(particles.bondOrderMaximum)) cpuInput.particleBondOrderMaximum = 1;
+  if (!Number.isFinite(particles.bondOrderGain)) cpuInput.particleBondOrderGain = 1;
+  if (typeof particles.bondOrderReverse !== "boolean") cpuInput.particleBondOrderReverse = false;
+  if (!Number.isFinite(particles.grainOrderPalette)) cpuInput.particleGrainOrderPalette = 0;
+  if (!Number.isFinite(particles.grainOrderMinimum)) cpuInput.particleGrainOrderMinimum = 0;
+  if (!Number.isFinite(particles.grainOrderMaximum)) cpuInput.particleGrainOrderMaximum = 1;
+  if (!Number.isFinite(particles.grainOrderGain)) cpuInput.particleGrainOrderGain = 1;
+  if (typeof particles.grainOrderReverse !== "boolean") cpuInput.particleGrainOrderReverse = false;
   if (Array.isArray(particles.color)) {
     assignVector(cpuInput.particleColor, particles.color);
   }
@@ -7704,6 +8268,86 @@ function configLibraryId() {
   return "config-" + Date.now() + "-" + Math.random().toString(36).slice(2);
 }
 
+const CRYSTAL_CUBIC_REFERENCE_ID =
+  "reference-crystal-cubic-grain-aligned-20261026";
+
+function ensureCrystalCubicReferenceConfiguration() {
+  const entries = readConfigLibrary();
+  const existing = entries.find((entry) =>
+    entry.id === CRYSTAL_CUBIC_REFERENCE_ID ||
+    entry.name === "Crystal Cubic — Grain Aligned (3:10)"
+  );
+  if (existing) {
+    if (existing.config?.version !== CONFIG_SCHEMA_VERSION) {
+      existing.config = cloneConfigValue(migrateConfig(
+        cloneConfigValue(existing.config)
+      ));
+      existing.updatedAt = new Date().toISOString();
+      writeConfigLibrary(entries);
+    }
+    return;
+  }
+
+  // Rebuild the successful 2026-10-26 15:10 cubic material from the operator
+  // screenshots. Start from the existing Crystal preset when available so all
+  // unrelated scene/emitter/neighborhood settings remain exactly as authored.
+  const crystalPreset = readPresetStore().find((preset) =>
+    preset.name.trim().toLocaleLowerCase() === "crystal"
+  );
+  const snapshot = crystalPreset?.config
+    ? cloneConfigValue(migrateConfig(cloneConfigValue(crystalPreset.config)))
+    : configSnapshot();
+
+  snapshot.version = CONFIG_SCHEMA_VERSION;
+  snapshot.savedAt = new Date().toISOString();
+  snapshot.cpu ??= {};
+  snapshot.cpu.particles ??= {};
+  Object.assign(snapshot.cpu.particles, {
+    count: 262144,
+    radius: 0.0001,
+    gravity: 0,
+    damping: 0.05,
+    graphCompression: 8192,
+    graphTension: 32,
+    graphNormalDamping: 512,
+    bondLength: 0.006,
+    graphCrystal: 0,
+    graphBondStrength: 0,
+    graphCrystalSpacing: 0,
+    graphHierarchyStrength: 0,
+    valenceMode: 2,
+    valenceInterpolant: 1,
+    valenceWeight: 3,
+    valenceWidth: 0.0005,
+    valenceStiffness: 65536,
+    valenceCutoff: 0.8,
+    valenceInertia: 512,
+    valenceSpinDamping: 10,
+    valenceCooperativeStrength: 512,
+    valenceCooperativeExponent: 512,
+    valenceBondGrowth: 8192,
+    valenceBondDecay: 32,
+    valenceTorsionRatio: 2,
+    valenceGrainWidth: 0.01,
+    valenceGrainSpinDamping: 0.5,
+    valenceGrainInfluence: 1,
+  });
+
+  const now = snapshot.savedAt;
+  entries.unshift({
+    id: CRYSTAL_CUBIC_REFERENCE_ID,
+    kind: "full",
+    path: CONFIG_LIBRARY_FULL_PATH,
+    name: "Crystal Cubic — Grain Aligned (3:10)",
+    createdAt: now,
+    updatedAt: now,
+    config: snapshot,
+  });
+  if (!writeConfigLibrary(entries)) {
+    console.warn("Could not install recovered cubic crystal reference config");
+  }
+}
+
 function findConfigNode(path) {
   let found = null;
   const visit = (fields, parentPath) => {
@@ -8602,10 +9246,142 @@ try {
   encodingRestartSnapshot = sessionStorage.getItem("fox.encodingRestart");
   sessionStorage.removeItem("fox.encodingRestart");
 } catch { /* Saved configuration still works when session storage is unavailable. */ }
-if (encodingRestartSnapshot) {
+// Material Atlas trials are isolated scratch contexts: do not load the saved
+// scene, boot a Gaussian, or initialize the published preset library.
+if (new URLSearchParams(location.search).has("foxMaterialTrial")) {
+  console.log("FOX MATERIAL ATLAS clean particle-only initialization");
+} else if (encodingRestartSnapshot) {
   try { applyConfig(JSON.parse(encodingRestartSnapshot)); }
   catch (error) { console.warn("Encoding restart configuration failed", error); loadConfig({ silent: true }); }
-} else { await initializePublishedConfigurations(); loadConfig({ silent: true }); }
+} else {
+  await initializePublishedConfigurations();
+  ensureCrystalCubicReferenceConfiguration();
+  loadConfig({ silent: true });
+}
+// Isolated, opt-in Material Atlas trials. No preset or localStorage writes.
+// The research harness opens an incognito browser context, so these values
+// never replace the operator's personal FOX configuration.
+const foxMaterialTrial = new URLSearchParams(location.search).get("foxMaterialTrial");
+const trialModes = {control:0,tetra:1,cube:2,dodeca:6,triaconta:7};
+if (Object.prototype.hasOwnProperty.call(trialModes, foxMaterialTrial)) {
+  // Never apply scene snapshots here: they can trigger Gaussian extraction.
+  Object.assign(cpuInput, {
+    splatEnabled:false,
+    splatVoxelizeEnabled:false,
+    fieldRenderEnabled:false,
+    fieldVoxelizeEnabled:false,
+    voxelPreviewEnabled:false,
+    fluidRenderEnabled:false,
+    particleSimEnabled:true,
+    particlePhysicsIntegrationEnabled:true,
+    particleNeighborhoodRebuildEnabled:true,
+    particleRenderEnabled:true,
+    particleSplatsEnabled:true,
+    particleEdgesEnabled:false,
+    particleCount:262144,
+    particleInitializationMode:0,
+    particleInitializationSettleFrames:1,
+    particleSimulationSpeed:2,
+    particlePhysicsPasses:1,
+    particleGravity:0,
+    particleDamping:0.05,
+    particleImplicitCollision:false,
+    particleVoxelCollision:false,
+    particleSurfaceAttraction:0,
+    particleGraphCrystal:0,
+    particleGraphBondStrength:0,
+    particleGraphHierarchyStrength:0,
+    particleGraphCompression:20,
+    particleGraphTension:20,
+    particleGraphNormalDamping:20,
+    particleBondLength:0.006,
+    particleNeighborCount:24,
+    particleNeighborRadius:0.03,
+    particleNeighborPersistenceEnabled:true,
+    particleValenceMode:trialModes[foxMaterialTrial],
+    particleValenceInterpolant:0.85,
+    particleValenceWeight:2,
+    particleValenceWidth:0.00105,
+    particleValenceStiffness:300,
+    particleValenceCutoff:0.03,
+    particleValenceInertia:0.001,
+    particleValenceSpinDamping:0.2,
+    particleValenceCooperativeStrength:0,
+    particleValenceCooperativeExponent:3,
+    particleValenceBondGrowth:12,
+    particleValenceBondDecay:2,
+    particleValenceLegacyGeometry:false,
+    particleValenceTorsionRatio:1,
+    particleValenceGrainWidth:0.35,
+    particleValenceGrainSpinDamping:4,
+    particleValenceGrainInfluence:1
+  });
+  // Keep the experiment volume in frame; the default camera is at its center.
+  state.cameraPosition[0] = 0;
+  state.cameraPosition[1] = 0;
+  state.cameraPosition[2] = -2.6;
+  state.cameraForward = [0, 0, 1, 0];
+  camera.mode = "free";
+  camera.yaw = 0;
+  camera.pitch = 0;
+  camera.velocity.fill(0);
+  navigationSystem.setPosition(state.cameraPosition);
+  particleSystem.requestReset();
+  refreshControls();
+  console.log("FOX MATERIAL ATLAS trial", foxMaterialTrial, "initial count", particleSystem.count);
+  // One-shot offline observation. GPU handles all simulation and interactions;
+  // one COPY_SRC readback produces quantitative evidence after the trial runs.
+  window.setTimeout(async () => {
+    const capacity=262144, stride=32, bytes=capacity*stride;
+    const readback=device.createBuffer({
+      label:"FOX Atlas One-shot Particle State Readback",size:bytes,
+      usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ
+    });
+    try {
+      const encoder=device.createCommandEncoder({label:"FOX Atlas Readback"});
+      encoder.copyBufferToBuffer(particleSystem.stateBuffer,0,readback,0,bytes);
+      device.queue.submit([encoder.finish()]);
+      await readback.mapAsync(GPUMapMode.READ);
+      const f=new Float32Array(readback.getMappedRange());
+      let n=0, speedSum=0, speed2=0, extent=[Infinity,Infinity,Infinity,-Infinity,-Infinity,-Infinity];
+      const m=[0,0,0]; const grid=new Uint32Array(16*16*16);
+      const lo=voxelSystem.volumeMin, hi=voxelSystem.volumeMax;
+      for(let k=0;k<capacity;k++){
+        const o=k*8, x=f[o],y=f[o+1],z=f[o+2];
+        if(!(f[o+3]>0)||!Number.isFinite(x+y+z)) continue;
+        n++;
+        m[0]+=x;m[1]+=y;m[2]+=z;
+        extent[0]=Math.min(extent[0],x);extent[1]=Math.min(extent[1],y);
+        extent[2]=Math.min(extent[2],z);extent[3]=Math.max(extent[3],x);
+        extent[4]=Math.max(extent[4],y);extent[5]=Math.max(extent[5],z);
+        const speed=Math.hypot(f[o+4],f[o+5],f[o+6]);
+        speedSum+=speed;speed2+=speed*speed;
+        const bx=Math.max(0,Math.min(15,Math.floor((x-lo[0])/Math.max(hi[0]-lo[0],1e-5)*16)));
+        const by=Math.max(0,Math.min(15,Math.floor((y-lo[1])/Math.max(hi[1]-lo[1],1e-5)*16)));
+        const bz=Math.max(0,Math.min(15,Math.floor((z-lo[2])/Math.max(hi[2]-lo[2],1e-5)*16)));
+        grid[bx+16*by+256*bz]++;
+      }
+      const centroid=m.map(v=>v/Math.max(n,1));
+      let variance=0, voxels=0, maxVoxel=0, entropy=0;
+      for(const c of grid){
+        if(!c)continue;voxels++;maxVoxel=Math.max(maxVoxel,c);
+        const p=c/Math.max(n,1);entropy-=p*Math.log2(p);
+      }
+      for(let k=0;k<capacity;k++){
+        const o=k*8,x=f[o],y=f[o+1],z=f[o+2];
+        if(!(f[o+3]>0)||!Number.isFinite(x+y+z))continue;
+        variance+=(x-centroid[0])**2+(y-centroid[1])**2+(z-centroid[2])**2;
+      }
+      const report={trial:foxMaterialTrial,configuredCount:particleSystem.count,active:n,centroid,
+        meanSpeed:speedSum/Math.max(n,1),rmsSpeed:Math.sqrt(speed2/Math.max(n,1)),
+        rmsRadius:Math.sqrt(variance/Math.max(n,1)),occupiedCells16:voxels,
+        maxCellFraction:maxVoxel/Math.max(n,1),spatialEntropyBits:entropy,extent};
+      console.log("FOX MATERIAL ATLAS METRICS",JSON.stringify(report));
+    }catch(error){console.error("FOX MATERIAL ATLAS METRICS FAILED",String(error));}
+    finally{try{readback.unmap()}catch{}readback.destroy();}
+  },8000);
+
+}
 if (cpuInput.demoModeOnReload) {
   cpuInput.demoModeEnabled = true;
 }
@@ -9357,6 +10133,12 @@ addEventListener("blur", releaseTransientInputState);
 addEventListener("keydown", (e) => {
   const target = e.target;
   const editing = keyboardEditingTarget(target);
+  if (!e.repeat && e.code === "KeyT" && !editing &&
+      !e.metaKey && !e.ctrlKey && !e.altKey) {
+    e.preventDefault();
+    toggleSimulationFreeze();
+    return;
+  }
   if (!e.repeat && e.code === "KeyP" && !editing) {
     e.preventDefault();
     togglePause();
@@ -10037,6 +10819,17 @@ let fps = 0;
 let animationFrameId = 0;
 let rendering = false;
 let paused = false;
+// T freezes only particle/fluid simulation; RAF, camera and rendering live on.
+let simulationFrozen = false;
+function updateSimulationFreezeLabel() {
+  controlsTitleText.textContent =
+    "FOX CONFIGURATION v" + FOX_BUILD_VERSION +
+    (paused ? " - PAUSED" : simulationFrozen ? " - SIM FROZEN [T]" : "");
+}
+function toggleSimulationFreeze() {
+  simulationFrozen = !simulationFrozen;
+  updateSimulationFreezeLabel();
+}
 
 function currentVoxelMode() {
   if (
@@ -10183,6 +10976,7 @@ function frame(now) {
 
   ensureFluidResolution();
 
+  if (!simulationFrozen) {
   fluidSystem.updateFrame({
     simulate: cpuInput.fluidSimEnabled,
     render: cpuInput.fluidRenderEnabled,
@@ -10252,6 +11046,7 @@ function frame(now) {
     volumeMin: voxelSystem.volumeMin,
     volumeMax: voxelSystem.volumeMax,
   });
+  }
 
   particleSystem.updateFrame({
     particleCount: cpuInput.particleCount,
@@ -10259,6 +11054,8 @@ function frame(now) {
     initializationSettle: cpuInput.particleInitializationSettleFrames,
     initializationLightingWarmup: cpuInput.particleInitializationLightingWarmupFrames,
     simulate: cpuInput.particleSimEnabled,
+    physicsIntegration: cpuInput.particlePhysicsIntegrationEnabled,
+    neighborhoodRebuild: cpuInput.particleNeighborhoodRebuildEnabled,
     render: cpuInput.particleRenderEnabled,
     renderSplats: cpuInput.particleSplatsEnabled,
     renderEdges:
@@ -10311,7 +11108,28 @@ function frame(now) {
     graphCompression: cpuInput.particleGraphCompression,
     graphTension: cpuInput.particleGraphTension,
     graphNormalDamping: cpuInput.particleGraphNormalDamping,
-    graphSpacing: cpuInput.particleGraphSpacing,
+    bondLength: cpuInput.particleBondLength,
+    graphCrystal: cpuInput.particleGraphCrystal,
+    graphBondStrength: cpuInput.particleGraphBondStrength,
+    graphCrystalSpacing: cpuInput.particleGraphCrystalSpacing,
+    graphHierarchyStrength: cpuInput.particleGraphHierarchyStrength,
+        valenceMode: cpuInput.particleValenceMode,
+        valenceInterpolant: cpuInput.particleValenceInterpolant,
+        valenceWeight: cpuInput.particleValenceWeight,
+        valenceWidth: cpuInput.particleValenceWidth,
+        valenceStiffness: cpuInput.particleValenceStiffness,
+        valenceCutoff: cpuInput.particleValenceCutoff,
+        valenceInertia: cpuInput.particleValenceInertia,
+        valenceSpinDamping: cpuInput.particleValenceSpinDamping,
+        valenceCooperativeStrength: cpuInput.particleValenceCooperativeStrength,
+        valenceCooperativeExponent: cpuInput.particleValenceCooperativeExponent,
+        valenceBondGrowth: cpuInput.particleValenceBondGrowth,
+        valenceBondDecay: cpuInput.particleValenceBondDecay,
+        valenceLegacyGeometry: cpuInput.particleValenceLegacyGeometry,
+        valenceTorsionRatio: cpuInput.particleValenceTorsionRatio,
+        valenceGrainWidth: cpuInput.particleValenceGrainWidth,
+        valenceGrainSpinDamping: cpuInput.particleValenceGrainSpinDamping,
+        valenceGrainInfluence: cpuInput.particleValenceGrainInfluence,
     agentCommunication: cpuInput.particleCommunicationEnabled,
     agentRate: cpuInput.particleAgentRate,
     agentSelfWeight: cpuInput.particleAgentSelfWeight,
@@ -10352,10 +11170,42 @@ function frame(now) {
     densityMinimum: cpuInput.particleDensityMinimum,
     densityMaximum: cpuInput.particleDensityMaximum,
     densityReverse: cpuInput.particleDensityReverse,
+    bondOrderPalette: cpuInput.particleBondOrderPalette,
+    bondOrderMinimum: cpuInput.particleBondOrderMinimum,
+    bondOrderMaximum: cpuInput.particleBondOrderMaximum,
+    bondOrderGain: cpuInput.particleBondOrderGain,
+    bondOrderReverse: cpuInput.particleBondOrderReverse,
+    grainOrderPalette: cpuInput.particleGrainOrderPalette,
+    grainOrderMinimum: cpuInput.particleGrainOrderMinimum,
+    grainOrderMaximum: cpuInput.particleGrainOrderMaximum,
+    grainOrderGain: cpuInput.particleGrainOrderGain,
+    grainOrderReverse: cpuInput.particleGrainOrderReverse,
     time: state.time,
     volumeMin: voxelSystem.volumeMin,
     volumeMax: voxelSystem.volumeMax,
     nearestNeighbors: cpuInput.particleNeighborCount,
+    localityMode: cpuInput.particleLocalityMode,
+    localityVary: cpuInput.particleLocalityVaryFrame,
+    q18PhaseShift: cpuInput.particleQ18PhaseShiftEnabled,
+    localitySort: cpuInput.particleLocalitySortEnabled,
+    localKnn: cpuInput.particleLocalKnnEnabled,
+    neighborPersistence: cpuInput.particleNeighborPersistenceEnabled,
+    neighborRelax: cpuInput.particleNeighborRelaxEnabled,
+    neighborRelaxationPasses: cpuInput.particleNeighborRelaxPasses,
+  });
+
+  bitmapDiagnostics.updateFrame({
+    fontmap: cpuInput.bitmapFontmapEnabled,
+    particleNeighborhood: cpuInput.bitmapParticleNeighborhoodEnabled,
+    drawDistance: cpuInput.bitmapDrawDistance,
+    width: renderWidth,
+    height: renderHeight,
+    fovY: state.fovY,
+    cameraPosition: state.cameraPosition,
+    cameraForward: state.cameraForward,
+    cameraRight: state.cameraRight,
+    cameraUp: state.cameraUp,
+    count: particleSystem.count,
   });
 
 

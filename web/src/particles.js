@@ -2,9 +2,15 @@ const PARTICLE_MAX_COUNT = 262144;
 const PARTICLE_CELL_DIM = 64;
 const PARTICLE_CELL_COUNT = PARTICLE_CELL_DIM ** 3;
 const PARTICLE_NEIGHBOR_SLOTS = 24;
-const PARTICLE_NEIGHBOR_RELAXATIONS = 2;
+const PARTICLE_NEIGHBOR_MAX_RELAXATIONS = 8;
 const PARTICLE_STATE_BYTES = 32;
-const PARTICLE_CONFIG_BYTES = 384;
+const PARTICLE_CONFIG_BYTES = 496;
+// Browser/UI stalls must not become oversized particle-physics impulses.
+const PARTICLE_MAX_STABLE_FRAME_DT = 1 / 60;
+const PARTICLE_HIERARCHY_FANOUT = 32;
+const PARTICLE_HIERARCHY_LEVEL_MAX_COUNTS = [8192, 256, 8, 1];
+const PARTICLE_HIERARCHY_NODE_COUNT = 8457;
+const PARTICLE_HIERARCHY_NODE_BYTES = 96;
 
 const blend = {
   color: {
@@ -23,7 +29,7 @@ function fract(value) {
   return value - Math.floor(value);
 }
 
-function localityQuaternion(index) {
+export function localityQuaternion(index) {
   // Low-discrepancy R3 sequence -> Shoemake map -> uniform SO(3).
   // Successive locality rebuilds therefore see well-separated orientations
   // without Euler-angle bias or slow temporal drift.
@@ -143,6 +149,11 @@ export function createParticleSystem(
     size: PARTICLE_MAX_COUNT * 4,
     usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
   });
+  const sortedKeyBuffer = device.createBuffer({
+    label: "Particles / Sorted Locality Keys",
+    size: PARTICLE_MAX_COUNT * 4,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+  });
   const neighborBuffer = device.createBuffer({
     label: "Particles / Nearest Neighbors",
     size: PARTICLE_MAX_COUNT * PARTICLE_NEIGHBOR_SLOTS * 4,
@@ -178,6 +189,76 @@ export function createParticleSystem(
     size: PARTICLE_MAX_COUNT * 16,
     usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
   });
+  const crystalFrameBuffer = device.createBuffer({
+    label: "Particles / Crystal Frame",
+    size: PARTICLE_MAX_COUNT * 16,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+  });
+  const valenceTorqueBuffer = device.createBuffer({
+    label: "Particles / Polytope Valence Torque",
+    size: PARTICLE_MAX_COUNT * 16,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
+  });
+  const valenceAngularBuffer = device.createBuffer({
+    label: "Particles / Polytope Valence Angular Momentum",
+    size: PARTICLE_MAX_COUNT * 16,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
+  });
+  const bondOrderBuffer = device.createBuffer({
+    label: "Particles / Cooperative Bond Order",
+    size: PARTICLE_MAX_COUNT * 8,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
+  });
+  const bondOrderScratchBuffer = device.createBuffer({
+    label: "Particles / Cooperative Bond Order Scratch",
+    size: PARTICLE_MAX_COUNT * 8,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
+  });
+  const hierarchyFrameBuffer = device.createBuffer({
+    label: "Particles / Multilevel Field Orientation",
+    size: PARTICLE_HIERARCHY_NODE_COUNT * 16,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
+  });
+  const hierarchyForceBuffer = device.createBuffer({
+    label: "Particles / Multilevel Pair Forces",
+    size: PARTICLE_HIERARCHY_NODE_COUNT * 16,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
+  });
+  const hierarchyTorqueBuffer = device.createBuffer({
+    label: "Particles / Multilevel Pair Torques",
+    size: PARTICLE_HIERARCHY_NODE_COUNT * 16,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
+  });
+  const hierarchyNodeBuffer = device.createBuffer({
+    label: "Particles / Multilevel Graph Nodes",
+    size: PARTICLE_HIERARCHY_NODE_COUNT * PARTICLE_HIERARCHY_NODE_BYTES,
+    usage:
+      GPUBufferUsage.STORAGE |
+      GPUBufferUsage.COPY_DST |
+      GPUBufferUsage.COPY_SRC,
+  });
+  const hierarchyLinkBuffer = device.createBuffer({
+    label: "Particles / Typed Hierarchy Parent Links",
+    size: PARTICLE_MAX_COUNT * 4,
+    usage:
+      GPUBufferUsage.STORAGE |
+      GPUBufferUsage.COPY_DST |
+      GPUBufferUsage.COPY_SRC,
+  });
+  const hierarchyLevelConfigBuffers =
+    PARTICLE_HIERARCHY_LEVEL_MAX_COUNTS.map((_, level) => {
+      const buffer = device.createBuffer({
+        label: `Particles / Hierarchy Level ${level} Config`,
+        size: 16,
+        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+      });
+      device.queue.writeBuffer(
+        buffer,
+        0,
+        new Uint32Array([level, 0, 0, 0])
+      );
+      return buffer;
+    });
   const renderPositionBuffer = device.createBuffer({ label: "Particles / Render Positions", size: PARTICLE_MAX_COUNT * 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
   const renderColorBuffer = device.createBuffer({ label: "Particles / Render Colors", size: PARTICLE_MAX_COUNT * 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
   const shadowVisibilityBuffer = device.createBuffer({ label: "Particles / Shadow Visibility", size: PARTICLE_MAX_COUNT * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
@@ -216,6 +297,16 @@ export function createParticleSystem(
     size: PARTICLE_CONFIG_BYTES,
     usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
   });
+  const valenceContinuityBuffer = device.createBuffer({
+    label: "Particles / Valence Continuity",
+    size: 16,
+    usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+  });
+  device.queue.writeBuffer(
+    valenceContinuityBuffer,
+    0,
+    new Float32Array([1, 0, 0, 0])
+  );
 
   const collectPipeline = device.createComputePipeline({
     label: "Particles / Collect into Hidden Pool", layout: "auto",
@@ -249,6 +340,9 @@ export function createParticleSystem(
       { binding: 65, resource: { buffer: topologyBuffer } },
       { binding: 66, resource: { buffer: intrinsicIdentityBuffer } },
       { binding: 67, resource: { buffer: emissionConfigBuffer } },
+      { binding: 82, resource: { buffer: crystalFrameBuffer } },
+      { binding: 91, resource: { buffer: bondOrderBuffer } },
+      { binding: 92, resource: { buffer: bondOrderScratchBuffer } },
       { binding: 68, resource: { buffer: emissionCounterBuffer } },
     ],
   });
@@ -271,6 +365,41 @@ export function createParticleSystem(
     label: "Particles / Graph Material Dynamics",
     layout: "auto",
     compute: { module: fieldModule, entryPoint: "particleGraphDynamicsMain" },
+  });
+  const valenceSpinPipeline = device.createComputePipeline({
+    label: "Particles / Polytope Valence Spin",
+    layout: "auto",
+    compute: { module: fieldModule, entryPoint: "particleValenceSpinMain" },
+  });
+  const valenceRescalePipeline = device.createComputePipeline({
+    label: "Particles / Preserve Valence Angular Velocity",
+    layout: "auto",
+    compute: { module: fieldModule, entryPoint: "particleValenceRescaleMain" },
+  });
+  const bondOrderCommitPipeline = device.createComputePipeline({
+    label: "Particles / Cooperative Bond Order Commit",
+    layout: "auto",
+    compute: { module: fieldModule, entryPoint: "particleBondOrderCommitMain" },
+  });
+  const hierarchyReducePipeline = device.createComputePipeline({
+    label: "Particles / Multilevel Graph Reduction",
+    layout: "auto",
+    compute: { module: fieldModule, entryPoint: "particleHierarchyReduceMain" },
+  });
+  const hierarchyPairPipeline = device.createComputePipeline({
+    label: "Particles / Multilevel Particle Pair Dynamics",
+    layout: "auto",
+    compute: { module: fieldModule, entryPoint: "particleHierarchyPairMain" },
+  });
+  const hierarchyCollidePipeline = device.createComputePipeline({
+    label: "Particles / Structural Cluster Collision",
+    layout: "auto",
+    compute: { module: fieldModule, entryPoint: "particleHierarchyCollideMain" },
+  });
+  const hierarchyApplyPipeline = device.createComputePipeline({
+    label: "Particles / Multilevel Graph Broadcast",
+    layout: "auto",
+    compute: { module: fieldModule, entryPoint: "particleHierarchyApplyMain" },
   });
   const topologyPipeline = device.createComputePipeline({
     label: "Particles / Topology",
@@ -307,6 +436,11 @@ export function createParticleSystem(
     layout: "auto",
     compute: { module: fieldModule, entryPoint: "particleBuildCellsMain" },
   });
+  const identityOrderPipeline = device.createComputePipeline({
+    label: "Particles / Identity Locality Order",
+    layout: "auto",
+    compute: { module: fieldModule, entryPoint: "particleIdentityOrderMain" },
+  });
   const depthBuildPipeline = device.createComputePipeline({
     label: "Particles / Build Depth Order",
     layout: "auto",
@@ -321,6 +455,11 @@ export function createParticleSystem(
     label: "Particles / Nearest Neighbors",
     layout: "auto",
     compute: { module: fieldModule, entryPoint: "particleNeighborsMain" },
+  });
+  const crystalBondPipeline = device.createComputePipeline({
+    label: "Particles / Crystal Bond Formation",
+    layout: "auto",
+    compute: { module: fieldModule, entryPoint: "particleCrystalBondMain" },
   });
   const neighborRelaxPipeline = device.createComputePipeline({
     label: "Particles / Neighbor Graph Relaxation",
@@ -343,6 +482,9 @@ export function createParticleSystem(
       { binding: 63, resource: { buffer: agentStateBuffer } },
       { binding: 65, resource: { buffer: topologyBuffer } },
       { binding: 66, resource: { buffer: intrinsicIdentityBuffer } },
+      { binding: 82, resource: { buffer: crystalFrameBuffer } },
+      { binding: 91, resource: { buffer: bondOrderBuffer } },
+      { binding: 92, resource: { buffer: bondOrderScratchBuffer } },
     ],
   });
 
@@ -389,6 +531,99 @@ export function createParticleSystem(
       { binding: 36, resource: { buffer: particleBuffer } },
       { binding: 39, resource: { buffer: neighborBuffer } },
       { binding: 62, resource: { buffer: graphForceBuffer } },
+      { binding: 82, resource: { buffer: crystalFrameBuffer } },
+      { binding: 83, resource: { buffer: hierarchyNodeBuffer } },
+      { binding: 84, resource: { buffer: hierarchyLinkBuffer } },
+      { binding: 86, resource: { buffer: valenceTorqueBuffer } },
+      { binding: 91, resource: { buffer: bondOrderBuffer } },
+      { binding: 92, resource: { buffer: bondOrderScratchBuffer } },
+    ],
+  });
+  const bondOrderCommitBindGroup = device.createBindGroup({
+    label: "Particles / Cooperative Bond Order Commit Bind Group",
+    layout: bondOrderCommitPipeline.getBindGroupLayout(0),
+    entries: [
+      { binding: 35, resource: { buffer: particleConfigBuffer } },
+      { binding: 36, resource: { buffer: particleBuffer } },
+      { binding: 91, resource: { buffer: bondOrderBuffer } },
+      { binding: 92, resource: { buffer: bondOrderScratchBuffer } },
+    ],
+  });
+  const valenceSpinBindGroup = device.createBindGroup({
+    label: "Particles / Polytope Valence Spin Bind Group",
+    layout: valenceSpinPipeline.getBindGroupLayout(0),
+    entries: [
+      { binding: 35, resource: { buffer: particleConfigBuffer } },
+      { binding: 36, resource: { buffer: particleBuffer } },
+      { binding: 82, resource: { buffer: crystalFrameBuffer } },
+      { binding: 86, resource: { buffer: valenceTorqueBuffer } },
+      { binding: 87, resource: { buffer: valenceAngularBuffer } },
+      { binding: 91, resource: { buffer: bondOrderBuffer } },
+    ],
+  });
+  const valenceRescaleBindGroup = device.createBindGroup({
+    label: "Particles / Preserve Valence Angular Velocity Bind Group",
+    layout: valenceRescalePipeline.getBindGroupLayout(0),
+    entries: [
+      { binding: 35, resource: { buffer: particleConfigBuffer } },
+      { binding: 36, resource: { buffer: particleBuffer } },
+      { binding: 87, resource: { buffer: valenceAngularBuffer } },
+      { binding: 93, resource: { buffer: valenceContinuityBuffer } },
+    ],
+  });
+  const hierarchyReduceBindGroups = hierarchyLevelConfigBuffers.map(
+    (levelBuffer, level) =>
+      device.createBindGroup({
+        label: `Particles / Hierarchy Reduce L${level} Bind Group`,
+        layout: hierarchyReducePipeline.getBindGroupLayout(0),
+        entries: [
+          { binding: 35, resource: { buffer: particleConfigBuffer } },
+          { binding: 36, resource: { buffer: particleBuffer } },
+          { binding: 38, resource: { buffer: nextBuffer } },
+          { binding: 83, resource: { buffer: hierarchyNodeBuffer } },
+          { binding: 84, resource: { buffer: hierarchyLinkBuffer } },
+          { binding: 85, resource: { buffer: levelBuffer } },
+          { binding: 87, resource: { buffer: valenceAngularBuffer } },
+          { binding: 82, resource: { buffer: crystalFrameBuffer } },
+          { binding: 88, resource: { buffer: hierarchyFrameBuffer } },
+        ],
+      })
+  );
+  const hierarchyPairBindGroups = hierarchyLevelConfigBuffers.map(
+    (levelBuffer, level) => device.createBindGroup({
+      label: `Particles / Dynamic Coarse Pairs L${level} Bind Group`,
+      layout: hierarchyPairPipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 35, resource: { buffer: particleConfigBuffer } },
+        { binding: 83, resource: { buffer: hierarchyNodeBuffer } },
+        { binding: 85, resource: { buffer: levelBuffer } },
+        { binding: 88, resource: { buffer: hierarchyFrameBuffer } },
+        { binding: 89, resource: { buffer: hierarchyForceBuffer } },
+        { binding: 90, resource: { buffer: hierarchyTorqueBuffer } },
+      ],
+    })
+  );
+  const hierarchyCollideBindGroup = device.createBindGroup({
+    label: "Particles / Structural Cluster Collision Bind Group",
+    layout: hierarchyCollidePipeline.getBindGroupLayout(0),
+    entries: [
+      { binding: 35, resource: { buffer: particleConfigBuffer } },
+      { binding: 83, resource: { buffer: hierarchyNodeBuffer } },
+      { binding: 85, resource: { buffer: hierarchyLevelConfigBuffers[0] } },
+    ],
+  });
+
+  const hierarchyApplyBindGroup = device.createBindGroup({
+    label: "Particles / Hierarchy Broadcast Bind Group",
+    layout: hierarchyApplyPipeline.getBindGroupLayout(0),
+    entries: [
+      { binding: 35, resource: { buffer: particleConfigBuffer } },
+      { binding: 36, resource: { buffer: particleBuffer } },
+      { binding: 83, resource: { buffer: hierarchyNodeBuffer } },
+      { binding: 84, resource: { buffer: hierarchyLinkBuffer } },
+      { binding: 87, resource: { buffer: valenceAngularBuffer } },
+      { binding: 89, resource: { buffer: hierarchyForceBuffer } },
+      { binding: 90, resource: { buffer: hierarchyTorqueBuffer } },
     ],
   });
 
@@ -458,6 +693,16 @@ export function createParticleSystem(
       { binding: 37, resource: { buffer: cellHeadBuffer } },
     ],
   });
+  const identityOrderBindGroup = device.createBindGroup({
+    label: "Particles / Identity Locality Order Bind Group",
+    layout: identityOrderPipeline.getBindGroupLayout(0),
+    entries: [
+      { binding: 35, resource: { buffer: particleConfigBuffer } },
+      { binding: 36, resource: { buffer: particleBuffer } },
+      { binding: 38, resource: { buffer: nextBuffer } },
+      { binding: 76, resource: { buffer: sortedKeyBuffer } },
+    ],
+  });
   const depthBuildBindGroup = device.createBindGroup({
     label: "Particles / Depth Order Build Bind Group",
     layout: depthBuildPipeline.getBindGroupLayout(0),
@@ -490,6 +735,19 @@ export function createParticleSystem(
       { binding: 36, resource: { buffer: particleBuffer } },
       { binding: 38, resource: { buffer: nextBuffer } },
       { binding: 39, resource: { buffer: neighborBuffer } },
+      { binding: 59, resource: { buffer: neighborScratchBuffer } },
+      { binding: 82, resource: { buffer: crystalFrameBuffer } },
+    ],
+  });
+  const crystalBondBindGroup = device.createBindGroup({
+    label: "Particles / Crystal Bond Formation Bind Group",
+    layout: crystalBondPipeline.getBindGroupLayout(0),
+    entries: [
+      { binding: 35, resource: { buffer: particleConfigBuffer } },
+      { binding: 36, resource: { buffer: particleBuffer } },
+      { binding: 39, resource: { buffer: neighborBuffer } },
+      { binding: 59, resource: { buffer: neighborScratchBuffer } },
+      { binding: 82, resource: { buffer: crystalFrameBuffer } },
     ],
   });
   const neighborRelaxBindGroup = device.createBindGroup({
@@ -513,12 +771,12 @@ export function createParticleSystem(
     ],
   });
 
-  const localityResources = new Map([[35,particleConfigBuffer],[36,particleBuffer],[37,cellHeadBuffer],[38,nextBuffer],[58,cellOffsetBuffer]]);
+  const localityResources = new Map([[35,particleConfigBuffer],[36,particleBuffer],[37,cellHeadBuffer],[38,nextBuffer],[58,cellOffsetBuffer],[76,sortedKeyBuffer]]);
   const localityStages = [
     ["particleScanCells", [37,58]],
     ["particleScanGroups", [58]],
     ["particleCombineCells", [37,58]],
-    ["particleScatterCells", [35,36,37,38]],
+    ["particleScatterCells", [35,36,37,38,76]],
   ].map(([entryPoint,bindings]) => {
     const pipeline = device.createComputePipeline({ label: "Particles / " + entryPoint, layout: "auto", compute: { module: fieldModule, entryPoint } });
     const bindGroup = device.createBindGroup({layout:pipeline.getBindGroupLayout(0),entries:bindings.map(binding=>({binding,resource:{buffer:localityResources.get(binding)}}))});
@@ -533,8 +791,8 @@ export function createParticleSystem(
 
   const renderResetBindGroup = device.createBindGroup({ label: "Particles / Render Position Reset Bind Group", layout: renderResetPipeline.getBindGroupLayout(0), entries: [{ binding: 35, resource: { buffer: particleConfigBuffer } }, { binding: 36, resource: { buffer: particleBuffer } }, { binding: 43, resource: { buffer: renderPositionBuffer } }] });
   const renderSmoothBindGroup = device.createBindGroup({ label: "Particles / Render Position Smooth Bind Group", layout: renderSmoothPipeline.getBindGroupLayout(0), entries: [{ binding: 35, resource: { buffer: particleConfigBuffer } }, { binding: 36, resource: { buffer: particleBuffer } }, { binding: 39, resource: { buffer: neighborBuffer } }, { binding: 43, resource: { buffer: renderPositionBuffer } }] });
-  const colorResetBindGroup = device.createBindGroup({ label: "Particles / Render Color Reset Bind Group", layout: colorResetPipeline.getBindGroupLayout(0), entries: [{ binding: 35, resource: { buffer: particleConfigBuffer } }, { binding: 36, resource: { buffer: particleBuffer } }, { binding: 39, resource: { buffer: neighborBuffer } }, { binding: 61, resource: { buffer: renderColorBuffer } }, { binding: 63, resource: { buffer: agentStateBuffer } }, { binding: 66, resource: { buffer: intrinsicIdentityBuffer } }] });
-  const colorSmoothBindGroup = device.createBindGroup({ label: "Particles / Render Color Smooth Bind Group", layout: colorSmoothPipeline.getBindGroupLayout(0), entries: [{ binding: 35, resource: { buffer: particleConfigBuffer } }, { binding: 36, resource: { buffer: particleBuffer } }, { binding: 39, resource: { buffer: neighborBuffer } }, { binding: 61, resource: { buffer: renderColorBuffer } }, { binding: 63, resource: { buffer: agentStateBuffer } }, { binding: 66, resource: { buffer: intrinsicIdentityBuffer } }] });
+  const colorResetBindGroup = device.createBindGroup({ label: "Particles / Render Color Reset Bind Group", layout: colorResetPipeline.getBindGroupLayout(0), entries: [{ binding: 35, resource: { buffer: particleConfigBuffer } }, { binding: 36, resource: { buffer: particleBuffer } }, { binding: 39, resource: { buffer: neighborBuffer } }, { binding: 61, resource: { buffer: renderColorBuffer } }, { binding: 63, resource: { buffer: agentStateBuffer } },  { binding: 66, resource: { buffer: intrinsicIdentityBuffer } }, { binding: 91, resource: { buffer: bondOrderBuffer } }] });
+  const colorSmoothBindGroup = device.createBindGroup({ label: "Particles / Render Color Smooth Bind Group", layout: colorSmoothPipeline.getBindGroupLayout(0), entries: [{ binding: 35, resource: { buffer: particleConfigBuffer } }, { binding: 36, resource: { buffer: particleBuffer } }, { binding: 39, resource: { buffer: neighborBuffer } }, { binding: 61, resource: { buffer: renderColorBuffer } }, { binding: 63, resource: { buffer: agentStateBuffer } },  { binding: 66, resource: { buffer: intrinsicIdentityBuffer } }, { binding: 91, resource: { buffer: bondOrderBuffer } }] });
   const shadowBindGroup = device.createBindGroup({ label: "Particles / SDF Shadow Bind Group", layout: shadowPipeline.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: configBuffer } }, { binding: 35, resource: { buffer: particleConfigBuffer } }, { binding: 36, resource: { buffer: particleBuffer } }, { binding: 43, resource: { buffer: renderPositionBuffer } }, { binding: 44, resource: { buffer: shadowVisibilityBuffer } }] });
 
   const pointPipeline = device.createRenderPipeline({
@@ -619,6 +877,7 @@ export function createParticleSystem(
           { binding: 63, resource: { buffer: agentStateBuffer } },
           { binding: 65, resource: { buffer: topologyBuffer } },
           { binding: 66, resource: { buffer: intrinsicIdentityBuffer } },
+          { binding: 91, resource: { buffer: bondOrderBuffer } },
         ],
       });
     pointBindGroupA = createPointBindGroup(
@@ -661,12 +920,27 @@ export function createParticleSystem(
   let neighborCount = 16;
   let renderNeighborCount = 16;
   let renderModeValue = 0;
+  let localityModeValue = 1;
+  let physicsIntegrationEnabled = true;
+  let neighborhoodRebuildEnabled = true;
+  let localityVaryFrame = true;
+  let q18PhaseShiftEnabled = false;
+  let localitySortEnabled = true;
+  let localKnnEnabled = true;
+  let neighborPersistenceEnabled = true;
+  let neighborRelaxEnabled = true;
+  let neighborRelaxPasses = 2;
   let initializationModeValue = 0;
   let initializationSettleFrames = 8;
   let initializationSettleRemaining = 0;
   let initializationLightingWarmupFrames = 8;
   let initializationLightingWarmupRemaining = 0;
   let graphDynamicsActive = false;
+  let valenceActive = false;
+  let graphMaterialDynamicsActive = false;
+  let graphCrystalModeValue = 0;
+  let graphCrystalBondStrengthValue = 0;
+  let graphHierarchyStrengthValue = 0;
   let surfaceAttractionNeighborGraphActive = false;
   let agentCommunicationActive = false;
   let agentInjectionActive = false;
@@ -678,6 +952,8 @@ export function createParticleSystem(
   let lightingPasses = 1;
   let resetRequested = true;
   let spatialDirty = true;
+  let previousValenceInertia = null;
+  let pendingValenceInertiaScale = 1;
   let capsuleMouseWasDown = false;
   let capsuleActive = false;
   let capsulePrevious = [0, 0, 0];
@@ -698,6 +974,8 @@ export function createParticleSystem(
     initializationSettle = 8,
     initializationLightingWarmup = 8,
     simulate = false,
+    physicsIntegration = true,
+    neighborhoodRebuild = true,
     render = false,
     renderSplats = true,
     renderEdges = false,
@@ -730,7 +1008,28 @@ export function createParticleSystem(
     graphCompression = 0,
     graphTension = 0,
     graphNormalDamping = 0,
-    graphSpacing = 0.006,
+    bondLength = 0.006,
+    graphCrystal = 0,
+    graphBondStrength = 0,
+    graphHierarchyStrength = 0,
+    graphCrystalSpacing = 0,
+    valenceMode = 0,
+    valenceInterpolant = 0.85,
+    valenceWeight = 2,
+    valenceWidth = 0.00105,
+    valenceStiffness = 0,
+    valenceCutoff = 0.015,
+    valenceInertia = 0.001,
+    valenceSpinDamping = 0,
+    valenceCooperativeStrength = 4,
+    valenceCooperativeExponent = 3,
+    valenceBondGrowth = 12,
+    valenceBondDecay = 2,
+    valenceLegacyGeometry = false,
+    valenceTorsionRatio = 1,
+    valenceGrainWidth = 0.35,
+    valenceGrainSpinDamping = 4,
+    valenceGrainInfluence = 1,
     agentCommunication = true,
     agentRate = 0,
     agentSelfWeight = 0.5,
@@ -776,10 +1075,28 @@ export function createParticleSystem(
     densityMinimum = 0,
     densityMaximum = 1,
     densityReverse = false,
+    bondOrderPalette = 0,
+    bondOrderMinimum = 0,
+    bondOrderMaximum = 1,
+    bondOrderGain = 1,
+    bondOrderReverse = false,
+    grainOrderPalette = 0,
+    grainOrderMinimum = 0,
+    grainOrderMaximum = 1,
+    grainOrderGain = 1,
+    grainOrderReverse = false,
     time = 0,
     volumeMin = [-0.5, -0.5, -0.5],
     volumeMax = [0.5, 0.5, 0.5],
     nearestNeighbors = 16,
+    localityMode = 1,
+    localityVary = true,
+    q18PhaseShift = false,
+    localitySort = true,
+    localKnn = true,
+    neighborPersistence = true,
+    neighborRelax = true,
+    neighborRelaxationPasses = 2,
   } = {}) {
     const nextCount = Math.min(
       Math.max(Math.floor(particleCount), 1),
@@ -820,6 +1137,13 @@ export function createParticleSystem(
     }
     wasEmissionEnabled = nextEmitEnabled;
     const nextEnabled = !!simulate;
+    const nextPhysicsIntegrationEnabled = !!physicsIntegration;
+    const nextNeighborhoodRebuildEnabled = !!neighborhoodRebuild;
+    if (nextNeighborhoodRebuildEnabled && !neighborhoodRebuildEnabled) {
+      spatialDirty = true;
+    }
+    physicsIntegrationEnabled = nextPhysicsIntegrationEnabled;
+    neighborhoodRebuildEnabled = nextNeighborhoodRebuildEnabled;
     if (nextEnabled && !enabled) {
       // Starting simulation is a deterministic initialization boundary. This
       // guarantees that a previously render-only/static particle buffer cannot
@@ -850,11 +1174,86 @@ export function createParticleSystem(
       Math.max(Math.floor(Number(renderEdgeCount) || 1), 1),
       PARTICLE_NEIGHBOR_SLOTS
     );
-    renderModeValue = Math.min(Math.max(Math.floor(renderMode), 0), 6);
-    graphDynamicsActive =
+    renderModeValue = Math.min(Math.max(Math.floor(renderMode), 0), 8);
+    const nextLocalityMode = Math.min(Math.max(Math.round(Number(localityMode) || 0), 0), 5);
+    const nextLocalityVaryFrame = !!localityVary;
+    const nextQ18PhaseShiftEnabled = !!q18PhaseShift;
+    const nextLocalitySortEnabled = !!localitySort;
+    const nextLocalKnnEnabled = !!localKnn;
+    const nextNeighborPersistenceEnabled = !!neighborPersistence;
+    const nextNeighborRelaxEnabled = !!neighborRelax;
+    const nextNeighborRelaxPasses = Math.min(
+      Math.max(Math.round(Number(neighborRelaxationPasses) || 0), 0),
+      PARTICLE_NEIGHBOR_MAX_RELAXATIONS
+    );
+    if (
+      nextLocalityMode !== localityModeValue ||
+      nextLocalityVaryFrame !== localityVaryFrame ||
+      nextQ18PhaseShiftEnabled !== q18PhaseShiftEnabled ||
+      nextLocalitySortEnabled !== localitySortEnabled ||
+      nextLocalKnnEnabled !== localKnnEnabled ||
+      nextNeighborPersistenceEnabled !== neighborPersistenceEnabled ||
+      nextNeighborRelaxEnabled !== neighborRelaxEnabled ||
+      nextNeighborRelaxPasses !== neighborRelaxPasses
+    ) {
+      spatialDirty = true;
+    }
+    localityModeValue = nextLocalityMode;
+    localityVaryFrame = nextLocalityVaryFrame;
+    q18PhaseShiftEnabled = nextQ18PhaseShiftEnabled;
+    localitySortEnabled = nextLocalitySortEnabled;
+    localKnnEnabled = nextLocalKnnEnabled;
+    neighborPersistenceEnabled = nextNeighborPersistenceEnabled;
+    neighborRelaxEnabled = nextNeighborRelaxEnabled;
+    neighborRelaxPasses = nextNeighborRelaxPasses;
+    const nextGraphCrystalMode = Math.min(
+      Math.max(Math.round(Number(graphCrystal) || 0), 0),
+      3
+    );
+    const nextGraphBondStrength = Math.max(
+      Number(graphBondStrength) || 0,
+      0
+    );
+    const nextGraphHierarchyStrength = Math.max(
+      Number(graphHierarchyStrength) || 0,
+      0
+    );
+    if (
+      nextGraphCrystalMode !== graphCrystalModeValue ||
+      (nextGraphBondStrength > 1e-6) !==
+        (graphCrystalBondStrengthValue > 1e-6)
+    ) {
+      spatialDirty = true;
+    }
+    graphCrystalModeValue = nextGraphCrystalMode;
+    graphCrystalBondStrengthValue = nextGraphBondStrength;
+    graphHierarchyStrengthValue = nextGraphHierarchyStrength;
+    valenceActive = Number(valenceMode) > 0 && Number(valenceStiffness) > 1e-6 &&
+      graphCrystalModeValue === 0;
+    const safeValenceInertia = Math.max(Number(valenceInertia) || 0, 1e-8);
+    if (previousValenceInertia !== null && !resetRequested) {
+      const ratio = safeValenceInertia / previousValenceInertia;
+      if (Number.isFinite(ratio) && Math.abs(ratio - 1) > 1e-9) {
+        pendingValenceInertiaScale *= ratio;
+        device.queue.writeBuffer(
+          valenceContinuityBuffer,
+          0,
+          new Float32Array([pendingValenceInertiaScale, 0, 0, 0])
+        );
+      }
+    }
+    previousValenceInertia = safeValenceInertia;
+    graphMaterialDynamicsActive =
       Math.abs(graphCompression) +
       Math.abs(graphTension) +
-      Math.abs(graphNormalDamping) > 1e-6;
+      Math.abs(graphNormalDamping) +
+      (graphCrystalModeValue > 0
+        ? graphCrystalBondStrengthValue
+        : 0) +
+      (valenceActive ? Number(valenceStiffness) : 0) > 1e-6;
+    graphDynamicsActive =
+      graphMaterialDynamicsActive ||
+      graphHierarchyStrengthValue > 1e-6;
     surfaceAttractionNeighborGraphActive =
       Math.abs(Number(surfaceAttraction) || 0) > 1e-6;
     agentCommunicationActive =
@@ -985,7 +1384,10 @@ export function createParticleSystem(
       (lightingActive ? 64 : 0) |
       (renderModeValue << 8);
 
-    const frameDt = Math.min(Math.max(Number(dt) || 0, 0), 0.05);
+    const frameDt = Math.min(
+      Math.max(Number(dt) || 0, 0),
+      PARTICLE_MAX_STABLE_FRAME_DT
+    );
     const simulatedDt = frameDt * simulationSpeed;
     const physicsDt = Math.min(simulatedDt / physicsPasses, 0.05);
     // Communication passes are graph hops, not numerical substeps. Give each
@@ -1081,14 +1483,18 @@ export function createParticleSystem(
       Math.min(Math.max(Number(densityMaximum) || 0, 0), 1),
     ], 56);
 
-    // Equidistribute locality-frame orientations per graph rebuild. Morton
-    // binning sees this quaternion; physical particle state remains world-space.
-    f32.set(localityQuaternion(localityRotationIndex), 60);
+    // All spatial encoders use the same low-discrepancy rigid SO(3) frame.
+    // Q18's optional six-axis phase dither is independent in renderControl.z.
+    // Diagnostics can freeze rotation and phase at their canonical state.
+    f32.set(
+      localityVaryFrame ? localityQuaternion(localityRotationIndex) : [0, 0, 0, 1],
+      60
+    );
     f32.set([
       Math.max(Number(graphCompression) || 0, 0),
       Math.max(Number(graphTension) || 0, 0),
       Math.max(Number(graphNormalDamping) || 0, 0),
-      Math.max(Number(graphSpacing) || 0, 1e-6),
+      Math.max(Number(bondLength) || 0, 1e-6),
     ], 64);
     f32.set([
       Math.max(Number(agentRate) || 0, 0),
@@ -1114,11 +1520,18 @@ export function createParticleSystem(
       lightingDt,
       communicationDecayDt,
     ], 80);
+    const localityStageFlags =
+      (localityVaryFrame ? 1 : 0) |
+      (localitySortEnabled ? 2 : 0) |
+      (localKnnEnabled ? 4 : 0) |
+      (neighborPersistenceEnabled ? 8 : 0) |
+      (q18PhaseShiftEnabled ? 16 : 0) |
+      (valenceLegacyGeometry ? 32 : 0);
     u32.set([
       renderNeighborCount,
-      0,
-      0,
-      0,
+      localityRotationIndex,
+      localityStageFlags,
+      localityModeValue,
     ], 84);
     f32.set([
       0,
@@ -1132,6 +1545,50 @@ export function createParticleSystem(
       Math.min(Math.max(Number(agentInjectionColor?.[2]) || 0, 0), 1),
       0,
     ], 92);
+    f32.set([
+      graphCrystalModeValue,
+      graphCrystalBondStrengthValue,
+      Math.max(Number(graphCrystalSpacing) || 0, 0),
+      graphHierarchyStrengthValue,
+    ], 96);
+    f32.set([
+      Math.min(Math.max(Number(valenceInterpolant) || 0, 0), 1),
+      Math.max(Number(valenceWeight) || 0, 0),
+      Math.max(Number(valenceWidth) || 0, 1e-5),
+      Math.max(Number(valenceStiffness) || 0, 0),
+    ], 100);
+    f32.set([
+      valenceActive ? Math.min(Math.max(Math.round(valenceMode), 1), 8) : 0,
+      Math.max(Number(valenceCutoff) || 0, 1e-6),
+      safeValenceInertia,
+      Math.max(Number(valenceSpinDamping) || 0, 0),
+    ], 104);
+    f32.set([
+      Math.max(Number(valenceCooperativeStrength) || 0, 0),
+      Math.max(Number(valenceCooperativeExponent) || 1, 0.01),
+      Math.max(Number(valenceBondGrowth) || 0, 0),
+      Math.max(Number(valenceBondDecay) || 0, 0),
+    ], 108);
+    f32.set([
+      Math.max(Number(valenceTorsionRatio) || 0, 0),
+      Math.max(Number(valenceGrainWidth) || 0.35, 0.001),
+      Math.max(Number(valenceGrainSpinDamping) || 0, 0),
+      Math.min(Math.max(Number(valenceGrainInfluence) || 0, 0), 1),
+    ], 112);
+    f32.set([
+      Math.min(Math.max(Number(bondOrderMinimum) || 0, 0), 1),
+      Math.min(Math.max(Number(bondOrderMaximum) || 0, 0), 1),
+      Math.min(Math.max(Math.round(Number(bondOrderPalette) || 0), 0), 4) +
+        (bondOrderReverse ? 0.5 : 0),
+      Math.max(Number(bondOrderGain) || 0, 0),
+    ], 116);
+    f32.set([
+      Math.min(Math.max(Number(grainOrderMinimum) || 0, 0), 1),
+      Math.min(Math.max(Number(grainOrderMaximum) || 0, 0), 1),
+      Math.min(Math.max(Math.round(Number(grainOrderPalette) || 0), 0), 4) +
+        (grainOrderReverse ? 0.5 : 0),
+      Math.max(Number(grainOrderGain) || 0, 0),
+    ], 120);
 
     const emitter = emission?.emitter ?? {};
     const collector = emission?.collector ?? {};
@@ -1220,24 +1677,134 @@ export function createParticleSystem(
     scatter.end();
   }
 
-  function encodeNeighborGraph(encoder, workgroups) {
-    encodeCellGrid(
-      encoder,
-      workgroups,
-      "Particles / Build 64^3 Morton Locality"
-    );
+  function hierarchyLevelCounts() {
+    const levels = [];
+    let levelCount = Math.ceil(count / PARTICLE_HIERARCHY_FANOUT);
+    for (let level = 0; level < 4; level++) {
+      levels.push(levelCount);
+      levelCount = Math.ceil(levelCount / PARTICLE_HIERARCHY_FANOUT);
+    }
+    return levels;
+  }
 
-    const neighbors = encoder.beginComputePass({
-      label: "Particles / Morton Local KNN",
+  function encodeStructuralHierarchy(encoder, workgroups) {
+    if (graphHierarchyStrengthValue <= 1e-6) return;
+    const levelCounts = hierarchyLevelCounts();
+    if (levelCounts[0] <= 0) return;
+
+    // First aggregate leaf motion into local structural contact clusters.
+    const reduceL0 = encoder.beginComputePass({
+      label: "Particles / Hierarchy Reduce L0",
     });
-    neighbors.setPipeline(neighborPipeline);
-    neighbors.setBindGroup(0, neighborBindGroup);
-    neighbors.dispatchWorkgroups(Math.ceil(count / 64));
-    neighbors.end();
+    reduceL0.setPipeline(hierarchyReducePipeline);
+    reduceL0.setBindGroup(0, hierarchyReduceBindGroups[0]);
+    reduceL0.dispatchWorkgroups(Math.ceil(levelCounts[0] / 256));
+    reduceL0.end();
 
+    // Resolve walls and the mouse capsule at L0 so contact impulses enter the
+    // hierarchy before upper levels compute body translation and rotation.
+    // Only the legacy bonded material receives artificial cluster-sphere
+    // collisions. Free valence materials collide via existing leaf physics.
+    if (!valenceActive) {
+      const collide = encoder.beginComputePass({
+        label: "Particles / Structural Cluster Collision",
+      });
+      collide.setPipeline(hierarchyCollidePipeline);
+      collide.setBindGroup(0, hierarchyCollideBindGroup);
+      collide.dispatchWorkgroups(Math.ceil(levelCounts[0] / 256));
+      collide.end();
+    }
+
+    for (let level = 1; level < 4; level++) {
+      if (levelCounts[level] <= 0) break;
+      const reduce = encoder.beginComputePass({
+        label: `Particles / Hierarchy Reduce L${level}`,
+      });
+      reduce.setPipeline(hierarchyReducePipeline);
+      reduce.setBindGroup(0, hierarchyReduceBindGroups[level]);
+      reduce.dispatchWorkgroups(Math.ceil(levelCounts[level] / 256));
+      reduce.end();
+    }
+  }
+
+  function encodeHierarchyBroadcast(encoder, workgroups, iteration) {
+    if (graphHierarchyStrengthValue <= 1e-6) return;
+    if (valenceActive) {
+      const levels = hierarchyLevelCounts();
+      for (let level = 0; level < levels.length; level++) {
+        if (levels[level] <= 0) continue;
+        const pairPass = encoder.beginComputePass({
+          label: `Particles / Coarse Particle Dynamics L${level} / ${iteration + 1}`,
+        });
+        pairPass.setPipeline(hierarchyPairPipeline);
+        pairPass.setBindGroup(0, hierarchyPairBindGroups[level]);
+        pairPass.dispatchWorkgroups(Math.ceil(levels[level] / 256));
+        pairPass.end();
+      }
+    }
+    const broadcast = encoder.beginComputePass({
+      label: `Particles / Hierarchy Broadcast ${iteration + 1}`,
+    });
+    broadcast.setPipeline(hierarchyApplyPipeline);
+    broadcast.setBindGroup(0, hierarchyApplyBindGroup);
+    broadcast.dispatchWorkgroups(workgroups);
+    broadcast.end();
+  }
+
+  function encodeNeighborGraph(encoder, workgroups) {
+    if (localitySortEnabled) {
+      encodeCellGrid(
+        encoder,
+        workgroups,
+        "Particles / Build Positional Locality"
+      );
+    } else {
+      const identity = encoder.beginComputePass({
+        label: "Particles / Identity Locality Order",
+      });
+      identity.setPipeline(identityOrderPipeline);
+      identity.setBindGroup(0, identityOrderBindGroup);
+      identity.dispatchWorkgroups(workgroups);
+      identity.end();
+    }
+
+    if (localKnnEnabled) {
+      const neighbors = encoder.beginComputePass({
+        label: localityModeValue === 5
+          ? "Particles / Cube Moore Cyclic Local KNN"
+          : localityModeValue === 4
+            ? "Particles / Q18 Hilbert Local KNN"
+            : localityModeValue === 3
+              ? "Particles / Cube Hilbert Local KNN"
+            : localityModeValue === 2
+              ? "Particles / Q18 Gray Local KNN"
+              : localityModeValue === 1
+                ? "Particles / Q18 Local KNN"
+                : "Particles / Morton Local KNN",
+      });
+      neighbors.setPipeline(neighborPipeline);
+      neighbors.setBindGroup(0, neighborBindGroup);
+      neighbors.dispatchWorkgroups(Math.ceil(count / 64));
+      neighbors.end();
+
+      if (
+        graphCrystalModeValue > 0 &&
+        graphCrystalBondStrengthValue > 1e-6
+      ) {
+        const crystal = encoder.beginComputePass({
+          label: "Particles / Reciprocal Crystal Bond Formation",
+        });
+        crystal.setPipeline(crystalBondPipeline);
+        crystal.setBindGroup(0, crystalBondBindGroup);
+        crystal.dispatchWorkgroups(workgroups);
+        crystal.end();
+      }
+    }
+
+    const relaxationCount = neighborRelaxEnabled ? neighborRelaxPasses : 0;
     for (
       let iteration = 0;
-      iteration < PARTICLE_NEIGHBOR_RELAXATIONS;
+      iteration < relaxationCount;
       iteration++
     ) {
       const relax = encoder.beginComputePass({
@@ -1258,7 +1825,9 @@ export function createParticleSystem(
     }
 
     spatialDirty = false;
-    localityRotationIndex = (localityRotationIndex + 1) >>> 0;
+    if (localityVaryFrame) {
+      localityRotationIndex = (localityRotationIndex + 1) >>> 0;
+    }
   }
 
   function encodeSimulation(encoder) {
@@ -1267,6 +1836,10 @@ export function createParticleSystem(
     const workgroups = Math.ceil(count / 256);
 
     if (resetRequested) {
+      encoder.clearBuffer(valenceAngularBuffer);
+      encoder.clearBuffer(valenceTorqueBuffer);
+      encoder.clearBuffer(bondOrderBuffer);
+      encoder.clearBuffer(bondOrderScratchBuffer);
       const reset = encoder.beginComputePass({ label: "Particles / Reset" });
       reset.setPipeline(resetPipeline);
       reset.setBindGroup(0, resetBindGroup);
@@ -1284,6 +1857,7 @@ export function createParticleSystem(
       colorReset.end();
       resetRequested = false;
       spatialDirty = true;
+      pendingValenceInertiaScale = 1;
       initializationSettleRemaining = initializationSettleFrames;
       initializationLightingWarmupRemaining = initializationLightingWarmupFrames;
 
@@ -1299,6 +1873,17 @@ export function createParticleSystem(
       // before integration starts. The configured neighborhood-settle phase
       // begins on the following frame.
       return true;
+    }
+
+    if (Math.abs(pendingValenceInertiaScale - 1) > 1e-9) {
+      const rescale = encoder.beginComputePass({
+        label: "Particles / Preserve Valence Angular Velocity",
+      });
+      rescale.setPipeline(valenceRescalePipeline);
+      rescale.setBindGroup(0, valenceRescaleBindGroup);
+      rescale.dispatchWorkgroups(workgroups);
+      rescale.end();
+      pendingValenceInertiaScale = 1;
     }
 
     if (enabled || renderEnabled || edgeEnabled) {
@@ -1330,10 +1915,10 @@ export function createParticleSystem(
 
     if (initializationSettleRemaining > 0) {
       // Rebuild + relax the graph once per rendered frame while positions are
-      // frozen. Each encodeNeighborGraph call advances the locality rotation,
-      // so N settle frames genuinely refine the neighborhood instead of merely
-      // waiting N frames before simulation.
-      encodeNeighborGraph(encoder, workgroups);
+      // frozen when neighborhood maintenance is enabled.
+      if (neighborhoodRebuildEnabled) {
+        encodeNeighborGraph(encoder, workgroups);
+      }
       initializationSettleRemaining--;
 
       if (topologyActive) {
@@ -1375,7 +1960,7 @@ export function createParticleSystem(
       if (!lightingActive) {
         initializationLightingWarmupRemaining = 0;
       } else {
-        if (spatialDirty) {
+        if (spatialDirty && neighborhoodRebuildEnabled) {
           encodeNeighborGraph(encoder, workgroups);
         }
 
@@ -1448,6 +2033,7 @@ export function createParticleSystem(
     let graphBuiltForSimulation = false;
     if (enabled) {
       if (
+        neighborhoodRebuildEnabled &&
         (graphDynamicsActive || surfaceAttractionNeighborGraphActive) &&
         spatialDirty
       ) {
@@ -1455,28 +2041,75 @@ export function createParticleSystem(
         graphBuiltForSimulation = true;
       }
 
-      for (let iteration = 0; iteration < physicsPasses; iteration++) {
-        if (graphDynamicsActive || surfaceAttractionNeighborGraphActive) {
-          const graphDynamics = encoder.beginComputePass({
-            label: `Particles / Graph Material Dynamics ${iteration + 1}`,
-          });
-          graphDynamics.setPipeline(graphDynamicsPipeline);
-          graphDynamics.setBindGroup(0, graphDynamicsBindGroup);
-          graphDynamics.dispatchWorkgroups(workgroups);
-          graphDynamics.end();
-        }
+      if (physicsIntegrationEnabled) {
+        for (let iteration = 0; iteration < physicsPasses; iteration++) {
+          // Legacy crystal collisions require pre-integration reductions.
+          // The free valence hierarchy instead samples the updated particle
+          // state and intrinsic spin after force integration.
+          if (!valenceActive) encodeStructuralHierarchy(encoder, workgroups);
 
-        const simulate = encoder.beginComputePass({
-          label: `Particles / Simulate ${iteration + 1}`,
-        });
-        simulate.setPipeline(simulatePipeline);
-        simulate.setBindGroup(
-          0, fluidStateUseA ? simulateBindGroupA : simulateBindGroupB
-        );
-        simulate.dispatchWorkgroups(workgroups);
-        simulate.end();
+          if (
+            graphMaterialDynamicsActive ||
+            surfaceAttractionNeighborGraphActive
+          ) {
+            const graphDynamics = encoder.beginComputePass({
+              label: `Particles / Graph Material Dynamics ${iteration + 1}`,
+            });
+            graphDynamics.setPipeline(graphDynamicsPipeline);
+            graphDynamics.setBindGroup(0, graphDynamicsBindGroup);
+            graphDynamics.dispatchWorkgroups(workgroups);
+            graphDynamics.end();
+          }
+
+          if (valenceActive) {
+            const bondCommit = encoder.beginComputePass({
+              label: "Particles / Cooperative Bond Order Commit " + (iteration + 1),
+            });
+            bondCommit.setPipeline(bondOrderCommitPipeline);
+            bondCommit.setBindGroup(0, bondOrderCommitBindGroup);
+            bondCommit.dispatchWorkgroups(workgroups);
+            bondCommit.end();
+          }
+
+          if (valenceActive) {
+            const spin = encoder.beginComputePass({
+              label: "Particles / Polytope Spin " + (iteration + 1),
+            });
+            spin.setPipeline(valenceSpinPipeline);
+            spin.setBindGroup(0, valenceSpinBindGroup);
+            spin.dispatchWorkgroups(workgroups);
+            spin.end();
+          }
+
+          if (!valenceActive) {
+            encodeHierarchyBroadcast(encoder, workgroups, iteration);
+          }
+
+          const simulate = encoder.beginComputePass({
+            label: `Particles / Simulate ${iteration + 1}`,
+          });
+          simulate.setPipeline(simulatePipeline);
+          simulate.setBindGroup(
+            0, fluidStateUseA ? simulateBindGroupA : simulateBindGroupB
+          );
+          simulate.dispatchWorkgroups(workgroups);
+          simulate.end();
+
+          if (valenceActive) {
+            // Leaves establish local material order first. The hierarchy
+            // then evaluates the same field in non-overlapping, scale-separated
+            // bands, gated by symmetry-aware orientational order.
+            encodeStructuralHierarchy(encoder, workgroups);
+            encodeHierarchyBroadcast(encoder, workgroups, iteration);
+          }
+        }
+        spatialDirty = true;
+      } else if (neighborhoodRebuildEnabled) {
+        // Research mode: advance locality/sort/KNN while particle state is
+        // bit-for-bit frozen. This isolates the neighborhood solver itself.
+        encodeNeighborGraph(encoder, workgroups);
+        graphBuiltForSimulation = true;
       }
-      spatialDirty = true;
     }
 
     if (renderEnabled || edgeEnabled) {
@@ -1506,6 +2139,7 @@ export function createParticleSystem(
       (agentCommunicationActive || lightingActive || topologyActive ||
        renderModeValue === 3 || renderModeValue === 4) &&
       spatialDirty &&
+      neighborhoodRebuildEnabled &&
       !graphBuiltForSimulation
     ) {
       encodeNeighborGraph(encoder, workgroups);
@@ -1690,6 +2324,15 @@ export function createParticleSystem(
     get renderEnabled() { return renderEnabled; },
     get edgeEnabled() { return edgeEnabled; },
     get stateBuffer() { return particleBuffer; },
+    get configBuffer() { return particleConfigBuffer; },
+    get localityMode() { return localityModeValue; },
+    get localityVaryFrame() { return localityVaryFrame; },
+    get q18PhaseShiftEnabled() { return q18PhaseShiftEnabled; },
+    get localityRotationIndex() { return localityRotationIndex; },
+    get physicsIntegrationEnabled() { return physicsIntegrationEnabled; },
+    get neighborhoodRebuildEnabled() { return neighborhoodRebuildEnabled; },
+    get localityOrderBuffer() { return nextBuffer; },
+    get localityKeyBuffer() { return sortedKeyBuffer; },
     get neighborBuffer() { return neighborBuffer; },
     get agentStateBuffer() { return agentStateBuffer; },
     get cellCount() { return PARTICLE_CELL_COUNT; },

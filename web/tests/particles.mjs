@@ -35,7 +35,8 @@ assert.match(main, /migrateV30ToV31/);
 assert.match(host, /PARTICLE_MAX_COUNT = 262144/);
 assert.match(host, /PARTICLE_CELL_DIM = 64/);
 assert.match(host, /PARTICLE_NEIGHBOR_SLOTS = 24/);
-assert.match(host, /PARTICLE_NEIGHBOR_RELAXATIONS = 2/);
+assert.match(host, /PARTICLE_NEIGHBOR_MAX_RELAXATIONS = 8/);
+assert.match(host, /neighborRelaxEnabled \? neighborRelaxPasses : 0/);
 assert.match(host, /activeCameraBuffer/);
 assert.match(host, /binding: 30, resource: \{ buffer: activeCameraBuffer \}/);
 assert.match(host, /binding: 40, resource: fieldDepthView/);
@@ -86,7 +87,10 @@ assert.match(field, /PARTICLE_NEIGHBOR_WINDOW: u32 = 192u/);
 assert.match(field, /PARTICLE_NEIGHBOR_SHARED_WINDOW: u32 = 256u/);
 assert.match(field, /PARTICLE_NEIGHBOR_HYSTERESIS2: f32 = 0\.9025/);
 assert.match(field, /Seed the new search from the previous graph/);
-assert.match(field, /bestPersistent\[slot\] = 1u/);
+assert.match(
+  field,
+  /bestPersistent\[slot\] = select\(1u, 2u, locked\)/
+);
 assert.match(field, /worstDistance \* PARTICLE_NEIGHBOR_HYSTERESIS2/);
 assert.match(field, /particleNeighborSharedPosition/);
 assert.match(field, /let seedCount = min\(requested, 3u\)/);
@@ -132,7 +136,7 @@ assert.match(main, /field\("active", "particleMouseInjectionEnabled"/);
 assert.match(main, /field\("radius", "particleMouseCapsuleRadius"/);
 assert.match(main, /field\("restitution force", "particleMouseCapsuleRestitution"/);
 assert.match(main, /field\("velocity", "particleMouseCapsuleVelocity"/);
-assert.match(host, /PARTICLE_CONFIG_BYTES = 384/);
+assert.match(host, /PARTICLE_CONFIG_BYTES = 496/);
 assert.match(host, /function rayBoxInterval/);
 assert.match(host, /capsuleMouseWasDown/);
 assert.match(host, /capsuleLength/);
@@ -273,8 +277,8 @@ assert.match(main, /particleDensityGain/);
 assert.match(main, /particleDensityMinimum/);
 assert.match(main, /particleDensityMaximum/);
 assert.match(main, /particleDensityReverse/);
-assert.match(host, /const PARTICLE_CONFIG_BYTES = 384/);
-assert.match(host, /renderModeValue = Math\.min\(Math\.max\(Math\.floor\(renderMode\), 0\), 6\)/);
+assert.match(host, /const PARTICLE_CONFIG_BYTES = 496/);
+assert.match(host, /renderModeValue = Math\.min\(Math\.max\(Math\.floor\(renderMode\), 0\), 8\)/);
 assert.match(host, /renderModeValue === 3 \|\| renderModeValue === 4/);
 assert.match(render, /renderDensity: vec4<f32>/);
 assert.match(render, /fn particleDensity\(index: u32\)/);
@@ -342,7 +346,7 @@ assert.match(render, /let maxEdgeLength = max\(particleConfig\.flow\.x, 0\.0\)/)
 
 assert.match(main, /subgroup\("volumetric lighting"/);
 assert.match(main, /particleLightIntensity/);
-assert.match(host, /PARTICLE_CONFIG_BYTES = 384/);
+assert.match(host, /PARTICLE_CONFIG_BYTES = 496/);
 assert.match(field, /lightTransport: vec4<f32>/);
 assert.match(render, /lightTransport: vec4<f32>/);
 assert.match(field, /let anisotropy = length\(inwardBias\)/);
@@ -404,7 +408,7 @@ assert.match(
 );
 assert.match(
   host,
-  /if \(graphDynamicsActive \|\| surfaceAttractionNeighborGraphActive\) \{[\s\S]*Particles \/ Graph Material Dynamics/
+  /graphMaterialDynamicsActive \|\|\s*surfaceAttractionNeighborGraphActive[\s\S]*Particles \/ Graph Material Dynamics/
 );
 assert.match(host, /Math\.max\(surfaceAttraction, 0\)/);
 assert.match(field, /fn particleSurfaceAttraction/);
@@ -586,8 +590,8 @@ assert.doesNotMatch(render, /particleIntrinsicIdentity\[index\]\.rgb \* baseColo
 
 
 assert.match(main, /field\("initialization", "particleInitializationMode"/);
-assert.match(main, /\{ value: 0, label: "random" \}/);
-assert.match(main, /\{ value: 1, label: "sphere" \}/);
+assert.match(main, /\{ value: 0, label: "random \(full volume\)" \}/);
+assert.match(main, /\{ value: 1, label: "sphere \(hull\)" \}/);
 assert.match(host, /if \(capsuleTrigger\) \{/);
 assert.match(host, /capsuleLength = Math\.min/);
 assert.match(host, /capsuleLength = 0/);

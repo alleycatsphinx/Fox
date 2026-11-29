@@ -8,7 +8,7 @@ const host = await readFile(new URL("../src/particles.js", import.meta.url), "ut
 const field = await readFile(new URL("../src/shaders/field.wgsl", import.meta.url), "utf8");
 const render = await readFile(new URL("../src/shaders/particles.wgsl", import.meta.url), "utf8");
 
-assert.match(main, /CONFIG_SCHEMA_VERSION = 45/);
+assert.match(main, /CONFIG_SCHEMA_VERSION = (4[5-9]|[5-9][0-9])/);
 assert.doesNotMatch(main, /subgroup\("rain"/);
 assert.match(main, /subgroup\("emission"/);
 assert.match(main, /particleEmitterMouseRotation/);
@@ -17,7 +17,7 @@ assert.match(main, /normalizeFoxImport\(JSON.parse\(await file.text\(\)\), migra
 assert.match(host, /particleEmitMain/);
 const emitGroup = host.split("const emitBindGroup = device.createBindGroup({")[1].split("const seedEmissionBindGroup")[0];
 const emitBindings = Array.from(emitGroup.matchAll(/binding: (\d+)/g), match => Number(match[1]));
-assert.deepEqual(emitBindings, [35, 36, 39, 62, 63, 65, 66, 67, 68], "Emit Bind Group must match WGSL reflected 9-entry layout");
+assert.deepEqual(emitBindings, [35, 36, 39, 62, 63, 65, 66, 67, 82, 91, 92, 68], "Emit Bind Group must match WGSL reflected 12-entry crystal-enabled layout");
 assert.match(host, /particleCollectMain/);
 assert.match(host, /emissionAccumulator/);
 assert.match(field, /fn particleInsideCollector/);

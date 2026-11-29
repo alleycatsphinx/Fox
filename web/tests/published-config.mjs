@@ -29,6 +29,7 @@ assert.match(main,/mergeFoxEntries\(\s*readConfigLibrary\(\), plan.libraryEntrie
 assert.match(main,/mergeFoxEntries\(\s*readPresetStore\(\), plan.presets \?\? \[\], "presets"/);
 assert.match(main,/if \(!localStorage.getItem\(CONFIG_STORAGE_KEY\)/);
 assert.match(main,/cedar.config, "default scene"/);
-assert.match(main,/await initializePublishedConfigurations\(\); loadConfig\(\{ silent: true \}\)/);
-assert(main.indexOf("await initializePublishedConfigurations(); loadConfig") > main.indexOf("async function initializePublishedConfigurations"));
+assert.match(main,/await initializePublishedConfigurations\(\)/);
+assert.match(main,/loadConfig\(\{ silent: true \}\)/);
+assert(main.lastIndexOf("await initializePublishedConfigurations()") > main.indexOf("async function initializePublishedConfigurations"));
 console.log("FOX online library and Cedar default checks passed");

@@ -192,6 +192,13 @@ struct ParticleConfig {
   renderControl: vec4<u32>,
   agentInjection: vec4<f32>,
   agentInjectionColor: vec4<f32>,
+  crystalMaterial: vec4<f32>,
+  valenceParams: vec4<f32>, // interpolant, weight, well width, stiffness
+  valenceControl: vec4<f32>, // mode, cutoff, inertia, damping
+  valenceBondOrder: vec4<f32>, // strength, exponent, growth rate, decay rate
+  valenceGrain: vec4<f32>, // torsion ratio, grain width(rad), grain spin damping, grain influence
+  bondOrderVisualization: vec4<f32>, // minimum, maximum, palette+reverse, gain
+  grainOrderVisualization: vec4<f32>, // minimum, maximum, palette+reverse, gain
 };
 
 struct ParticleState {
@@ -223,6 +230,67 @@ struct ParticleFluidConfig {
 @group(0) @binding(64) var<storage, read_write> particleAgentScratch: array<vec4<f32>>;
 @group(0) @binding(65) var<storage, read_write> particleTopologyState: array<vec4<f32>>;
 @group(0) @binding(66) var<storage, read_write> particleIntrinsicIdentity: array<vec4<f32>>;
+@group(0) @binding(82) var<storage, read_write> particleCrystalFrame: array<vec4<f32>>;
+@group(0) @binding(86) var<storage, read_write> particleValenceTorque: array<vec4<f32>>;
+@group(0) @binding(87) var<storage, read_write> particleValenceAngular: array<vec4<f32>>;
+@group(0) @binding(88) var<storage, read_write> particleHierarchyFrame: array<vec4<f32>>;
+@group(0) @binding(89) var<storage, read_write> particleHierarchyForce: array<vec4<f32>>;
+@group(0) @binding(90) var<storage, read_write> particleHierarchyTorque: array<vec4<f32>>;
+@group(0) @binding(91) var<storage, read_write> particleBondOrder: array<vec2<f32>>;
+@group(0) @binding(92) var<storage, read_write> particleBondOrderScratch: array<vec2<f32>>;
+@group(0) @binding(93) var<uniform> particleValenceContinuity: vec4<f32>;
+
+const PARTICLE_HIERARCHY_FANOUT: u32 = 32u;
+const PARTICLE_HIERARCHY_L0_BASE: u32 = 0u;
+const PARTICLE_HIERARCHY_L1_BASE: u32 = 8192u;
+const PARTICLE_HIERARCHY_L2_BASE: u32 = 8448u;
+const PARTICLE_HIERARCHY_L3_BASE: u32 = 8456u;
+const PARTICLE_HIERARCHY_NODE_COUNT: u32 = 8457u;
+
+const PARTICLE_HIERARCHY_NODE_MASK: u32 = 0x0000ffffu;
+const PARTICLE_HIERARCHY_PARENT: u32 = 0x00010000u;
+const PARTICLE_HIERARCHY_CHILD: u32 = 0x00020000u;
+const PARTICLE_HIERARCHY_PEER: u32 = 0x00040000u;
+const PARTICLE_HIERARCHY_STRUCTURAL: u32 = 0x00100000u;
+const PARTICLE_HIERARCHY_COMMAND: u32 = 0x00200000u;
+const PARTICLE_HIERARCHY_RELAY: u32 = 0x00400000u;
+const PARTICLE_HIERARCHY_SENSOR: u32 = 0x00800000u;
+const PARTICLE_HIERARCHY_CRYSTAL: u32 = 0x01000000u;
+
+struct ParticleHierarchyNode {
+  positionMass: vec4<f32>,
+  velocityExtent: vec4<f32>,
+  angularMomentum: vec4<f32>,
+  angularVelocity: vec4<f32>,
+  inertiaA: vec4<f32>, // xx, xy, xz, yy
+  inertiaB: vec4<f32>, // yz, zz, childCount, level
+};
+
+struct ParticleHierarchyConfig {
+  control: vec4<u32>, // level, reserved...
+};
+
+@group(0) @binding(83) var<storage, read_write> particleHierarchyNodes:
+  array<ParticleHierarchyNode>;
+@group(0) @binding(84) var<storage, read_write> particleHierarchyLinks:
+  array<u32>;
+@group(0) @binding(85) var<uniform> particleHierarchyConfig:
+  ParticleHierarchyConfig;
+
+struct ParticleLocalityDebugConfig {
+  control: vec4<u32>,
+};
+@group(0) @binding(69) var<uniform> particleLocalityDebugConfig: ParticleLocalityDebugConfig;
+@group(0) @binding(70) var<storage, read> particleDebugStates: array<ParticleState>;
+@group(0) @binding(71) var<storage, read> particleDebugOrder: array<u32>;
+@group(0) @binding(73) var<storage, read_write> localityDebugCellHeads: array<atomic<u32>>;
+@group(0) @binding(74) var<storage, read_write> localityDebugCellOffsets: array<u32>;
+@group(0) @binding(75) var<storage, read_write> localityDebugVolumeOrder: array<u32>;
+@group(0) @binding(76) var<storage, read_write> particleSortedKeys: array<u32>;
+@group(0) @binding(77) var<storage, read> particleDebugSortedKeys: array<u32>;
+@group(0) @binding(79) var<storage, read> localityDebugVolumeOrderRead: array<u32>;
+@group(0) @binding(80) var<storage, read_write> localityDebugDrawIndirect: array<u32>;
+@group(0) @binding(81) var<storage, read> localityDebugCellStatsRead: array<u32>;
 
 fn particleFluidFetch(coord: vec3<u32>, dim: u32) -> vec4<f32> {
   let index = coord.x + coord.y * dim + coord.z * dim * dim;
@@ -274,9 +342,65 @@ fn particleFluidSample(position: vec3<f32>) -> vec4<f32> {
 
 const PARTICLE_CELL_DIM: u32 = 64u;
 const PARTICLE_NEIGHBOR_SLOTS: u32 = 24u;
+const PARTICLE_LOCALITY_VARY_FRAME: u32 = 1u;
+const PARTICLE_LOCALITY_SORT: u32 = 2u;
+const PARTICLE_LOCAL_KNN: u32 = 4u;
+const PARTICLE_NEIGHBOR_PERSISTENCE: u32 = 8u;
+const PARTICLE_Q18_PHASE_SHIFT: u32 = 16u;
+const PARTICLE_VALENCE_LEGACY_GEOMETRY: u32 = 32u;
 const PARTICLE_EMPTY: u32 = 0xffffffffu;
 
+// Neighbor slots are 32 bits, while FOX particle IDs occupy only 18 bits.
+// Keep durable edge semantics in the otherwise-unused high bits so crystals
+// and later RTS graph channels do not require a parallel per-edge buffer.
+const PARTICLE_EDGE_INDEX_MASK: u32 = 0x0003ffffu;
+const PARTICLE_EDGE_SITE_SHIFT: u32 = 18u;
+const PARTICLE_EDGE_SITE_MASK: u32 = 0x00fcu << 16u;
+const PARTICLE_EDGE_CRYSTAL: u32 = 0x01000000u;
+const PARTICLE_EDGE_LOCKED: u32 = 0x02000000u;
+const PARTICLE_EDGE_AGE_SHIFT: u32 = 26u;
+const PARTICLE_EDGE_AGE_MASK: u32 = 0x1c000000u;
+const PARTICLE_EDGE_AGE_MAX: u32 = 3u;
 
+fn particleEdgeIndex(edge: u32) -> u32 {
+  return edge & PARTICLE_EDGE_INDEX_MASK;
+}
+
+fn particleEdgeSite(edge: u32) -> u32 {
+  return (edge >> PARTICLE_EDGE_SITE_SHIFT) & 63u;
+}
+
+fn particleEdgeAge(edge: u32) -> u32 {
+  return (edge >> PARTICLE_EDGE_AGE_SHIFT) & 7u;
+}
+
+fn particleEdgeIsCrystal(edge: u32) -> bool {
+  return edge != PARTICLE_EMPTY && (edge & PARTICLE_EDGE_CRYSTAL) != 0u;
+}
+
+fn particleEdgeIsLocked(edge: u32) -> bool {
+  return edge != PARTICLE_EMPTY && (edge & PARTICLE_EDGE_LOCKED) != 0u;
+}
+
+fn particleEdgePackCrystal(
+  index: u32,
+  site: u32,
+  age: u32,
+  locked: bool
+) -> u32 {
+  return
+    (index & PARTICLE_EDGE_INDEX_MASK) |
+    ((site & 63u) << PARTICLE_EDGE_SITE_SHIFT) |
+    ((min(age, 7u) & 7u) << PARTICLE_EDGE_AGE_SHIFT) |
+    PARTICLE_EDGE_CRYSTAL |
+    select(0u, PARTICLE_EDGE_LOCKED, locked);
+}
+
+fn particleNeighborIndexAt(offset: u32) -> u32 {
+  let edge = particleNeighbors[offset];
+  if (edge == PARTICLE_EMPTY) { return PARTICLE_EMPTY; }
+  return particleEdgeIndex(edge);
+}
 
 var<workgroup> voxelSharedBrick: u32;
 var<workgroup> voxelSharedGenerate: u32;
@@ -5891,6 +6015,621 @@ fn particleCellIndex(coord: vec3<u32>) -> u32 {
   return x | (y << 1u) | (z << 2u);
 }
 
+fn particleQ18Axis(axis: u32) -> vec3<f32> {
+  let a = 0.5257311121191336;
+  let b = 0.8506508083520399;
+  let axes = array<vec3<f32>, 6>(
+    vec3<f32>( a,  b, 0.0),
+    vec3<f32>( b, 0.0,  a),
+    vec3<f32>(0.0,  a,  b),
+    vec3<f32>(-a,  b, 0.0),
+    vec3<f32>( b, 0.0, -a),
+    vec3<f32>(0.0, -a,  b)
+  );
+  return axes[axis];
+}
+
+fn particleQ18Phase(axis: u32) -> f32 {
+  // Optional independent six-axis phase experiment. Rigid SO(3) locality
+  // rotation is controlled separately by encodingRotation.
+  if ((particleConfig.renderControl.z & PARTICLE_Q18_PHASE_SHIFT) == 0u) {
+    return 0.0;
+  }
+  let n = f32(particleConfig.renderControl.y) + 0.5;
+  let rates = array<f32, 6>(
+    0.7548776662466928,
+    0.5698402909980534,
+    0.4301597090019469,
+    0.3247179572447462,
+    0.2451223337533074,
+    0.1850373752486396
+  );
+  return fract(n * rates[axis]) - 0.5;
+}
+
+fn particleInverseGray6(value: u32) -> u32 {
+  var binary = value & 63u;
+  binary = binary ^ (binary >> 1u);
+  binary = binary ^ (binary >> 2u);
+  binary = binary ^ (binary >> 4u);
+  return binary & 63u;
+}
+
+fn particleHilbertIndexFromAxes(
+  inputAxes: array<u32, 6>,
+  dim: u32,
+  bits: u32
+) -> u32 {
+  var axes = inputAxes;
+  var q = 1u << (bits - 1u);
+
+  // John Skilling's AxesToTranspose transform.
+  while (q > 1u) {
+    let p = q - 1u;
+    for (var axis = 0u; axis < dim; axis = axis + 1u) {
+      if ((axes[axis] & q) != 0u) {
+        axes[0] = axes[0] ^ p;
+      } else {
+        let t = (axes[0] ^ axes[axis]) & p;
+        axes[0] = axes[0] ^ t;
+        axes[axis] = axes[axis] ^ t;
+      }
+    }
+    q = q >> 1u;
+  }
+
+  for (var axis = 1u; axis < dim; axis = axis + 1u) {
+    axes[axis] = axes[axis] ^ axes[axis - 1u];
+  }
+
+  var t = 0u;
+  q = 1u << (bits - 1u);
+  while (q > 1u) {
+    if ((axes[dim - 1u] & q) != 0u) {
+      t = t ^ (q - 1u);
+    }
+    q = q >> 1u;
+  }
+  for (var axis = 0u; axis < dim; axis = axis + 1u) {
+    axes[axis] = axes[axis] ^ t;
+  }
+
+  // Pack the transposed Hilbert bits in the convention Skilling describes:
+  // X[0] contributes the most-significant bit in each bit-plane, followed
+  // by X[1]...X[n-1], then the next lower bit-plane.
+  var index = 0u;
+  for (var step = 0u; step < bits; step = step + 1u) {
+    let bit = bits - step - 1u;
+    for (var axis = 0u; axis < dim; axis = axis + 1u) {
+      index = (index << 1u) | ((axes[axis] >> bit) & 1u);
+    }
+  }
+  return index;
+}
+
+fn particleMoore3Index(coord: vec3<u32>) -> u32 {
+  // Canonical 3D Moore construction: eight oriented order-5 Hilbert copies
+  // arranged around the cyclic 3-bit Gray traversal. The resulting 18-bit
+  // path visits all 64^3 cells once and its final cell is adjacent to its first.
+  let topCell =
+    ((coord.x >> 5u) & 1u) |
+    (((coord.y >> 5u) & 1u) << 1u) |
+    (((coord.z >> 5u) & 1u) << 2u);
+  let copy = particleInverseGray6(topCell) & 7u;
+  let mask = 31u;
+  let x = coord.x & mask;
+  let y = coord.y & mask;
+  let z = coord.z & mask;
+  var canonical = vec3<u32>(x, y, z);
+
+  switch copy {
+    case 0u: {
+      canonical = vec3<u32>(x, y, mask - z);
+    }
+    case 1u: {
+      canonical = vec3<u32>(y, x, mask - z);
+    }
+    case 2u: {
+      canonical = vec3<u32>(y, x, mask - z);
+    }
+    case 3u: {
+      canonical = vec3<u32>(mask - x, mask - y, mask - z);
+    }
+    case 4u: {
+      canonical = vec3<u32>(x, mask - y, z);
+    }
+    case 5u: {
+      canonical = vec3<u32>(mask - y, x, z);
+    }
+    case 6u: {
+      canonical = vec3<u32>(mask - y, x, z);
+    }
+    case 7u: {
+      canonical = vec3<u32>(mask - x, y, z);
+    }
+    default: {}
+  }
+
+  var axes = array<u32, 6>(
+    canonical.x, canonical.y, canonical.z, 0u, 0u, 0u
+  );
+  let localRank = particleHilbertIndexFromAxes(axes, 3u, 5u);
+  return (copy << 15u) | localRank;
+}
+
+fn particleQ18Coordinates(position: vec3<f32>) -> array<u32, 6> {
+  let extent = max(
+    particleConfig.volumeMax.xyz - particleConfig.volumeMin.xyz,
+    vec3<f32>(1e-6)
+  );
+  let center =
+    (particleConfig.volumeMin.xyz + particleConfig.volumeMax.xyz) * 0.5;
+  var local = (position - center) / extent;
+
+  let q = normalize(particleConfig.encodingRotation);
+  let qv = q.xyz;
+  let twiceCross = 2.0 * cross(qv, local);
+  local = local + q.w * twiceCross + cross(qv, twiceCross);
+
+  let halfProjectionSpan = 0.6881909602355868;
+  var coordinate: array<u32, 6>;
+  for (var axis = 0u; axis < 6u; axis = axis + 1u) {
+    let projected = dot(local, particleQ18Axis(axis));
+    let bin = clamp(
+      ((projected / halfProjectionSpan) * 0.5 + 0.5) * 8.0 +
+        particleQ18Phase(axis),
+      0.0,
+      7.999999
+    );
+    coordinate[axis] = u32(floor(bin));
+  }
+  return coordinate;
+}
+
+fn particleQ18Index(position: vec3<f32>, grayOrder: bool) -> u32 {
+  let coordinate = particleQ18Coordinates(position);
+
+  // Interlace one bit from every golden coordinate at each scale. Group zero
+  // is the finest bit plane; group two is the coarsest, matching Q18 storage.
+  var key = 0u;
+  for (var level = 0u; level < 3u; level = level + 1u) {
+    var child = 0u;
+    for (var axis = 0u; axis < 6u; axis = axis + 1u) {
+      child = child |
+        (((coordinate[axis] >> level) & 1u) << axis);
+    }
+    let rankedChild = select(
+      child,
+      particleInverseGray6(child),
+      grayOrder
+    );
+    key = key | (rankedChild << (level * 6u));
+  }
+  return key;
+}
+
+fn particleLocalityIndex(position: vec3<f32>) -> u32 {
+  let mode = particleConfig.renderControl.w;
+  let cubeCoord = particleCellCoord(position);
+  let cubeMorton = particleCellIndex(cubeCoord);
+  if (mode == 0u) {
+    return cubeMorton;
+  }
+  if (mode == 1u) {
+    return particleQ18Index(position, false);
+  }
+  if (mode == 2u) {
+    return particleQ18Index(position, true);
+  }
+  if (mode == 3u) {
+    var cubeAxes = array<u32, 6>(
+      cubeCoord.x, cubeCoord.y, cubeCoord.z, 0u, 0u, 0u
+    );
+    return particleHilbertIndexFromAxes(cubeAxes, 3u, 6u);
+  }
+  if (mode == 4u) {
+    return particleHilbertIndexFromAxes(
+      particleQ18Coordinates(position),
+      6u,
+      3u
+    );
+  }
+  if (mode == 5u) {
+    return particleMoore3Index(cubeCoord);
+  }
+  return cubeMorton;
+}
+
+var<workgroup> localityDebugScan: array<u32, 256>;
+var<workgroup> localityDebugGroupScan: array<u32, 1024>;
+
+@compute @workgroup_size(256)
+fn particleLocalityDebugInitRepresentatives(
+  @builtin(global_invocation_id) id: vec3<u32>
+) {
+  if (id.x >= 262144u) { return; }
+  let base = id.x * 4u;
+  atomicStore(&localityDebugCellHeads[base], 0u);
+  atomicStore(&localityDebugCellHeads[base + 1u], 0u);
+  atomicStore(&localityDebugCellHeads[base + 2u], 0u);
+  atomicStore(&localityDebugCellHeads[base + 3u], 0u);
+  localityDebugCellOffsets[id.x] = 0u;
+}
+
+@compute @workgroup_size(256)
+fn particleLocalityDebugBuildVolumeMain(
+  @builtin(global_invocation_id) id: vec3<u32>
+) {
+  let index = id.x;
+  if (index >= 262144u) { return; }
+  let coord = vec3<u32>(
+    index & 63u,
+    (index >> 6u) & 63u,
+    (index >> 12u) & 63u
+  );
+  let unit = (vec3<f32>(coord) + vec3<f32>(0.5)) / 64.0;
+  let position = mix(
+    particleConfig.volumeMin.xyz,
+    particleConfig.volumeMax.xyz,
+    unit
+  );
+  let key = particleLocalityIndex(position);
+  let base = key * 4u;
+  atomicAdd(&localityDebugCellHeads[base], coord.x);
+  atomicAdd(&localityDebugCellHeads[base + 1u], coord.y);
+  atomicAdd(&localityDebugCellHeads[base + 2u], coord.z);
+  atomicAdd(&localityDebugCellHeads[base + 3u], 1u);
+}
+
+@compute @workgroup_size(256)
+fn particleLocalityDebugScanCells(
+  @builtin(global_invocation_id) id: vec3<u32>,
+  @builtin(local_invocation_index) lane: u32,
+  @builtin(workgroup_id) group: vec3<u32>
+) {
+  let sampleCount = atomicLoad(&localityDebugCellHeads[id.x * 4u + 3u]);
+  let count = select(0u, 1u, sampleCount > 0u);
+  localityDebugScan[lane] = count;
+  workgroupBarrier();
+  for (var offset = 1u; offset < 256u; offset *= 2u) {
+    var previous = 0u;
+    if (lane >= offset) {
+      previous = localityDebugScan[lane - offset];
+    }
+    workgroupBarrier();
+    localityDebugScan[lane] += previous;
+    workgroupBarrier();
+  }
+  localityDebugCellOffsets[id.x] = localityDebugScan[lane] - count;
+  if (lane == 255u) {
+    localityDebugCellOffsets[262144u + group.x] = localityDebugScan[lane];
+  }
+}
+
+@compute @workgroup_size(256)
+fn particleLocalityDebugScanGroups(
+  @builtin(local_invocation_index) lane: u32
+) {
+  var original: array<u32, 4>;
+  for (var batch = 0u; batch < 4u; batch++) {
+    let i = lane + batch * 256u;
+    original[batch] = localityDebugCellOffsets[262144u + i];
+    localityDebugGroupScan[i] = original[batch];
+  }
+  workgroupBarrier();
+  for (var offset = 1u; offset < 1024u; offset *= 2u) {
+    var previous: array<u32, 4>;
+    for (var batch = 0u; batch < 4u; batch++) {
+      let i = lane + batch * 256u;
+      previous[batch] = 0u;
+      if (i >= offset) {
+        previous[batch] = localityDebugGroupScan[i - offset];
+      }
+    }
+    workgroupBarrier();
+    for (var batch = 0u; batch < 4u; batch++) {
+      localityDebugGroupScan[lane + batch * 256u] += previous[batch];
+    }
+    workgroupBarrier();
+  }
+  for (var batch = 0u; batch < 4u; batch++) {
+    let i = lane + batch * 256u;
+    localityDebugCellOffsets[262144u + i] =
+      localityDebugGroupScan[i] - original[batch];
+  }
+}
+
+@compute @workgroup_size(256)
+fn particleLocalityDebugCombineCells(
+  @builtin(global_invocation_id) id: vec3<u32>
+) {
+  let start =
+    localityDebugCellOffsets[id.x] +
+    localityDebugCellOffsets[262144u + id.x / 256u];
+  localityDebugCellOffsets[id.x] = start;
+}
+
+@compute @workgroup_size(256)
+fn particleLocalityDebugScatterVolumeMain(
+  @builtin(global_invocation_id) id: vec3<u32>
+) {
+  let key = id.x;
+  if (key >= 262144u) { return; }
+  let sampleCount = atomicLoad(&localityDebugCellHeads[key * 4u + 3u]);
+  if (sampleCount == 0u) { return; }
+  localityDebugVolumeOrder[localityDebugCellOffsets[key]] = key;
+}
+
+@compute @workgroup_size(1)
+fn particleLocalityDebugFinalizeDraw() {
+  let last = 262143u;
+  let lastOccupied = select(
+    0u,
+    1u,
+    atomicLoad(&localityDebugCellHeads[last * 4u + 3u]) > 0u
+  );
+  let occupiedCount = localityDebugCellOffsets[last] + lastOccupied;
+  localityDebugDrawIndirect[0] =
+    select((occupiedCount - 1u) * 2u, 0u, occupiedCount < 2u);
+  localityDebugDrawIndirect[1] = 1u;
+  localityDebugDrawIndirect[2] = 0u;
+  localityDebugDrawIndirect[3] = 0u;
+}
+
+fn particleLocalityDebugMortonPosition(address: u32) -> vec3<f32> {
+  var coord = vec3<u32>(0u);
+  for (var bit = 0u; bit < 6u; bit = bit + 1u) {
+    coord.x = coord.x | (((address >> (bit * 3u)) & 1u) << bit);
+    coord.y = coord.y | (((address >> (bit * 3u + 1u)) & 1u) << bit);
+    coord.z = coord.z | (((address >> (bit * 3u + 2u)) & 1u) << bit);
+  }
+  var position =
+    (vec3<f32>(coord) + vec3<f32>(0.5)) / 64.0 - vec3<f32>(0.5);
+
+  let q = normalize(particleConfig.encodingRotation);
+  let x = q.x;
+  let y = q.y;
+  let z = q.z;
+  let w = q.w;
+  let xx = x * x;
+  let yy = y * y;
+  let zz = z * z;
+  let xy = x * y;
+  let xz = x * z;
+  let yz = y * z;
+  let wx = w * x;
+  let wy = w * y;
+  let wz = w * z;
+  let row0 = vec3<f32>(
+    1.0 - 2.0 * (yy + zz),
+    2.0 * (xy - wz),
+    2.0 * (xz + wy)
+  );
+  let row1 = vec3<f32>(
+    2.0 * (xy + wz),
+    1.0 - 2.0 * (xx + zz),
+    2.0 * (yz - wx)
+  );
+  let row2 = vec3<f32>(
+    2.0 * (xz - wy),
+    2.0 * (yz + wx),
+    1.0 - 2.0 * (xx + yy)
+  );
+  let rowExtent = vec3<f32>(
+    dot(abs(row0), vec3<f32>(1.0)),
+    dot(abs(row1), vec3<f32>(1.0)),
+    dot(abs(row2), vec3<f32>(1.0))
+  );
+  let enclosingScale = max(max(rowExtent.x, rowExtent.y), rowExtent.z);
+  position = position * enclosingScale;
+
+  let inverseQv = -q.xyz;
+  let twiceCross = 2.0 * cross(inverseQv, position);
+  position =
+    position + q.w * twiceCross + cross(inverseQv, twiceCross);
+  return position;
+}
+
+fn particleLocalityDebugQ18Position(address: u32) -> vec3<f32> {
+  var coordinate: array<u32, 6>;
+  for (var axis = 0u; axis < 6u; axis = axis + 1u) {
+    var value = 0u;
+    for (var level = 0u; level < 3u; level = level + 1u) {
+      value = value |
+        (((address >> (level * 6u + axis)) & 1u) << level);
+    }
+    coordinate[axis] = value;
+  }
+
+  // The six golden axes form a tight frame: A^T A = 2I. Therefore the
+  // least-squares inverse of six projected coordinates is exactly 1/2 A^T.
+  let halfProjectionSpan = 0.6881909602355868;
+  var position = vec3<f32>(0.0);
+  for (var axis = 0u; axis < 6u; axis = axis + 1u) {
+    let projected =
+      (((f32(coordinate[axis]) + 0.5 - particleQ18Phase(axis)) / 8.0) -
+        0.5) * 2.0 * halfProjectionSpan;
+    position = position + particleQ18Axis(axis) * projected * 0.5;
+  }
+
+  // The encoder rotates world -> Q18 frame. Decode back to world/debug space.
+  let q = normalize(particleConfig.encodingRotation);
+  let inverseQv = -q.xyz;
+  let twiceCross = 2.0 * cross(inverseQv, position);
+  return position + q.w * twiceCross + cross(inverseQv, twiceCross);
+}
+
+fn particleLocalityDebugProject(position: vec3<f32>) -> vec4<f32> {
+  let cy = 0.7648421873;
+  let sy = 0.6442176872;
+  let cx = 0.9004471024;
+  let sx = 0.4349655341;
+  let yawed = vec3<f32>(
+    cy * position.x + sy * position.z,
+    position.y,
+    -sy * position.x + cy * position.z
+  );
+  let viewed = vec3<f32>(
+    yawed.x,
+    cx * yawed.y - sx * yawed.z,
+    sx * yawed.y + cx * yawed.z
+  );
+  let depth = viewed.z + 2.15;
+  let perspective = 1.45 / max(depth, 0.35);
+  return vec4<f32>(
+    viewed.x * perspective,
+    viewed.y * perspective,
+    clamp(depth / 4.0, 0.0, 1.0),
+    1.0
+  );
+}
+
+struct ParticleLocalityDebugVertexOut {
+  @builtin(position) position: vec4<f32>,
+  @location(0) color: vec3<f32>,
+};
+
+@vertex
+fn particleLocalityDebugVertex(
+  @builtin(vertex_index) vertexIndex: u32
+) -> ParticleLocalityDebugVertexOut {
+  let address = min(vertexIndex, 262143u);
+  let mode = particleLocalityDebugConfig.control.x;
+  var position = particleLocalityDebugMortonPosition(address);
+  if (mode != 0u) {
+    position = particleLocalityDebugQ18Position(address);
+    position = position * 0.72;
+  }
+
+  let t = f32(address) / 262143.0;
+  var out: ParticleLocalityDebugVertexOut;
+  out.position = particleLocalityDebugProject(position);
+  out.color = spectralZucconi6(t);
+  return out;
+}
+
+@fragment
+fn particleLocalityDebugFragment(
+  input: ParticleLocalityDebugVertexOut
+) -> @location(0) vec4<f32> {
+  return vec4<f32>(input.color * 0.92 + vec3<f32>(0.03), 0.24);
+}
+
+struct ParticleLocalityWorldVertexOut {
+  @builtin(position) position: vec4<f32>,
+  @location(0) colorAlpha: vec4<f32>,
+  @location(1) viewDepth: f32,
+};
+
+fn particleLocalityWorldProject(
+  world: vec3<f32>,
+  colorAlpha: vec4<f32>,
+  valid: bool
+) -> ParticleLocalityWorldVertexOut {
+  var out: ParticleLocalityWorldVertexOut;
+  if (!valid) {
+    out.position = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+    out.colorAlpha = vec4<f32>(0.0);
+    out.viewDepth = -1.0;
+    return out;
+  }
+
+  let relative = world - activeCamera.positionClearance.xyz;
+  let viewDepth = dot(relative, config.cameraForward.xyz);
+  let tanY = max(tan(config.fovY * 0.5), 1e-6);
+  let aspect =
+    f32(config.resolution.x) / max(f32(config.resolution.y), 1.0);
+  out.position = vec4<f32>(
+    dot(relative, config.cameraRight.xyz) / (tanY * aspect),
+    dot(relative, config.cameraUp.xyz) / tanY,
+    viewDepth * 0.5,
+    viewDepth
+  );
+  out.colorAlpha = colorAlpha;
+  out.viewDepth = viewDepth;
+  return out;
+}
+
+@vertex
+fn particleLocalityWorldVertex(
+  @builtin(vertex_index) vertexIndex: u32
+) -> ParticleLocalityWorldVertexOut {
+  let curveKind = particleLocalityDebugConfig.control.y;
+  let maxAddressGap = max(particleLocalityDebugConfig.control.z, 1u);
+  let segment = vertexIndex >> 1u;
+  let endpoint = vertexIndex & 1u;
+
+  var world = vec3<f32>(0.0);
+  var key = 0u;
+  var otherKey = 0u;
+  var valid = true;
+
+  if (curveKind == 0u) {
+    let slot = min(segment + endpoint, 262143u);
+    let otherSlot = min(segment + (1u - endpoint), 262143u);
+    key = localityDebugVolumeOrderRead[slot];
+    otherKey = localityDebugVolumeOrderRead[otherSlot];
+    let statsBase = key * 4u;
+    let sampleCount = localityDebugCellStatsRead[statsBase + 3u];
+    valid = sampleCount > 0u;
+    if (valid) {
+      let meanCoord = vec3<f32>(
+        f32(localityDebugCellStatsRead[statsBase]),
+        f32(localityDebugCellStatsRead[statsBase + 1u]),
+        f32(localityDebugCellStatsRead[statsBase + 2u])
+      ) / f32(sampleCount);
+      let unit = (meanCoord + vec3<f32>(0.5)) / 64.0;
+      world = mix(
+        particleConfig.volumeMin.xyz,
+        particleConfig.volumeMax.xyz,
+        unit
+      );
+    }
+  } else {
+    let count = particleConfig.control.x;
+    if (count < 2u || segment >= count - 1u) {
+      valid = false;
+    } else {
+      let slot = segment + endpoint;
+      let otherSlot = segment + (1u - endpoint);
+      let index = particleDebugOrder[slot];
+      let otherIndex = particleDebugOrder[otherSlot];
+      valid =
+        index < count &&
+        otherIndex < count &&
+        particleDebugStates[index].positionRadius.w > 0.0 &&
+        particleDebugStates[otherIndex].positionRadius.w > 0.0;
+      if (valid) {
+        world = particleDebugStates[index].positionRadius.xyz;
+        key = particleDebugSortedKeys[slot];
+        otherKey = particleDebugSortedKeys[otherSlot];
+      }
+    }
+  }
+
+  let gap = select(otherKey - key, key - otherKey, key > otherKey);
+  valid = valid && gap > 0u && gap <= maxAddressGap;
+  let t = f32(key) / 262143.0;
+  let spectral = spectralZucconi6(t);
+  let addressColor = spectral * 0.92 + vec3<f32>(0.06);
+  let colorAlpha = select(
+    vec4<f32>(addressColor, 0.58),
+    vec4<f32>(addressColor, 0.92),
+    curveKind != 0u
+  );
+  return particleLocalityWorldProject(world, colorAlpha, valid);
+}
+
+@fragment
+fn particleLocalityWorldFragment(
+  input: ParticleLocalityWorldVertexOut
+) -> @location(0) vec4<f32> {
+  if (input.viewDepth <= max(config.nearPlane, 0.00001)) {
+    discard;
+  }
+  return input.colorAlpha;
+}
+
 fn particleCollisionSample(position: vec3<f32>) -> vec2<f32> {
   let mask = particleConfig.control.y;
   var distance = 1e6;
@@ -5978,7 +6717,7 @@ fn particleSurfaceGraphEqualization(
 
   for (var slot = 0u; slot < PARTICLE_NEIGHBOR_SLOTS; slot = slot + 1u) {
     if (slot >= requested) { break; }
-    let neighbor = particleNeighbors[base + slot];
+    let neighbor = particleNeighborIndexAt(base + slot);
     if (
       neighbor == PARTICLE_EMPTY ||
       neighbor == index ||
@@ -6259,15 +6998,14 @@ fn particleResetMain(@builtin(global_invocation_id) id: vec3<u32>) {
     );
     velocity = outward * initialSpeed;
   } else {
-    let margin = extent * 0.08;
-    let innerMin = particleConfig.volumeMin.xyz + margin;
-    let innerExtent = max(extent - margin * 2.0, vec3<f32>(1e-5));
+    // Neighborhood research initialization: fill the complete configured
+    // volume with no hidden inset/margin bias.
     let random = vec3<f32>(
       particleRandom01(index * 3u + 1u),
       particleRandom01(index * 3u + 2u),
       particleRandom01(index * 3u + 3u)
     );
-    position = innerMin + random * innerExtent;
+    position = particleConfig.volumeMin.xyz + random * extent;
   }
 
   particleStates[index] = ParticleState(
@@ -6278,6 +7016,24 @@ fn particleResetMain(@builtin(global_invocation_id) id: vec3<u32>) {
   particleIntrinsicIdentity[index] = intrinsicIdentity;
   particleAgentState[index] = vec4<f32>(intrinsicIdentity.rgb, 0.5);
   particleTopologyState[index] = vec4<f32>(0.0, 1.0, 0.0, 0.0);
+  let valenceSeed = u32(round(particleConfig.valenceControl.x)) != 0u &&
+    particleConfig.crystalMaterial.x < 0.5;
+  var initialFrame = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+  if (valenceSeed) {
+    let u = particleRandom01(index * 13u + 17u);
+    let v = particleRandom01(index * 13u + 31u);
+    let w = particleRandom01(index * 13u + 53u);
+    let t1 = 6.283185307179586 * v;
+    let t2 = 6.283185307179586 * w;
+    let left = sqrt(max(1.0 - u, 0.0));
+    let right = sqrt(max(u, 0.0));
+    initialFrame = vec4<f32>(
+      left * sin(t1), left * cos(t1),
+      right * sin(t2), right * cos(t2));
+  }
+  particleCrystalFrame[index] = initialFrame;
+  particleBondOrder[index] = vec2<f32>(0.0);
+  particleBondOrderScratch[index] = vec2<f32>(0.0);
 
   let base = index * PARTICLE_NEIGHBOR_SLOTS;
   for (var slot = 0u; slot < PARTICLE_NEIGHBOR_SLOTS; slot = slot + 1u) {
@@ -6525,7 +7281,7 @@ fn particleTopologyMain(@builtin(global_invocation_id) id: vec3<u32>) {
 
   for (var slot = 0u; slot < PARTICLE_NEIGHBOR_SLOTS; slot = slot + 1u) {
     if (slot >= requested) { break; }
-    let neighbor = particleNeighbors[base + slot];
+    let neighbor = particleNeighborIndexAt(base + slot);
     if (
       neighbor == PARTICLE_EMPTY ||
       neighbor == index ||
@@ -6605,7 +7361,7 @@ fn particleAgentCommunicateMain(@builtin(global_invocation_id) id: vec3<u32>) {
 
   for (var slot = 0u; slot < PARTICLE_NEIGHBOR_SLOTS; slot = slot + 1u) {
     if (slot >= requested) { break; }
-    let neighbor = particleNeighbors[base + slot];
+    let neighbor = particleNeighborIndexAt(base + slot);
     if (
       neighbor == PARTICLE_EMPTY ||
       neighbor == index ||
@@ -6697,7 +7453,7 @@ fn particleLightTransportMain(@builtin(global_invocation_id) id: vec3<u32>) {
 
   for (var slot = 0u; slot < PARTICLE_NEIGHBOR_SLOTS; slot = slot + 1u) {
     if (slot >= requested) { break; }
-    let neighbor = particleNeighbors[base + slot];
+    let neighbor = particleNeighborIndexAt(base + slot);
     if (
       neighbor == PARTICLE_EMPTY ||
       neighbor == index ||
@@ -6768,6 +7524,1279 @@ fn particleAgentCommitMain(@builtin(global_invocation_id) id: vec3<u32>) {
   particleAgentState[index] = particleAgentScratch[index];
 }
 
+const PARTICLE_TETRA_SYMMETRY: array<vec4<f32>, 12> = array<vec4<f32>, 12>(
+  vec4<f32>(0.0,0.0,0.0,1.0), vec4<f32>(1.0,0.0,0.0,0.0),
+  vec4<f32>(0.0,1.0,0.0,0.0), vec4<f32>(0.0,0.0,1.0,0.0),
+  vec4<f32>(-0.5,-0.5,-0.5,0.5), vec4<f32>(-0.5,-0.5,0.5,0.5),
+  vec4<f32>(-0.5,0.5,-0.5,0.5), vec4<f32>(-0.5,0.5,0.5,0.5),
+  vec4<f32>(0.5,-0.5,-0.5,0.5), vec4<f32>(0.5,-0.5,0.5,0.5),
+  vec4<f32>(0.5,0.5,-0.5,0.5), vec4<f32>(0.5,0.5,0.5,0.5)
+);
+const PARTICLE_OCTA_SYMMETRY: array<vec4<f32>, 24> = array<vec4<f32>, 24>(
+  vec4<f32>(0.,0.,1.,0.),vec4<f32>(0.,1.,0.,0.),vec4<f32>(1.,0.,0.,0.),vec4<f32>(0.,0.,0.,1.),
+  vec4<f32>(0.,0.707106781,-0.707106781,0.),vec4<f32>(0.,0.707106781,0.707106781,0.),
+  vec4<f32>(0.707106781,0.,0.,0.707106781),vec4<f32>(-0.707106781,0.,0.,0.707106781),
+  vec4<f32>(0.707106781,-0.707106781,0.,0.),vec4<f32>(0.,0.,0.707106781,0.707106781),
+  vec4<f32>(0.,0.,-0.707106781,0.707106781),vec4<f32>(0.707106781,0.707106781,0.,0.),
+  vec4<f32>(0.5,-0.5,0.5,0.5),vec4<f32>(-0.5,0.5,0.5,0.5),vec4<f32>(0.5,0.5,-0.5,0.5),
+  vec4<f32>(-0.5,-0.5,-0.5,0.5),vec4<f32>(0.5,-0.5,-0.5,0.5),vec4<f32>(-0.5,-0.5,0.5,0.5),
+  vec4<f32>(-0.5,0.5,-0.5,0.5),vec4<f32>(0.5,0.5,0.5,0.5),
+  vec4<f32>(0.707106781,0.,-0.707106781,0.),vec4<f32>(0.,-0.707106781,0.,0.707106781),
+  vec4<f32>(0.707106781,0.,0.707106781,0.),vec4<f32>(0.,0.707106781,0.,0.707106781)
+);
+const PARTICLE_ICOSA_SYMMETRY: array<vec4<f32>, 60> = array<vec4<f32>, 60>(
+  vec4<f32>(0.,0.,0.,1.),vec4<f32>(0.,-0.309016994,-0.809016994,0.5),vec4<f32>(0.,0.309016994,0.809016994,0.5),vec4<f32>(0.,1.,0.,0.),
+  vec4<f32>(-0.809016994,-0.5,0.,0.309016994),vec4<f32>(-0.809016994,0.5,0.,0.309016994),vec4<f32>(0.,0.,1.,0.),
+  vec4<f32>(0.309016994,0.,-0.5,0.809016994),vec4<f32>(0.309016994,0.,0.5,0.809016994),vec4<f32>(1.,0.,0.,0.),
+  vec4<f32>(0.5,0.809016994,-0.309016994,0.),vec4<f32>(0.5,-0.809016994,0.309016994,0.),vec4<f32>(-0.309016994,0.,-0.5,0.809016994),
+  vec4<f32>(0.,0.5,0.309016994,0.809016994),vec4<f32>(0.309016994,0.5,0.809016994,0.),vec4<f32>(0.5,0.809016994,0.309016994,0.),
+  vec4<f32>(-0.309016994,0.809016994,0.,0.5),vec4<f32>(-0.809016994,0.,-0.309016994,0.5),vec4<f32>(0.,0.309016994,-0.809016994,0.5),
+  vec4<f32>(0.5,0.,0.809016994,0.309016994),vec4<f32>(0.5,0.309016994,0.,0.809016994),vec4<f32>(0.809016994,0.5,0.,0.309016994),
+  vec4<f32>(0.809016994,-0.309016994,0.5,0.),vec4<f32>(0.,0.809016994,-0.5,0.309016994),vec4<f32>(-0.309016994,0.,0.5,0.809016994),
+  vec4<f32>(0.,-0.5,-0.309016994,0.809016994),vec4<f32>(0.309016994,-0.5,-0.809016994,0.),vec4<f32>(0.5,-0.809016994,-0.309016994,0.),
+  vec4<f32>(-0.309016994,-0.809016994,0.,0.5),vec4<f32>(-0.809016994,0.,0.309016994,0.5),vec4<f32>(0.,-0.309016994,0.809016994,0.5),
+  vec4<f32>(0.5,0.,-0.809016994,0.309016994),vec4<f32>(0.5,-0.309016994,0.,0.809016994),vec4<f32>(0.809016994,-0.5,0.,0.309016994),
+  vec4<f32>(0.809016994,0.309016994,-0.5,0.),vec4<f32>(0.,-0.809016994,0.5,0.309016994),vec4<f32>(0.,0.5,-0.309016994,0.809016994),
+  vec4<f32>(-0.5,0.,-0.809016994,0.309016994),vec4<f32>(0.5,0.5,0.5,0.5),vec4<f32>(0.309016994,0.809016994,0.,0.5),
+  vec4<f32>(0.809016994,0.309016994,0.5,0.),vec4<f32>(-0.5,0.5,-0.5,0.5),vec4<f32>(0.,-0.5,0.309016994,0.809016994),
+  vec4<f32>(-0.5,0.,0.809016994,0.309016994),vec4<f32>(0.5,-0.5,-0.5,0.5),vec4<f32>(0.309016994,-0.809016994,0.,0.5),
+  vec4<f32>(0.809016994,-0.309016994,-0.5,0.),vec4<f32>(-0.5,-0.5,0.5,0.5),vec4<f32>(0.,0.809016994,0.5,0.309016994),
+  vec4<f32>(-0.5,0.309016994,0.,0.809016994),vec4<f32>(-0.5,-0.5,-0.5,0.5),vec4<f32>(0.809016994,0.,0.309016994,0.5),
+  vec4<f32>(0.309016994,-0.5,0.809016994,0.),vec4<f32>(0.5,0.5,-0.5,0.5),vec4<f32>(0.,-0.809016994,-0.5,0.309016994),
+  vec4<f32>(-0.5,-0.309016994,0.,0.809016994),vec4<f32>(-0.5,0.5,0.5,0.5),vec4<f32>(0.809016994,0.,-0.309016994,0.5),
+  vec4<f32>(0.309016994,0.5,-0.809016994,0.),vec4<f32>(0.5,-0.5,0.5,0.5)
+);
+fn particleCrystalQuatMul(a: vec4<f32>, b: vec4<f32>) -> vec4<f32> {
+  return vec4<f32>(
+    a.w*b.xyz + b.w*a.xyz + cross(a.xyz,b.xyz),
+    a.w*b.w - dot(a.xyz,b.xyz)
+  );
+}
+fn particleFieldSymmetryCount(mode: u32) -> u32 {
+  if (mode == 1u) { return 12u; }
+  if (mode >= 2u && mode <= 4u) { return 24u; }
+  return 60u;
+}
+fn particleFieldSymmetry(mode: u32, index: u32) -> vec4<f32> {
+  if (mode == 1u) { return PARTICLE_TETRA_SYMMETRY[index % 12u]; }
+  if (mode >= 2u && mode <= 4u) { return PARTICLE_OCTA_SYMMETRY[index % 24u]; }
+  return PARTICLE_ICOSA_SYMMETRY[index % 60u];
+}
+fn particleAlignEquivalentFieldFrame(
+  reference0: vec4<f32>, candidate0: vec4<f32>, mode: u32
+) -> vec4<f32> {
+  let reference = normalize(reference0);
+  let candidate = normalize(candidate0);
+  let count = particleFieldSymmetryCount(mode);
+  var best = candidate;
+  var bestScore = -1.0;
+  for (var k = 0u; k < 60u; k++) {
+    if (k >= count) { break; }
+    var q = normalize(particleCrystalQuatMul(candidate, particleFieldSymmetry(mode,k)));
+    let signedDot = dot(reference,q);
+    if (signedDot < 0.0) { q = -q; }
+    let score = abs(signedDot);
+    if (score > bestScore) { bestScore = score; best = q; }
+  }
+  return best;
+}
+
+fn particleCrystalQuatConjugate(q0: vec4<f32>) -> vec4<f32> {
+  let q = normalize(q0);
+  return vec4<f32>(-q.xyz, q.w);
+}
+
+fn particleGrainMisorientation(
+  qi0: vec4<f32>, qj0: vec4<f32>, mode: u32
+) -> vec4<f32> {
+  let qi = normalize(qi0);
+  let qj = particleAlignEquivalentFieldFrame(qi, qj0, mode);
+  var relative = normalize(
+    particleCrystalQuatMul(particleCrystalQuatConjugate(qi), qj)
+  );
+  if (relative.w < 0.0) { relative = -relative; }
+  let sinHalf = length(relative.xyz);
+  let angle = 2.0 * atan2(sinHalf, max(relative.w, 1e-8));
+  let axisLocal = select(
+    vec3<f32>(0.0),
+    relative.xyz / max(sinHalf, 1e-8),
+    sinHalf > 1e-8
+  );
+  let axisWorld = particleCrystalQuatRotate(qi, axisLocal);
+  return vec4<f32>(axisWorld, angle);
+}
+
+fn particleCrystalQuatRotate(q0: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
+  let q = normalize(q0);
+  let twiceCross = 2.0 * cross(q.xyz, v);
+  return v + q.w * twiceCross + cross(q.xyz, twiceCross);
+}
+
+fn particleCrystalQuatInverseRotate(q0: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
+  let q = normalize(q0);
+  let inverseV = -q.xyz;
+  let twiceCross = 2.0 * cross(inverseV, v);
+  return v + q.w * twiceCross + cross(inverseV, twiceCross);
+}
+
+fn particleCrystalIntegrateFrame(
+  q0: vec4<f32>,
+  angularVelocity: vec3<f32>,
+  dt: f32
+) -> vec4<f32> {
+  let q = normalize(q0);
+  let qdot = vec4<f32>(
+    q.w * angularVelocity + cross(angularVelocity, q.xyz),
+    -dot(angularVelocity, q.xyz)
+  ) * 0.5;
+  return normalize(q + qdot * dt);
+}
+
+
+// Polytope support functions and exact piecewise gradients from the user's GLSL.
+// 1 tetra, 2 cube, 3 rhombic dodeca, 4 octa, 5 icosa, 6 dodeca,
+// 7 rhombic triaconta, 8 truncated icosa.
+fn particlePolytopeSupport(point: vec3<f32>, mode: u32) -> vec4<f32> {
+  let k = 0.30901699437;
+  let q = 0.80901699437;
+  let a = 0.8660254037844386;
+  let p = select(abs(point), point, mode == 1u);
+  let signP = select(vec3<f32>(-1.0), vec3<f32>(1.0), point >= vec3<f32>(0.0));
+  if (mode == 4u) {
+    return vec4<f32>(signP * 0.5, dot(abs(point), vec3<f32>(0.5)) + 2.0);
+  }
+  var normals: array<vec3<f32>, 6>;
+  var count = 0u;
+  if (mode == 1u) {
+    normals[0] = vec3<f32>(-a, a, a) / 1.5;
+    normals[1] = vec3<f32>(a, -a, a) / 1.5;
+    normals[2] = vec3<f32>(a, a, -a) / 1.5;
+    normals[3] = vec3<f32>(-a, -a, -a) / 1.5;
+    count = 4u;
+  } else if (mode == 2u) {
+    normals[0] = vec3<f32>(1.0, 0.0, 0.0);
+    normals[1] = vec3<f32>(0.0, 1.0, 0.0);
+    normals[2] = vec3<f32>(0.0, 0.0, 1.0);
+    count = 3u;
+  } else if (mode == 3u) {
+    normals[0] = vec3<f32>(0.0, a, a);
+    normals[1] = vec3<f32>(a, 0.0, a);
+    normals[2] = vec3<f32>(a, a, 0.0);
+    count = 3u;
+  } else if (mode == 5u) {
+    normals[0] = vec3<f32>(0.0, k, q);
+    normals[1] = vec3<f32>(0.5, 0.5, 0.5);
+    normals[2] = vec3<f32>(q, 0.0, k);
+    normals[3] = vec3<f32>(k, q, 0.0);
+    count = 4u;
+  } else if (mode == 6u) {
+    normals[0] = vec3<f32>(0.5, 0.0, q);
+    normals[1] = vec3<f32>(q, 0.5, 0.0);
+    normals[2] = vec3<f32>(0.0, q, 0.5);
+    count = 3u;
+  } else if (mode == 7u || mode == 8u) {
+    normals[0] = vec3<f32>(1.0, 0.0, 0.0);
+    normals[1] = vec3<f32>(0.0, 1.0, 0.0);
+    normals[2] = vec3<f32>(0.0, 0.0, 1.0);
+    normals[3] = vec3<f32>(q, k, 0.5);
+    normals[4] = vec3<f32>(k, 0.5, q);
+    normals[5] = vec3<f32>(0.5, q, k);
+    count = 6u;
+  }
+  var value = -1e20;
+  var gradient = vec3<f32>(0.0);
+  for (var n = 0u; n < count; n++) {
+    let test = dot(p, normals[n]);
+    if (test > value) { value = test; gradient = normals[n]; }
+  }
+  if (mode == 8u) {
+    let secondary = array<vec3<f32>, 3>(
+      vec3<f32>(0.5, 0.0, q),
+      vec3<f32>(q, 0.5, 0.0),
+      vec3<f32>(0.0, q, 0.5));
+    var second = -1e20;
+    var secondGrad = vec3<f32>(0.0);
+    for (var n = 0u; n < 3u; n++) {
+      let test = dot(p, secondary[n]);
+      if (test > second) { second = test; secondGrad = secondary[n]; }
+    }
+    if (second > value - 0.125) {
+      value = second - 0.125;
+      gradient = secondGrad;
+    } else {
+      value -= 0.25;
+    }
+  }
+  if (mode != 1u) { gradient *= signP; }
+  return vec4<f32>(gradient, value);
+}
+
+struct ParticleValenceSample {
+  value: f32,
+  gradient: vec3<f32>,
+};
+fn particleValenceSample(
+  directionLocal0: vec3<f32>,
+  mode: u32,
+  bondLength: f32
+) -> ParticleValenceSample {
+  // The polytope is now purely angular. Radial equilibrium belongs to the
+  // shared material Bond Length in graphDynamics.w.
+  let directionLocal =
+    directionLocal0 / max(length(directionLocal0), 1e-9);
+  let p = directionLocal * bondLength;
+  let support = particlePolytopeSupport(p, mode);
+  let difference = support.w - bondLength;
+  let side = select(-1.0, 1.0, difference >= 0.0);
+  let interpolant = clamp(particleConfig.valenceParams.x, 0.0, 1.0);
+  let weight = max(particleConfig.valenceParams.y, 0.0);
+  let value = weight * interpolant * abs(difference);
+  let gradient =
+    weight * interpolant * side * (support.xyz - directionLocal);
+  return ParticleValenceSample(value, gradient);
+}
+
+struct ParticleValencePair {
+  force: vec3<f32>,
+  torque: vec3<f32>,
+  compatibility: f32,
+  grainCompatibility: f32,
+};
+
+fn particleValenceLegacySample(
+  p: vec3<f32>, mode: u32
+) -> ParticleValenceSample {
+  let support = particlePolytopeSupport(p, mode);
+  let distance = length(p);
+  let unit = p / max(distance, 1e-9);
+  let interpolant = clamp(particleConfig.valenceParams.x, 0.0, 1.0);
+  let weight = max(particleConfig.valenceParams.y, 0.0);
+  let difference = support.w - distance;
+  let side = select(-1.0, 1.0, difference >= 0.0);
+  // v45 stored valenceRadius. v46 migrated its Gaussian sigma into
+  // valenceParams.z as 0.35 * radius; invert that migration here so old
+  // configurations recover the exact pre-unification zero surface.
+  let legacyRadius = max(particleConfig.valenceParams.z / 0.35, 1e-5);
+  let value =
+    weight * mix(distance, abs(difference), interpolant) - legacyRadius;
+  let gradient = weight * (
+    (1.0 - interpolant) * unit +
+    interpolant * side * (support.xyz - unit)
+  );
+  return ParticleValenceSample(value, gradient);
+}
+
+fn particleValenceLegacyPairForFirst(
+  delta: vec3<f32>, qi: vec4<f32>, qj: vec4<f32>,
+  mode: u32, cutoff: f32, stiffness: f32, torsionGate: f32
+) -> ParticleValencePair {
+  let r = length(delta);
+  let cutoffSafe = max(cutoff, 1e-6);
+  if (r <= 1e-9 || r >= cutoffSafe) {
+    return ParticleValencePair(
+      vec3<f32>(0.0), vec3<f32>(0.0), 0.0, 0.0
+    );
+  }
+  let a = particleValenceLegacySample(
+    particleCrystalQuatInverseRotate(qi, delta), mode);
+  let b = particleValenceLegacySample(
+    particleCrystalQuatInverseRotate(qj, -delta), mode);
+  let t = r / cutoffSafe;
+  let window = 1.0 - t*t;
+  let envelope = window * window;
+  let derivative = -4.0 * t * window / cutoffSafe;
+  let sigma = max(particleConfig.valenceParams.z, 1e-5);
+  let wellA = exp(-0.5 * pow(a.value / sigma, 2.0));
+  let wellB = exp(-0.5 * pow(b.value / sigma, 2.0));
+  let baseEnergy =
+    -0.5 * stiffness * sigma * sigma * (wellA + wellB);
+  let first =
+    0.5 * stiffness * envelope * wellA * a.value *
+    particleCrystalQuatRotate(qi, a.gradient);
+  let second =
+    0.5 * stiffness * envelope * wellB * b.value *
+    particleCrystalQuatRotate(qj, b.gradient);
+  let compatibility =
+    envelope * sqrt(max(wellA * wellB, 0.0));
+
+  let direction = delta / r;
+  let grainError = particleGrainMisorientation(qi, qj, mode);
+  let grainWidth = max(particleConfig.valenceGrain.y, 1e-4);
+  let grainCompatibility =
+    exp(-0.5 * pow(grainError.w / grainWidth, 2.0));
+  let twistAngle =
+    grainError.w * dot(grainError.xyz, direction);
+  let torsionTorque =
+    direction *
+    (stiffness * max(particleConfig.valenceGrain.x, 0.0)) *
+    compatibility * clamp(torsionGate, 0.0, 1.0) * twistAngle;
+
+  return ParticleValencePair(
+    first - second + baseEnergy * derivative * direction,
+    cross(delta, first) + torsionTorque,
+    compatibility,
+    grainCompatibility
+  );
+}
+fn particleValencePairForFirst(
+  delta: vec3<f32>, qi: vec4<f32>, qj: vec4<f32>,
+  mode: u32, cutoff: f32, stiffness: f32, torsionGate: f32
+) -> ParticleValencePair {
+  if (
+    (particleConfig.renderControl.z &
+      PARTICLE_VALENCE_LEGACY_GEOMETRY) != 0u
+  ) {
+    return particleValenceLegacyPairForFirst(
+      delta, qi, qj, mode, cutoff, stiffness, torsionGate
+    );
+  }
+  let r = length(delta);
+  let bondLength = max(particleConfig.graphDynamics.w, 1e-6);
+  let sigma = max(particleConfig.valenceParams.z, 1e-5);
+  let cutoffSafe = max(cutoff, bondLength + sigma);
+  if (r <= 1e-9 || r >= cutoffSafe) {
+    return ParticleValencePair(
+      vec3<f32>(0.0), vec3<f32>(0.0), 0.0, 0.0
+    );
+  }
+
+  let direction = delta / r;
+  let a = particleValenceSample(
+    particleCrystalQuatInverseRotate(qi, direction),
+    mode, bondLength
+  );
+  let b = particleValenceSample(
+    particleCrystalQuatInverseRotate(qj, -direction),
+    mode, bondLength
+  );
+
+  // Keep cutoff taper flat through the equilibrium region. This is essential:
+  // the cutoff may reduce bond depth, but it must never move the zero-force
+  // radius away from Bond Length.
+  let taperStart = min(
+    bondLength + max(2.0 * sigma, bondLength * 0.25),
+    cutoffSafe - 1e-6
+  );
+  var envelope = 1.0;
+  var envelopeDerivative = 0.0;
+  if (r > taperStart) {
+    let span = max(cutoffSafe - taperStart, 1e-6);
+    let x = clamp((r - taperStart) / span, 0.0, 1.0);
+    envelope = 1.0 - x*x*(3.0 - 2.0*x);
+    envelopeDerivative = -6.0 * x * (1.0 - x) / span;
+  }
+
+  let radialError = r - bondLength;
+  let radialWell = exp(-0.5 * pow(radialError / sigma, 2.0));
+  let angularWellA = exp(-0.5 * pow(a.value / sigma, 2.0));
+  let angularWellB = exp(-0.5 * pow(b.value / sigma, 2.0));
+
+  // U = -1/2 k sigma^2 E(r) R(r) [A(q_i,d^) + B(q_j,-d^)].
+  // R has its exact minimum at the shared Bond Length.
+  let angularSum = angularWellA + angularWellB;
+  let radialWellDerivative =
+    -radialError * radialWell / (sigma * sigma);
+  let radialDerivative =
+    -0.5 * stiffness * sigma * sigma *
+    (envelopeDerivative * radialWell +
+      envelope * radialWellDerivative) *
+    angularSum;
+
+  // Angular gradients are projected onto the tangent plane of the bond
+  // direction, so polytope selectivity cannot change radial equilibrium.
+  let scale = bondLength / max(r, 1e-9);
+  let rawA = particleCrystalQuatRotate(qi, a.gradient);
+  let rawB = particleCrystalQuatRotate(qj, b.gradient);
+  let tangentA = rawA - direction * dot(rawA, direction);
+  let tangentB = rawB - direction * dot(rawB, direction);
+  let angularCoefficientA =
+    0.5 * stiffness * envelope * radialWell *
+    angularWellA * a.value;
+  let angularCoefficientB =
+    0.5 * stiffness * envelope * radialWell *
+    angularWellB * b.value;
+  let first = angularCoefficientA * scale * tangentA;
+  let second = angularCoefficientB * scale * tangentB;
+
+  let bondVector = direction * bondLength;
+  let compatibility =
+    envelope * radialWell *
+    sqrt(max(angularWellA * angularWellB, 0.0));
+
+  // A face/axis bond leaves one rotational degree of freedom unconstrained:
+  // roll about the bond itself. Align the complete frames modulo the actual
+  // polytope symmetry group, then penalize only that residual bond-axis twist.
+  let grainError = particleGrainMisorientation(qi, qj, mode);
+  let grainWidth = max(particleConfig.valenceGrain.y, 1e-4);
+  let grainCompatibility =
+    exp(-0.5 * pow(grainError.w / grainWidth, 2.0));
+  let twistAngle = grainError.w * dot(grainError.xyz, direction);
+  let torsionTorque =
+    direction *
+    (stiffness * max(particleConfig.valenceGrain.x, 0.0)) *
+    compatibility * clamp(torsionGate, 0.0, 1.0) * twistAngle;
+
+  let torqueFirst =
+    cross(bondVector, angularCoefficientA * rawA) + torsionTorque;
+
+  return ParticleValencePair(
+    first - second + radialDerivative * direction,
+    torqueFirst,
+    compatibility,
+    grainCompatibility
+  );
+}
+fn particleValenceTargetCoordination(mode: u32) -> f32 {
+  if (mode == 1u) { return 4.0; }   // tetrahedron faces
+  if (mode == 2u) { return 6.0; }   // cube faces
+  if (mode == 3u) { return 12.0; }  // rhombic dodecahedron faces
+  if (mode == 4u) { return 8.0; }   // octahedron faces
+  if (mode == 5u) { return 20.0; }  // icosahedron faces
+  if (mode == 6u) { return 12.0; }  // dodecahedron faces
+  return 24.0; // limited by the 24-neighbor graph for 30/32-face fields
+}
+
+@compute @workgroup_size(256)
+fn particleBondOrderCommitMain(@builtin(global_invocation_id) id: vec3<u32>) {
+  let index = id.x;
+  if (index >= particleConfig.control.x) { return; }
+  if (particleStates[index].positionRadius.w <= 0.0) {
+    particleBondOrder[index] = vec2<f32>(0.0);
+    particleBondOrderScratch[index] = vec2<f32>(0.0);
+    return;
+  }
+  particleBondOrder[index] =
+    clamp(particleBondOrderScratch[index], vec2<f32>(0.0), vec2<f32>(1.0));
+}
+
+// Only mutually listed neighbors participate, so evaluating a pair from
+// either endpoint yields equal opposite forces, and balanced orbital + spin torque.
+fn particleValenceReciprocal(i: u32, j: u32) -> bool {
+  for (var slot = 0u; slot < PARTICLE_NEIGHBOR_SLOTS; slot++) {
+    if (slot >= particleConfig.control.z) { break; }
+    let edge = particleNeighbors[j * PARTICLE_NEIGHBOR_SLOTS + slot];
+    if (edge != PARTICLE_EMPTY && particleEdgeIndex(edge) == i) {
+      return true;
+    }
+  }
+  return false;
+}
+
+@compute @workgroup_size(256)
+fn particleValenceRescaleMain(@builtin(global_invocation_id) id: vec3<u32>) {
+  let index = id.x;
+  if (index >= particleConfig.control.x) { return; }
+  let generation = abs(particleStates[index].velocityLife.w);
+  let old = particleValenceAngular[index];
+  if (
+    particleStates[index].positionRadius.w <= 0.0 ||
+    abs(old.w - generation) >= 0.01
+  ) {
+    return;
+  }
+  let scale = max(particleValenceContinuity.x, 0.0);
+  particleValenceAngular[index] = vec4<f32>(old.xyz * scale, old.w);
+}
+
+@compute @workgroup_size(256)
+fn particleValenceSpinMain(@builtin(global_invocation_id) id: vec3<u32>) {
+  let index = id.x;
+  if (index >= particleConfig.control.x) { return; }
+  let generation = abs(particleStates[index].velocityLife.w);
+  if (particleStates[index].positionRadius.w <= 0.0) {
+    particleValenceAngular[index] = vec4<f32>(0.0, 0.0, 0.0, generation);
+    return;
+  }
+  let dt = clamp(particleConfig.dynamics.x, 0.0, 0.05);
+  let old = particleValenceAngular[index];
+  var L = select(vec3<f32>(0.0), old.xyz, abs(old.w - generation) < 0.01);
+  L += dt * particleValenceTorque[index].xyz;
+  let grainOrder = clamp(particleBondOrder[index].y, 0.0, 1.0);
+  let spinDamping =
+    max(particleConfig.valenceControl.w, 0.0) +
+    max(particleConfig.valenceGrain.z, 0.0) *
+      pow(grainOrder, max(particleConfig.valenceBondOrder.y, 0.01));
+  L *= exp(-spinDamping * dt);
+  let inertia = max(particleConfig.valenceControl.z, 1e-8);
+  var omega = L / inertia;
+  // Numerical safety rail only: no leaf may rotate by more than 0.25 rad in
+  // one physics substep. This prevents low damping / transient parameter edits
+  // from accumulating a spin state that can destroy the neighborhood before
+  // damping has a chance to recover it.
+  let omegaMagnitude = length(omega);
+  let maxOmega = select(0.0, 0.25 / dt, dt > 1e-8);
+  if (omegaMagnitude > maxOmega && maxOmega > 0.0) {
+    omega *= maxOmega / omegaMagnitude;
+    L = omega * inertia;
+  }
+  var q = particleCrystalFrame[index];
+  if (dot(q,q) < 0.5) { q = vec4<f32>(0.0, 0.0, 0.0, 1.0); }
+  // The leaf owns its rotational frame. Hierarchy passes may add angular
+  // momentum later, but never overwrite orientation; that impulse naturally
+  // affects the next substep.
+  particleCrystalFrame[index] =
+    particleCrystalIntegrateFrame(q, omega, dt);
+  particleValenceAngular[index] = vec4<f32>(L, generation);
+}
+
+const PARTICLE_CRYSTAL_SIMPLE_CUBIC_SITE: array<u32, 64> = array<u32, 64>(
+  1u, 5u, 1u, 2u, 3u, 0u, 4u, 0u, 5u, 5u, 5u, 0u, 0u, 0u, 0u, 0u,
+  1u, 2u, 1u, 2u, 1u, 2u, 1u, 2u, 5u, 5u, 5u, 2u, 5u, 5u, 2u, 2u,
+  3u, 3u, 4u, 4u, 3u, 4u, 4u, 4u, 3u, 0u, 3u, 0u, 3u, 0u, 3u, 0u,
+  1u, 1u, 1u, 1u, 1u, 4u, 4u, 4u, 1u, 5u, 1u, 2u, 3u, 0u, 4u, 0u
+);
+
+const PARTICLE_CRYSTAL_BCC_SITE: array<u32, 64> = array<u32, 64>(
+  0u, 0u, 0u, 3u, 0u, 2u, 7u, 1u, 0u, 2u, 2u, 6u, 2u, 2u, 2u, 1u,
+  0u, 4u, 3u, 3u, 4u, 4u, 3u, 1u, 0u, 4u, 4u, 4u, 6u, 6u, 1u, 1u,
+  0u, 0u, 7u, 7u, 5u, 5u, 5u, 1u, 0u, 2u, 5u, 5u, 2u, 2u, 5u, 1u,
+  0u, 3u, 3u, 3u, 7u, 3u, 3u, 1u, 0u, 6u, 3u, 1u, 2u, 1u, 1u, 1u
+);
+
+const PARTICLE_CRYSTAL_DIAMOND_A_SITE: array<u32, 64> = array<u32, 64>(
+  0u, 1u, 2u, 1u, 0u, 0u, 2u, 3u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 3u,
+  1u, 1u, 1u, 1u, 1u, 1u, 2u, 3u, 1u, 1u, 1u, 1u, 0u, 1u, 3u, 3u,
+  2u, 2u, 2u, 2u, 2u, 2u, 2u, 3u, 0u, 0u, 2u, 3u, 0u, 0u, 0u, 3u,
+  2u, 1u, 2u, 2u, 2u, 3u, 2u, 3u, 0u, 1u, 2u, 3u, 0u, 3u, 3u, 3u
+);
+
+const PARTICLE_CRYSTAL_DIAMOND_B_SITE: array<u32, 64> = array<u32, 64>(
+  3u, 3u, 3u, 0u, 3u, 2u, 1u, 0u, 3u, 2u, 3u, 2u, 2u, 2u, 1u, 2u,
+  3u, 0u, 0u, 0u, 3u, 2u, 0u, 0u, 3u, 2u, 2u, 2u, 2u, 2u, 2u, 2u,
+  3u, 3u, 1u, 0u, 1u, 1u, 1u, 1u, 3u, 2u, 1u, 1u, 1u, 1u, 1u, 1u,
+  3u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 3u, 2u, 0u, 0u, 1u, 2u, 1u, 0u
+);
+
+fn particleCrystalClassify(localDirection: vec3<f32>) -> u32 {
+  var code = 0u;
+  for (var axis = 0u; axis < 6u; axis = axis + 1u) {
+    if (dot(localDirection, particleQ18Axis(axis)) >= 0.0) {
+      code = code | (1u << axis);
+    }
+  }
+  return code;
+}
+
+fn particleCrystalSiteCount(mode: u32) -> u32 {
+  if (mode == 1u) { return 4u; } // diamond A/B
+  if (mode == 2u) { return 6u; } // simple cubic
+  if (mode == 3u) { return 8u; } // body-centered cubic coordination
+  return 0u;
+}
+
+fn particleCrystalSublattice(mode: u32, index: u32) -> u32 {
+  return select(0u, index & 1u, mode == 1u);
+}
+
+fn particleCrystalSiteFromCode(
+  mode: u32,
+  sublattice: u32,
+  code: u32
+) -> u32 {
+  let c = code & 63u;
+  if (mode == 1u) {
+    return select(
+      PARTICLE_CRYSTAL_DIAMOND_A_SITE[c],
+      PARTICLE_CRYSTAL_DIAMOND_B_SITE[c],
+      sublattice != 0u
+    );
+  }
+  if (mode == 2u) {
+    return PARTICLE_CRYSTAL_SIMPLE_CUBIC_SITE[c];
+  }
+  if (mode == 3u) {
+    return PARTICLE_CRYSTAL_BCC_SITE[c];
+  }
+  return PARTICLE_EMPTY;
+}
+
+fn particleCrystalCandidateCompatible(
+  mode: u32,
+  index: u32,
+  candidate: u32
+) -> bool {
+  if (mode == 1u) {
+    return ((index ^ candidate) & 1u) != 0u;
+  }
+  return true;
+}
+
+fn particleCrystalReciprocalSite(mode: u32, site: u32) -> u32 {
+  if (mode == 1u) {
+    return site;
+  }
+  return site ^ 1u;
+}
+
+fn particleCrystalTargetDirection(
+  mode: u32,
+  sublattice: u32,
+  site: u32
+) -> vec3<f32> {
+  // These tiny motif tables are compiled from actual subgraphs of the
+  // down-projected hexeract. Runtime crystallography is only table lookup.
+  if (mode == 1u) {
+    var targetDirection = vec3<f32>(0.0);
+    switch site {
+      case 0u: {
+        targetDirection = vec3<f32>(
+          -0.934172358962716, 0.356822089773090, 0.0
+        );
+      }
+      case 1u: {
+        targetDirection = vec3<f32>(
+          0.356822089773090, 0.0, -0.934172358962716
+        );
+      }
+      case 2u: {
+        targetDirection = vec3<f32>(
+          0.0, -0.934172358962716, 0.356822089773090
+        );
+      }
+      case 3u: {
+        targetDirection = vec3<f32>(
+          0.577350269189626, 0.577350269189626, 0.577350269189626
+        );
+      }
+      default: {}
+    }
+    return select(targetDirection, -targetDirection, sublattice != 0u);
+  }
+
+  if (mode == 2u) {
+    switch site {
+      case 0u: {
+        return vec3<f32>(
+          -0.309016994374947, 0.809016994374947, 0.5
+        );
+      }
+      case 1u: {
+        return vec3<f32>(
+          0.309016994374947, -0.809016994374947, -0.5
+        );
+      }
+      case 2u: {
+        return vec3<f32>(
+          0.809016994374947, 0.5, -0.309016994374947
+        );
+      }
+      case 3u: {
+        return vec3<f32>(
+          -0.809016994374947, -0.5, 0.309016994374947
+        );
+      }
+      case 4u: {
+        return vec3<f32>(
+          0.5, -0.309016994374947, 0.809016994374947
+        );
+      }
+      case 5u: {
+        return vec3<f32>(
+          -0.5, 0.309016994374947, -0.809016994374947
+        );
+      }
+      default: { return vec3<f32>(0.0); }
+    }
+  }
+
+  if (mode == 3u) {
+    switch site {
+      case 0u: {
+        return vec3<f32>(
+          -0.577350269189626, -0.577350269189626, -0.577350269189626
+        );
+      }
+      case 1u: {
+        return vec3<f32>(
+          0.577350269189626, 0.577350269189626, 0.577350269189626
+        );
+      }
+      case 2u: {
+        return vec3<f32>(
+          -0.934172358962716, 0.356822089773090, 0.0
+        );
+      }
+      case 3u: {
+        return vec3<f32>(
+          0.934172358962716, -0.356822089773090, 0.0
+        );
+      }
+      case 4u: {
+        return vec3<f32>(
+          0.356822089773090, 0.0, -0.934172358962716
+        );
+      }
+      case 5u: {
+        return vec3<f32>(
+          -0.356822089773090, 0.0, 0.934172358962716
+        );
+      }
+      case 6u: {
+        return vec3<f32>(
+          0.0, 0.934172358962716, -0.356822089773090
+        );
+      }
+      case 7u: {
+        return vec3<f32>(
+          0.0, -0.934172358962716, 0.356822089773090
+        );
+      }
+      default: { return vec3<f32>(0.0); }
+    }
+  }
+
+  return vec3<f32>(0.0);
+}
+
+fn particleCrystalEffectiveNeighborCount(mode: u32) -> u32 {
+  return min(
+    max(particleConfig.control.z, particleCrystalSiteCount(mode)),
+    PARTICLE_NEIGHBOR_SLOTS
+  );
+}
+
+fn particleCrystalRestLength(mode: u32, radius: f32) -> f32 {
+  let bondLength = max(
+    particleConfig.graphDynamics.w,
+    max(radius * 2.0, 1e-6)
+  );
+  let spacingOverride = max(particleConfig.crystalMaterial.z, 0.0);
+  return max(
+    select(bondLength, spacingOverride, spacingOverride > 1e-6),
+    max(radius * 2.0, 1e-6)
+  );
+}
+
+
+
+fn particleHierarchyLevelCount(level: u32) -> u32 {
+  var count =
+    (particleConfig.control.x + PARTICLE_HIERARCHY_FANOUT - 1u) /
+    PARTICLE_HIERARCHY_FANOUT;
+  if (level == 0u) { return count; }
+  count = (count + PARTICLE_HIERARCHY_FANOUT - 1u) /
+    PARTICLE_HIERARCHY_FANOUT;
+  if (level == 1u) { return count; }
+  count = (count + PARTICLE_HIERARCHY_FANOUT - 1u) /
+    PARTICLE_HIERARCHY_FANOUT;
+  if (level == 2u) { return count; }
+  return (count + PARTICLE_HIERARCHY_FANOUT - 1u) /
+    PARTICLE_HIERARCHY_FANOUT;
+}
+
+fn particleHierarchyLevelBase(level: u32) -> u32 {
+  if (level == 0u) { return PARTICLE_HIERARCHY_L0_BASE; }
+  if (level == 1u) { return PARTICLE_HIERARCHY_L1_BASE; }
+  if (level == 2u) { return PARTICLE_HIERARCHY_L2_BASE; }
+  return PARTICLE_HIERARCHY_L3_BASE;
+}
+
+fn particleHierarchyEmptyNode(level: u32) -> ParticleHierarchyNode {
+  return ParticleHierarchyNode(
+    vec4<f32>(0.0),
+    vec4<f32>(0.0),
+    vec4<f32>(0.0),
+    vec4<f32>(0.0),
+    vec4<f32>(0.0),
+    vec4<f32>(0.0, 0.0, 0.0, f32(level))
+  );
+}
+
+fn particleHierarchyAccumulatePointInertia(
+  r: vec3<f32>,
+  mass: f32,
+  inertiaA: ptr<function, vec4<f32>>,
+  inertiaB: ptr<function, vec4<f32>>
+) {
+  (*inertiaA).x = (*inertiaA).x + mass * (r.y * r.y + r.z * r.z);
+  (*inertiaA).y = (*inertiaA).y - mass * r.x * r.y;
+  (*inertiaA).z = (*inertiaA).z - mass * r.x * r.z;
+  (*inertiaA).w = (*inertiaA).w + mass * (r.x * r.x + r.z * r.z);
+  (*inertiaB).x = (*inertiaB).x - mass * r.y * r.z;
+  (*inertiaB).y = (*inertiaB).y + mass * (r.x * r.x + r.y * r.y);
+}
+
+@compute @workgroup_size(256)
+fn particleHierarchyReduceMain(@builtin(global_invocation_id) id: vec3<u32>) {
+  let level = min(particleHierarchyConfig.control.x, 3u);
+  let localNode = id.x;
+  let levelCount = particleHierarchyLevelCount(level);
+  if (localNode >= levelCount) { return; }
+
+  let outputIndex = particleHierarchyLevelBase(level) + localNode;
+  let childStart = localNode * PARTICLE_HIERARCHY_FANOUT;
+
+  var totalMass = 0.0;
+  var weightedPosition = vec3<f32>(0.0);
+  var weightedVelocity = vec3<f32>(0.0);
+  var childCount = 0u;
+
+  if (level == 0u) {
+    let childEnd = min(
+      childStart + PARTICLE_HIERARCHY_FANOUT,
+      particleConfig.control.x
+    );
+    for (var sortedSlot = childStart; sortedSlot < childEnd; sortedSlot++) {
+      let particleIndex = particleNext[sortedSlot];
+      if (
+        particleIndex >= particleConfig.control.x ||
+        particleStates[particleIndex].positionRadius.w <= 0.0
+      ) {
+        continue;
+      }
+      let mass = 1.0;
+      totalMass = totalMass + mass;
+      weightedPosition = weightedPosition +
+        particleStates[particleIndex].positionRadius.xyz * mass;
+      weightedVelocity = weightedVelocity +
+        particleStates[particleIndex].velocityLife.xyz * mass;
+      childCount = childCount + 1u;
+
+      var link =
+        (localNode & PARTICLE_HIERARCHY_NODE_MASK) |
+        PARTICLE_HIERARCHY_PARENT |
+        PARTICLE_HIERARCHY_STRUCTURAL;
+      if (u32(round(max(particleConfig.crystalMaterial.x, 0.0))) != 0u) {
+        link = link | PARTICLE_HIERARCHY_CRYSTAL;
+      }
+      particleHierarchyLinks[particleIndex] = link;
+    }
+  } else {
+    let childLevel = level - 1u;
+    let childBase = particleHierarchyLevelBase(childLevel);
+    let childLevelCount = particleHierarchyLevelCount(childLevel);
+    let childEnd = min(
+      childStart + PARTICLE_HIERARCHY_FANOUT,
+      childLevelCount
+    );
+    for (var childLocal = childStart; childLocal < childEnd; childLocal++) {
+      let child = particleHierarchyNodes[childBase + childLocal];
+      let mass = child.positionMass.w;
+      if (mass <= 0.0) { continue; }
+      totalMass = totalMass + mass;
+      weightedPosition = weightedPosition + child.positionMass.xyz * mass;
+      weightedVelocity = weightedVelocity + child.velocityExtent.xyz * mass;
+      childCount = childCount + 1u;
+    }
+  }
+
+  if (totalMass <= 0.0) {
+    particleHierarchyNodes[outputIndex] =
+      particleHierarchyEmptyNode(level);
+    return;
+  }
+
+  let center = weightedPosition / totalMass;
+  let velocity = weightedVelocity / totalMass;
+  var angularMomentum = vec3<f32>(0.0);
+  var inertiaA = vec4<f32>(0.0);
+  var inertiaB = vec4<f32>(0.0);
+  var extent = 0.0;
+  // Coarse field frame is an observed orientational moment, not a new bonded
+  // object. Near-zero coherence means NO meaningful parent polytope frame.
+  let valenceActive = particleConfig.valenceControl.x > 0.5 &&
+    particleConfig.crystalMaterial.x < 0.5;
+  let valenceMode = u32(clamp(round(particleConfig.valenceControl.x), 1.0, 8.0));
+  var quatSum = vec4<f32>(0.0);
+  var quatReference = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+  var quatWeight = 0.0;
+  var hasReference = false;
+
+  if (level == 0u) {
+    let childEnd = min(
+      childStart + PARTICLE_HIERARCHY_FANOUT,
+      particleConfig.control.x
+    );
+    for (var sortedSlot = childStart; sortedSlot < childEnd; sortedSlot++) {
+      let particleIndex = particleNext[sortedSlot];
+      if (
+        particleIndex >= particleConfig.control.x ||
+        particleStates[particleIndex].positionRadius.w <= 0.0
+      ) {
+        continue;
+      }
+      let r = particleStates[particleIndex].positionRadius.xyz - center;
+      let dv = particleStates[particleIndex].velocityLife.xyz - velocity;
+      let mass = 1.0;
+      angularMomentum = angularMomentum + cross(r, dv * mass);
+      if (valenceActive) {
+        var q = particleCrystalFrame[particleIndex];
+        if (dot(q,q) > 0.5) {
+          q = normalize(q);
+          if (!hasReference) { quatReference = q; hasReference = true; }
+          q = particleAlignEquivalentFieldFrame(quatReference, q, valenceMode);
+          quatSum += q * mass;
+          quatWeight += mass;
+        }
+      }
+      if (particleConfig.valenceControl.x > 0.5 &&
+          particleConfig.crystalMaterial.x < 0.5) {
+        let spin = particleValenceAngular[particleIndex];
+        if (abs(spin.w - abs(particleStates[particleIndex].velocityLife.w)) < 0.01) {
+          angularMomentum += spin.xyz;
+        }
+        // I_leaf * identity, via the parallel-axis theorem.
+        let intrinsicI = max(particleConfig.valenceControl.z, 1e-8);
+        inertiaA.x += intrinsicI;
+        inertiaA.w += intrinsicI;
+        inertiaB.y += intrinsicI;
+      }
+      particleHierarchyAccumulatePointInertia(
+        r, mass, &inertiaA, &inertiaB
+      );
+      extent = max(
+        extent,
+        length(r) + max(particleStates[particleIndex].positionRadius.w, 0.0)
+      );
+    }
+  } else {
+    let childLevel = level - 1u;
+    let childBase = particleHierarchyLevelBase(childLevel);
+    let childLevelCount = particleHierarchyLevelCount(childLevel);
+    let childEnd = min(
+      childStart + PARTICLE_HIERARCHY_FANOUT,
+      childLevelCount
+    );
+    for (var childLocal = childStart; childLocal < childEnd; childLocal++) {
+      let child = particleHierarchyNodes[childBase + childLocal];
+      let mass = child.positionMass.w;
+      if (mass <= 0.0) { continue; }
+      let r = child.positionMass.xyz - center;
+      let dv = child.velocityExtent.xyz - velocity;
+      if (valenceActive) {
+        let coherence = clamp(child.angularVelocity.w, 0.0, 1.0);
+        let contribution = coherence * mass;
+        var q = particleHierarchyFrame[childBase + childLocal];
+        if (contribution > 0.0 && dot(q,q) > 0.5) {
+          q = normalize(q);
+          if (!hasReference) { quatReference = q; hasReference = true; }
+          q = particleAlignEquivalentFieldFrame(quatReference, q, valenceMode);
+          quatSum += q * contribution;
+          quatWeight += contribution;
+        }
+      }
+
+      angularMomentum = angularMomentum +
+        child.angularMomentum.xyz +
+        cross(r, dv * mass);
+
+      inertiaA = inertiaA + child.inertiaA;
+      inertiaB = inertiaB + vec4<f32>(
+        child.inertiaB.x,
+        child.inertiaB.y,
+        0.0,
+        0.0
+      );
+      particleHierarchyAccumulatePointInertia(
+        r, mass, &inertiaA, &inertiaB
+      );
+      extent = max(extent, length(r) + child.velocityExtent.w);
+    }
+  }
+
+  let provisional = ParticleHierarchyNode(
+    vec4<f32>(center, totalMass),
+    vec4<f32>(velocity, extent),
+    vec4<f32>(angularMomentum, 0.0),
+    vec4<f32>(0.0),
+    inertiaA,
+    vec4<f32>(inertiaB.x, inertiaB.y, f32(childCount), f32(level))
+  );
+  let omega = particleHierarchyAngularVelocity(provisional);
+  let rawCoherence = select(
+    0.0, length(quatSum) / max(quatWeight, 1e-9), quatWeight > 0.0
+  );
+  // Best-match averaging on SO(3)/G has a non-zero random baseline that grows
+  // with symmetry order. Store a normalized material-order parameter instead:
+  // random ~= 0, symmetry-aligned ~= 1.
+  let randomBaseline = select(
+    select(0.937, 0.967, valenceMode >= 5u),
+    0.900,
+    valenceMode == 1u
+  );
+  let coherence = clamp(
+    (rawCoherence - randomBaseline) / max(1.0 - randomBaseline, 1e-4),
+    0.0, 1.0
+  );
+  let normalizedFrame = quatSum *
+    inverseSqrt(max(dot(quatSum, quatSum), 1e-12));
+  particleHierarchyFrame[outputIndex] =
+    select(vec4<f32>(0.0, 0.0, 0.0, 1.0), normalizedFrame,
+      quatWeight > 1e-8 && dot(quatSum,quatSum) > 1e-10);
+  particleHierarchyNodes[outputIndex] = ParticleHierarchyNode(
+    provisional.positionMass,
+    provisional.velocityExtent,
+    provisional.angularMomentum,
+    vec4<f32>(omega, coherence),
+    provisional.inertiaA,
+    provisional.inertiaB
+  );
+}
+
+fn particleHierarchyAngularVelocity(
+  node: ParticleHierarchyNode
+) -> vec3<f32> {
+  var a = node.inertiaA.x;
+  let b = node.inertiaA.y;
+  let c = node.inertiaA.z;
+  var d = node.inertiaA.w;
+  let e = node.inertiaB.x;
+  var f = node.inertiaB.y;
+
+  var det =
+    a * (d * f - e * e) -
+    b * (b * f - c * e) +
+    c * (b * e - c * d);
+
+  // Preserve exact angular momentum for well-conditioned 3D clusters. Only
+  // regularize nearly singular line/sheet clusters where inversion would
+  // otherwise amplify floating-point noise.
+  if (abs(det) <= 1e-10) {
+    let trace = max(a + d + f, 0.0);
+    let regularization = max(trace * 1e-6, 1e-9);
+    a = a + regularization;
+    d = d + regularization;
+    f = f + regularization;
+    det =
+      a * (d * f - e * e) -
+      b * (b * f - c * e) +
+      c * (b * e - c * d);
+  }
+  if (abs(det) <= 1e-12) { return vec3<f32>(0.0); }
+
+  let l = node.angularMomentum.xyz;
+  return vec3<f32>(
+    (d * f - e * e) * l.x +
+      (c * e - b * f) * l.y +
+      (b * e - c * d) * l.z,
+    (c * e - b * f) * l.x +
+      (a * f - c * c) * l.y +
+      (b * c - a * e) * l.z,
+    (b * e - c * d) * l.x +
+      (b * c - a * e) * l.y +
+      (a * d - b * b) * l.z
+  ) / det;
+}
+
+
+@compute @workgroup_size(256)
+fn particleHierarchyCollideMain(@builtin(global_invocation_id) id: vec3<u32>) {
+  let localNode = id.x;
+  let level = min(particleHierarchyConfig.control.x, 3u);
+  if (level != 0u || localNode >= particleHierarchyLevelCount(0u)) {
+    return;
+  }
+
+  let nodeIndex = PARTICLE_HIERARCHY_L0_BASE + localNode;
+  var node = particleHierarchyNodes[nodeIndex];
+  if (node.positionMass.w <= 0.0) { return; }
+
+  let dt = max(min(particleConfig.dynamics.x, 0.05), 1e-6);
+  let center = node.positionMass.xyz;
+  let extent = max(node.velocityExtent.w, 1e-6);
+  var velocity = node.velocityExtent.xyz;
+
+  // Mouse interaction acts on structural clusters, not individual leaves.
+  // Position correction is converted into a one-step velocity correction so
+  // the entire body receives the contact instead of crushing local particles.
+  let capsuleResult =
+    particleApplyCapsuleImpulse(center, velocity, extent);
+  velocity = capsuleResult.velocity +
+    (capsuleResult.position - center) / dt;
+
+  // Volume contacts use the cluster bounding sphere. Different L0 clusters
+  // contacting at different places produce different impulses; upper
+  // reduction converts those into whole-body translation and angular momentum.
+  let minBound = particleConfig.volumeMin.xyz + vec3<f32>(extent);
+  let maxBound = particleConfig.volumeMax.xyz - vec3<f32>(extent);
+  let bounce = clamp(particleConfig.volumeMax.w, 0.0, 1.0);
+  let predicted = center + velocity * dt;
+
+  for (var axis = 0u; axis < 3u; axis = axis + 1u) {
+    if (predicted[axis] < minBound[axis]) {
+      let penetration = minBound[axis] - predicted[axis];
+      velocity[axis] =
+        abs(velocity[axis]) * bounce + penetration / dt;
+    } else if (predicted[axis] > maxBound[axis]) {
+      let penetration = predicted[axis] - maxBound[axis];
+      velocity[axis] =
+        -abs(velocity[axis]) * bounce - penetration / dt;
+    }
+  }
+
+  node.velocityExtent = vec4<f32>(velocity, extent);
+  particleHierarchyNodes[nodeIndex] = node;
+}
+
+
+// Band-separated interacting coarse particles. A level-L node is a physical
+// aggregate with center, mass, spin, inertia and local polytope orientation.
+// The same angular valence potential used by leaves is evaluated at a scaled
+// separation. The bands exclude shorter interactions already owned by finer
+// levels; there is no extra rigid-body velocity or positional projection.
+@compute @workgroup_size(256)
+fn particleHierarchyPairMain(@builtin(global_invocation_id) id: vec3<u32>) {
+  let level = min(particleHierarchyConfig.control.x, 3u);
+  let local = id.x;
+  let count = particleHierarchyLevelCount(level);
+  if (local >= count) { return; }
+  let index = particleHierarchyLevelBase(level) + local;
+  let sourceNode = particleHierarchyNodes[index];
+  var force = vec3<f32>(0.0);
+  var torque = vec3<f32>(0.0);
+  if (sourceNode.positionMass.w > 0.0 && count > 1u) {
+    let baseCutoff = max(particleConfig.valenceControl.y, 1e-6);
+    let scaleStep = 3.17480210394; // cube root of 32 children
+    let scale = pow(scaleStep, f32(level + 1u));
+    let high = scale * baseCutoff;
+    let low = select(baseCutoff, high / scaleStep, level > 0u);
+    let mode = u32(clamp(round(particleConfig.valenceControl.x), 1.0, 8.0));
+    let stiffness = particleConfig.valenceParams.w;
+    let strength = max(particleConfig.crystalMaterial.w, 0.0);
+    let coherenceSelf = clamp(sourceNode.angularVelocity.w, 0.0, 1.0);
+    let frameSelf = particleHierarchyFrame[index];
+    let begin = select(0u, local - 8u, local > 8u);
+    let end = min(count, local + 9u);
+    for (var neighbor = begin; neighbor < end; neighbor++) {
+      if (neighbor == local) { continue; }
+      let otherIndex = particleHierarchyLevelBase(level) + neighbor;
+      let other = particleHierarchyNodes[otherIndex];
+      if (other.positionMass.w <= 0.0) { continue; }
+      let delta = other.positionMass.xyz - sourceNode.positionMass.xyz;
+      let distance = length(delta);
+      // A coarse particle may interact only outside the physical extent of
+      // both aggregates; overlapping descendants are still owned by finer levels.
+      let separationFloor = max(
+        low,
+        0.9 * (sourceNode.velocityExtent.w + other.velocityExtent.w)
+      );
+      if (distance <= separationFloor || distance >= high) { continue; }
+      let coherenceOther = clamp(other.angularVelocity.w, 0.0, 1.0);
+      // Do not alter the leaf crystal's energy landscape while it is forming.
+      // Multilevel interactions emerge only after BOTH aggregates possess a
+      // well-defined field orientation modulo the polytope symmetry group.
+      let order = smoothstep(
+        0.30, 0.75, min(coherenceSelf, coherenceOther)
+      );
+      let coupling = order * clamp(strength / 50.0, 0.0, 1.0);
+      if (coupling <= 1e-5) { continue; }
+      let scaleMass = sqrt(sourceNode.positionMass.w * other.positionMass.w);
+      let pair = particleValencePairForFirst(
+        delta / scale, frameSelf, particleHierarchyFrame[otherIndex],
+        mode, baseCutoff, stiffness * scaleMass * coupling,
+        0.0
+      );
+      // U(coarse) = scale * U(leaf, delta/scale): spatial derivative
+      // remains pair.force; rotational derivative grows with scale.
+      force += pair.force;
+      torque += pair.torque * scale;
+    }
+  }
+  particleHierarchyForce[index] = vec4<f32>(force, 0.0);
+  particleHierarchyTorque[index] = vec4<f32>(torque, 0.0);
+}
+
+@compute @workgroup_size(256)
+fn particleHierarchyApplyMain(@builtin(global_invocation_id) id: vec3<u32>) {
+  let index = id.x;
+  if (index >= particleConfig.control.x) { return; }
+  if (particleStates[index].positionRadius.w <= 0.0) { return; }
+
+  let strength = max(particleConfig.crystalMaterial.w, 0.0);
+  if (strength <= 1e-6) { return; }
+  let valenceActive = particleConfig.valenceControl.x > 0.5 &&
+    particleConfig.valenceParams.w > 1e-6 &&
+    particleConfig.crystalMaterial.x < 0.5;
+  if (valenceActive) {
+    let link = particleHierarchyLinks[index];
+    if ((link & PARTICLE_HIERARCHY_PARENT) == 0u) { return; }
+    let l0 = link & PARTICLE_HIERARCHY_NODE_MASK;
+    let position = particleStates[index].positionRadius.xyz;
+    let velocity = particleStates[index].velocityLife.xyz;
+    let oldSpin = particleValenceAngular[index];
+    let generation = abs(particleStates[index].velocityLife.w);
+    let dt = clamp(particleConfig.dynamics.x, 0.0, 0.05);
+    let intrinsicI = max(particleConfig.valenceControl.z, 1e-8);
+    var impulseV = vec3<f32>(0.0);
+    var impulseSpin = vec3<f32>(0.0);
+    // A multilevel particle carries forces and angular impulses. It does NOT
+    // prescribe any child's velocity, position or fixed relative coordinates.
+    // Every descendant receives a share of each parent's *incremental* force.
+    for (var level = 0u; level < 4u; level++) {
+      let localNode = l0 >> (level * 5u);
+      if (localNode >= particleHierarchyLevelCount(level)) { continue; }
+      let nodeIndex = particleHierarchyLevelBase(level) + localNode;
+      let node = particleHierarchyNodes[nodeIndex];
+      let mass = node.positionMass.w;
+      if (mass <= 0.0) { continue; }
+      let force = particleHierarchyForce[nodeIndex].xyz;
+      let torque = particleHierarchyTorque[nodeIndex].xyz;
+      // Solve J = I * delta(omega) with the SAME inertia tensor built from
+      // leaf positions and intrinsic rotational moments in the upward pass.
+      var impulseNode = node;
+      impulseNode.angularMomentum = vec4<f32>(torque, 0.0);
+      let angularAcceleration = particleHierarchyAngularVelocity(impulseNode);
+      impulseV += dt * (force / mass +
+        cross(angularAcceleration, position - node.positionMass.xyz));
+      if (abs(oldSpin.w - generation) <= 0.01) {
+        impulseSpin += dt * intrinsicI * angularAcceleration;
+      }
+    }
+    particleStates[index].velocityLife =
+      vec4<f32>(velocity + impulseV, particleStates[index].velocityLife.w);
+    if (abs(oldSpin.w - generation) <= 0.01) {
+      particleValenceAngular[index] =
+        vec4<f32>(oldSpin.xyz + impulseSpin, generation);
+    }
+    return;
+  }
+
+  let link = particleHierarchyLinks[index];
+  if (
+    (link & PARTICLE_HIERARCHY_PARENT) == 0u ||
+    (link & PARTICLE_HIERARCHY_STRUCTURAL) == 0u
+  ) {
+    return;
+  }
+
+  let l0 = link & PARTICLE_HIERARCHY_NODE_MASK;
+  let position = particleStates[index].positionRadius.xyz;
+  let velocity = particleStates[index].velocityLife.xyz;
+
+  // The highest valid ancestor is the body's fastest information channel.
+  // Lower hierarchy levels exist to aggregate local contacts and will later
+  // support compliant substructure; rigid bulk motion uses the coarsest node.
+  var targetVelocity = velocity;
+  var foundTarget = false;
+  for (var reverseLevel = 0u; reverseLevel < 4u; reverseLevel++) {
+    let level = 3u - reverseLevel;
+    let localNode = l0 >> (level * 5u);
+    if (localNode >= particleHierarchyLevelCount(level)) { continue; }
+    let node = particleHierarchyNodes[
+      particleHierarchyLevelBase(level) + localNode
+    ];
+    if (node.positionMass.w <= 0.0) { continue; }
+    targetVelocity =
+      node.velocityExtent.xyz +
+      cross(
+        node.angularVelocity.xyz,
+        position - node.positionMass.xyz
+      );
+    foundTarget = true;
+    break;
+  }
+
+  if (foundTarget) {
+    let dt = min(max(particleConfig.dynamics.x, 0.0), 0.05);
+    let response = 1.0 - exp(-strength * dt * 6.0);
+    let nextVelocity = mix(velocity, targetVelocity, response);
+    particleStates[index].velocityLife = vec4<f32>(
+      nextVelocity,
+      particleStates[index].velocityLife.w
+    );
+  }
+}
+
 @compute @workgroup_size(256)
 fn particleGraphDynamicsMain(@builtin(global_invocation_id) id: vec3<u32>) {
   let index = id.x;
@@ -6778,8 +8807,12 @@ fn particleGraphDynamicsMain(@builtin(global_invocation_id) id: vec3<u32>) {
   let selfPosition = particle.positionRadius.xyz;
   let selfVelocity = particle.velocityLife.xyz;
   let surfaceGuidanceState = particleGraphForce[index];
+  let crystalMode = u32(round(max(particleConfig.crystalMaterial.x, 0.0)));
+  let crystalBondStrength = max(particleConfig.crystalMaterial.y, 0.0);
+  let crystalActive = crystalMode != 0u && crystalBondStrength > 1e-6;
+  let crystalSublattice = particleCrystalSublattice(crystalMode, index);
   let requested = max(
-    min(particleConfig.control.z, PARTICLE_NEIGHBOR_SLOTS),
+    particleCrystalEffectiveNeighborCount(crystalMode),
     1u
   );
   let searchRadius = max(particleConfig.shapeTime.y, 1e-6);
@@ -6788,15 +8821,43 @@ fn particleGraphDynamicsMain(@builtin(global_invocation_id) id: vec3<u32>) {
     particleConfig.graphDynamics.w,
     max(particle.positionRadius.w * 2.0, 1e-6)
   );
+  let crystalRestLength = particleCrystalRestLength(
+    crystalMode,
+    particle.positionRadius.w
+  );
 
   var force = vec3<f32>(0.0);
   var found = 0u;
+  var crystalForce = vec3<f32>(0.0);
+  var crystalFound = 0u;
+  var angularVelocitySum = vec3<f32>(0.0);
+  var angularVelocityCount = 0u;
+  var crystalFrame = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+  if (crystalActive) {
+    crystalFrame = particleCrystalFrame[index];
+    if (dot(crystalFrame, crystalFrame) < 0.5) {
+      crystalFrame = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    } else {
+      crystalFrame = normalize(crystalFrame);
+    }
+  }
+  let valenceMode = u32(clamp(round(particleConfig.valenceControl.x), 0.0, 8.0));
+  let valenceActive = valenceMode > 0u &&
+    particleConfig.valenceParams.w > 1e-6 && !crystalActive;
+  var valenceForce = vec3<f32>(0.0);
+  var valenceTorque = vec3<f32>(0.0);
+  var valenceCompatibility = 0.0;
+  var valenceGrainWeighted = 0.0;
+  var valenceGrainWeight = 0.0;
+  let selfQ = particleCrystalFrame[index];
   let base = index * PARTICLE_NEIGHBOR_SLOTS;
   for (var slot = 0u; slot < PARTICLE_NEIGHBOR_SLOTS; slot = slot + 1u) {
     if (slot >= requested) { break; }
-    let neighbor = particleNeighbors[base + slot];
+    let edgeOffset = base + slot;
+    var edge = particleNeighbors[edgeOffset];
+    if (edge == PARTICLE_EMPTY) { continue; }
+    let neighbor = particleEdgeIndex(edge);
     if (
-      neighbor == PARTICLE_EMPTY ||
       neighbor == index ||
       neighbor >= particleConfig.control.x ||
       particleStates[neighbor].positionRadius.w <= 0.0
@@ -6805,12 +8866,104 @@ fn particleGraphDynamicsMain(@builtin(global_invocation_id) id: vec3<u32>) {
     }
 
     let other = particleStates[neighbor];
+    let crystalBonded = crystalActive && particleEdgeIsCrystal(edge);
     let delta = other.positionRadius.xyz - selfPosition;
     let distance2 = dot(delta, delta);
-    if (distance2 <= 1e-12 || distance2 > searchRadius2) { continue; }
+    let crystalDynamicsRadius = max(
+      searchRadius,
+      crystalRestLength * 1.75
+    );
+    let edgeMaxDistance2 = select(
+      searchRadius2,
+      crystalDynamicsRadius * crystalDynamicsRadius,
+      crystalBonded
+    );
+    if (
+      distance2 <= 1e-12 ||
+      distance2 > edgeMaxDistance2
+    ) {
+      continue;
+    }
 
     let distance = sqrt(distance2);
     let direction = delta / distance;
+
+    if (valenceActive &&
+        distance < max(particleConfig.valenceControl.y, 1e-6) &&
+        particleValenceReciprocal(index, neighbor)) {
+      let orderSelf = clamp(
+        particleBondOrder[index], vec2<f32>(0.0), vec2<f32>(1.0)
+      );
+      let orderOther = clamp(
+        particleBondOrder[neighbor], vec2<f32>(0.0), vec2<f32>(1.0)
+      );
+      let bondCooperation = sqrt(max(orderSelf.x * orderOther.x, 0.0));
+      let grainCooperation = sqrt(max(orderSelf.y * orderOther.y, 0.0));
+      let grainInfluence = clamp(particleConfig.valenceGrain.w, 0.0, 1.0);
+      let cooperativeOrder =
+        bondCooperation *
+        mix(1.0, grainCooperation, grainInfluence);
+      let cooperativeMultiplier = 1.0 +
+        max(particleConfig.valenceBondOrder.x, 0.0) *
+        pow(
+          cooperativeOrder,
+          max(particleConfig.valenceBondOrder.y, 0.01)
+        );
+
+      // Either endpoint being established is enough to provide an epitaxial
+      // frame for a newcomer. Two disordered particles do not torsion-lock.
+      let torsionGate =
+        orderSelf.x + orderOther.x - orderSelf.x * orderOther.x;
+
+      let pair = particleValencePairForFirst(
+        delta, selfQ, particleCrystalFrame[neighbor],
+        valenceMode, particleConfig.valenceControl.y,
+        particleConfig.valenceParams.w * cooperativeMultiplier,
+        torsionGate);
+      valenceForce += pair.force;
+      valenceTorque += pair.torque;
+      valenceCompatibility += pair.compatibility;
+      valenceGrainWeighted +=
+        pair.compatibility * pair.grainCompatibility;
+      valenceGrainWeight += pair.compatibility;
+    }
+    let relativeVelocity = other.velocityLife.xyz - selfVelocity;
+
+    if (crystalBonded) {
+      let crystalSite = particleEdgeSite(edge);
+      if (crystalSite < particleCrystalSiteCount(crystalMode)) {
+        let targetLocal = particleCrystalTargetDirection(
+          crystalMode,
+          crystalSublattice,
+          crystalSite
+        );
+        let targetWorld = particleCrystalQuatRotate(
+          crystalFrame,
+          targetLocal
+        );
+        let maturity = select(
+          min(
+            (f32(particleEdgeAge(edge)) + 1.0) /
+              (f32(PARTICLE_EDGE_AGE_MAX) + 1.0),
+            1.0
+          ),
+          1.0,
+          particleEdgeIsLocked(edge)
+        );
+        let crystalError = delta - targetWorld * crystalRestLength;
+        crystalForce = crystalForce +
+          crystalError *
+          (crystalBondStrength * maturity / max(crystalRestLength, 1e-6));
+        crystalFound = crystalFound + 1u;
+
+        // Only structural edges advect the material frame. Generic KNN edges
+        // must not rotate the lattice merely because they happen to pass by.
+        angularVelocitySum = angularVelocitySum +
+          cross(delta, relativeVelocity) / max(distance2, 1e-12);
+        angularVelocityCount = angularVelocityCount + 1u;
+      }
+    }
+
     let strain = clamp((distance - restLength) / restLength, -1.0, 2.0);
     let compression = max(-strain, 0.0);
     let tension = max(strain, 0.0);
@@ -6818,11 +8971,15 @@ fn particleGraphDynamicsMain(@builtin(global_invocation_id) id: vec3<u32>) {
     // Compression is deliberately stiffer than extension. This gives the
     // graph a material-like exclusion response without turning it into a
     // rigid spring lattice.
+    let graphTension = select(
+      particleConfig.graphDynamics.y * tension,
+      0.0,
+      crystalActive && !crystalBonded
+    );
     force = force
       - direction *
         particleConfig.graphDynamics.x * compression * compression
-      + direction *
-        particleConfig.graphDynamics.y * tension;
+      + direction * graphTension;
 
     // Damp only relative motion along the edge. Tangential circulation is
     // preserved, unlike ordinary boid alignment / isotropic viscosity.
@@ -6841,6 +8998,84 @@ fn particleGraphDynamicsMain(@builtin(global_invocation_id) id: vec3<u32>) {
   if (found > 0u) {
     force = force / f32(found);
   }
+  if (crystalFound > 0u) {
+    force = force + crystalForce / f32(crystalFound);
+  }
+
+  if (valenceActive) {
+    force += valenceForce;
+    particleValenceTorque[index] = vec4<f32>(valenceTorque, 0.0);
+    let currentOrder = clamp(
+      particleBondOrder[index], vec2<f32>(0.0), vec2<f32>(1.0)
+    );
+    let observedBond = clamp(
+      valenceCompatibility /
+        max(particleValenceTargetCoordination(valenceMode), 1.0),
+      0.0, 1.0
+    );
+    let observedGrain = select(
+      0.0,
+      clamp(valenceGrainWeighted / max(valenceGrainWeight, 1e-8), 0.0, 1.0),
+      valenceGrainWeight > 1e-8
+    );
+    let observedOrder = vec2<f32>(observedBond, observedGrain);
+    let growth = max(particleConfig.valenceBondOrder.z, 0.0);
+    let decay = max(particleConfig.valenceBondOrder.w, 0.0);
+    let rate = vec2<f32>(
+      select(decay, growth, observedOrder.x > currentOrder.x),
+      select(decay, growth, observedOrder.y > currentOrder.y)
+    );
+    let response = vec2<f32>(1.0) - exp(
+      -rate * clamp(particleConfig.dynamics.x, 0.0, 0.05)
+    );
+    particleBondOrderScratch[index] =
+      mix(currentOrder, observedOrder, response);
+  }
+  if (crystalActive) {
+    var frameAngularVelocity = vec3<f32>(0.0);
+    var updateCrystalFrame = false;
+    let hierarchyActive = particleConfig.crystalMaterial.w > 1e-6;
+
+    if (hierarchyActive) {
+      // Bulk orientation belongs to the structural graph. The parent node's
+      // angular velocity is derived from conserved cluster angular momentum,
+      // so local bond noise cannot feed itself back into endless torque.
+      let hierarchyLink = particleHierarchyLinks[index];
+      if (
+        (hierarchyLink & PARTICLE_HIERARCHY_PARENT) != 0u &&
+        (hierarchyLink & PARTICLE_HIERARCHY_STRUCTURAL) != 0u
+      ) {
+        let parentLocal =
+          hierarchyLink & PARTICLE_HIERARCHY_NODE_MASK;
+        if (parentLocal < particleHierarchyLevelCount(0u)) {
+          let parent = particleHierarchyNodes[
+            PARTICLE_HIERARCHY_L0_BASE + parentLocal
+          ];
+          if (parent.positionMass.w > 0.0) {
+            frameAngularVelocity = parent.angularVelocity.xyz;
+            updateCrystalFrame = true;
+          }
+        }
+      }
+    } else if (angularVelocityCount > 0u) {
+      // Legacy/local mode remains available when the hierarchy is disabled.
+      frameAngularVelocity =
+        angularVelocitySum * (1.5 / f32(angularVelocityCount));
+      updateCrystalFrame = true;
+    }
+
+    if (updateCrystalFrame) {
+      let dt = min(max(particleConfig.dynamics.x, 0.0), 0.05);
+      crystalFrame = particleCrystalIntegrateFrame(
+        crystalFrame,
+        frameAngularVelocity,
+        dt
+      );
+    }
+  }
+  if (crystalActive) {
+    particleCrystalFrame[index] = crystalFrame;
+  }
 
   force = force + particleSurfaceGraphEqualization(
     index,
@@ -6849,10 +9084,10 @@ fn particleGraphDynamicsMain(@builtin(global_invocation_id) id: vec3<u32>) {
     surfaceGuidanceState
   );
 
-  particleGraphForce[index] = vec4<f32>(
-    particleClampMagnitude(force, 8.0),
-    f32(found)
-  );
+  // Per-particle force clamping would violate pair action/reaction when
+  // coordination differs. Keep the valence pair contribution unsaturated.
+  let finalForce = select(particleClampMagnitude(force, 8.0), force, valenceActive);
+  particleGraphForce[index] = vec4<f32>(finalForce, f32(found));
 }
 
 @compute @workgroup_size(256)
@@ -6897,7 +9132,12 @@ fn particleSimulateMain(@builtin(global_invocation_id) id: vec3<u32>) {
   let graphDynamicsEnabled =
     particleConfig.graphDynamics.x +
     particleConfig.graphDynamics.y +
-    particleConfig.graphDynamics.z > 1e-6;
+    particleConfig.graphDynamics.z +
+    max(particleConfig.flow.w, 0.0) +
+    max(particleConfig.crystalMaterial.y, 0.0) +
+    select(0.0, max(particleConfig.valenceParams.w, 0.0),
+      particleConfig.valenceControl.x > 0.5 &&
+      particleConfig.crystalMaterial.x < 0.5) > 1e-6;
   if (graphDynamicsEnabled) {
     velocity = velocity + particleGraphForce[index].xyz * dt;
   }
@@ -6915,9 +9155,14 @@ fn particleSimulateMain(@builtin(global_invocation_id) id: vec3<u32>) {
 
   velocity = velocity * exp(-max(particleConfig.dynamics.z, 0.0) * dt);
 
-  let capsuleResult = particleApplyCapsuleImpulse(position, velocity, radius);
-  position = capsuleResult.position;
-  velocity = capsuleResult.velocity;
+  let hierarchyCollisionActive = particleConfig.crystalMaterial.w > 1e-6 &&
+    particleConfig.crystalMaterial.x > 0.5;
+  if (!hierarchyCollisionActive) {
+    let capsuleResult =
+      particleApplyCapsuleImpulse(position, velocity, radius);
+    position = capsuleResult.position;
+    velocity = capsuleResult.velocity;
+  }
 
   // Keep pathological steering/collision states from driving every particle
   // into the same volume corner. The capsule speed expands this bound so an
@@ -6981,6 +9226,7 @@ fn particleSimulateMain(@builtin(global_invocation_id) id: vec3<u32>) {
 
   let minBound = particleConfig.volumeMin.xyz + vec3<f32>(radius);
   let maxBound = particleConfig.volumeMax.xyz - vec3<f32>(radius);
+  if (!hierarchyCollisionActive) {
     let wallBounce = clamp(particleConfig.volumeMax.w, 0.0, 1.0);
     for (var axis = 0u; axis < 3u; axis = axis + 1u) {
       // Reflect positional overshoot as well as velocity. Hard-clamping a
@@ -7013,6 +9259,7 @@ fn particleSimulateMain(@builtin(global_invocation_id) id: vec3<u32>) {
         velocity[axis] = 0.0;
       }
     }
+  }
 
   particleStates[index] = ParticleState(
     vec4<f32>(position, radius),
@@ -7053,12 +9300,22 @@ fn particleScatterDepthCellsMain(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 
 @compute @workgroup_size(256)
+fn particleIdentityOrderMain(@builtin(global_invocation_id) id: vec3<u32>) {
+  let index = id.x;
+  if (index >= particleConfig.control.x) { return; }
+  particleNext[index] = index;
+  particleSortedKeys[index] = particleLocalityIndex(
+    particleStates[index].positionRadius.xyz
+  );
+}
+
+@compute @workgroup_size(256)
 fn particleBuildCellsMain(@builtin(global_invocation_id) id: vec3<u32>) {
   let index = id.x;
   if (index >= particleConfig.control.x) { return; }
 
-  let cell = particleCellIndex(
-    particleCellCoord(particleStates[index].positionRadius.xyz)
+  let cell = particleLocalityIndex(
+    particleStates[index].positionRadius.xyz
   );
   atomicAdd(&particleCellHeads[cell], 1u);
 }
@@ -7118,9 +9375,10 @@ fn particleCombineCells(@builtin(global_invocation_id) id: vec3<u32>) {
 @compute @workgroup_size(256)
 fn particleScatterCells(@builtin(global_invocation_id) id: vec3<u32>) {
   if (id.x >= particleConfig.control.x) { return; }
-  let cell = particleCellIndex(particleCellCoord(particleStates[id.x].positionRadius.xyz));
+  let cell = particleLocalityIndex(particleStates[id.x].positionRadius.xyz);
   let slot = atomicAdd(&particleCellHeads[cell], 1u);
   particleNext[slot] = id.x;
+  particleSortedKeys[slot] = cell;
 }
 
 const PARTICLE_NEIGHBOR_WINDOW: u32 = 192u;
@@ -7132,8 +9390,9 @@ var<workgroup> particleNeighborSharedIndex: array<u32, 256>;
 
 // Port of the original Unity FOX locality idea:
 //   spatially order particles -> inspect a small contiguous local window ->
-//   retain exact Euclidean KNN.  The Morton key only proposes candidates; it
-//   never determines membership in the neighbor graph.
+//   retain exact Euclidean KNN. The locality key only proposes candidates; it
+//   never determines membership in the neighbor graph. Moore mode treats that
+//   sorted order as cyclic, preserving its closed-curve seam.
 @compute @workgroup_size(64)
 fn particleNeighborsMain(
   @builtin(local_invocation_index) lane: u32,
@@ -7145,18 +9404,27 @@ fn particleNeighborsMain(
   // Load one super-window for the workgroup, but center the actual candidate
   // slice independently for each particle. This removes 64-particle stepping.
   let halfWindow = PARTICLE_NEIGHBOR_WINDOW / 2u;
+  let cyclicLocality =
+    particleConfig.renderControl.w == 5u &&
+    count > PARTICLE_NEIGHBOR_WINDOW;
   let maxSharedStart =
     count - min(count, PARTICLE_NEIGHBOR_SHARED_WINDOW);
   let desiredSharedStart =
     groupBase - min(groupBase, halfWindow);
-  let sharedStart = min(desiredSharedStart, maxSharedStart);
+  var sharedStart = min(desiredSharedStart, maxSharedStart);
+  if (cyclicLocality) {
+    sharedStart = (groupBase + count - (halfWindow % count)) % count;
+  }
 
   for (
     var loadSlot = lane;
     loadSlot < PARTICLE_NEIGHBOR_SHARED_WINDOW;
     loadSlot = loadSlot + PARTICLE_NEIGHBOR_OUTPUTS
   ) {
-    let sortedSlot = sharedStart + loadSlot;
+    var sortedSlot = sharedStart + loadSlot;
+    if (cyclicLocality) {
+      sortedSlot = sortedSlot % count;
+    }
     if (sortedSlot < count) {
       let candidate = particleNext[sortedSlot];
       particleNeighborSharedIndex[loadSlot] = candidate;
@@ -7176,7 +9444,12 @@ fn particleNeighborsMain(
   let desiredWindowStart =
     sortedSlot - min(sortedSlot, halfWindow);
   let windowStart = min(desiredWindowStart, maxWindowStart);
-  let localWindowStart = windowStart - sharedStart;
+  var localWindowStart = windowStart - sharedStart;
+  if (cyclicLocality) {
+    // sharedStart is groupBase-halfWindow on the cyclic ring, so lane N's
+    // centered 192-candidate slice begins at shared slot N.
+    localWindowStart = lane;
+  }
 
   let index = particleNext[sortedSlot];
   if (particleStates[index].positionRadius.w <= 0.0) {
@@ -7189,15 +9462,53 @@ fn particleNeighborsMain(
   let position = particleStates[index].positionRadius.xyz;
   let searchRadius = max(particleConfig.shapeTime.y, 0.0);
   let maxDistance2 = searchRadius * searchRadius;
+  let crystalMode =
+    u32(round(max(particleConfig.crystalMaterial.x, 0.0)));
+  let crystalSiteCount = particleCrystalSiteCount(crystalMode);
   let requested = min(
-    max(particleConfig.control.z, particleConfig.renderControl.x),
+    max(
+      max(particleConfig.control.z, particleConfig.renderControl.x),
+      crystalSiteCount
+    ),
     PARTICLE_NEIGHBOR_SLOTS
   );
 
   let base = index * PARTICLE_NEIGHBOR_SLOTS;
   var bestDistance: array<f32, 24>;
   var bestIndex: array<u32, 24>;
+  // 0 = fresh, 1 = generic/forming persistent seed, 2 = locked structural.
   var bestPersistent: array<u32, 24>;
+  var crystalBestScore: array<f32, 8>;
+  var crystalBestCandidate: array<u32, 8>;
+  var crystalLockedMask = 0u;
+  let crystalEdgesActive =
+    crystalMode != 0u &&
+    particleConfig.crystalMaterial.y > 1e-6;
+  let crystalSublattice =
+    particleCrystalSublattice(crystalMode, index);
+  var crystalFrame = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+  if (crystalEdgesActive) {
+    crystalFrame = particleCrystalFrame[index];
+    if (dot(crystalFrame, crystalFrame) < 0.5) {
+      crystalFrame = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    } else {
+      crystalFrame = normalize(crystalFrame);
+    }
+  }
+  let crystalRestLength = particleCrystalRestLength(
+    crystalMode,
+    particleStates[index].positionRadius.w
+  );
+  let crystalSearchRadius = max(
+    searchRadius,
+    crystalRestLength * 1.75
+  );
+  let crystalMaxDistance2 =
+    crystalSearchRadius * crystalSearchRadius;
+  for (var site = 0u; site < 8u; site = site + 1u) {
+    crystalBestScore[site] = -1e30;
+    crystalBestCandidate[site] = PARTICLE_EMPTY;
+  }
 
   // Seed the new search from the previous graph. A neighbor survives a
   // locality-frame change unless it is invalid, leaves the radius, or a
@@ -7208,19 +9519,50 @@ fn particleNeighborsMain(
     bestPersistent[slot] = 0u;
 
     if (slot < requested) {
-      let previous = particleNeighbors[base + slot];
-      if (
-        previous != PARTICLE_EMPTY &&
-        previous != index &&
-        previous < particleConfig.control.x &&
-        particleStates[previous].positionRadius.w > 0.0
-      ) {
-        let delta = particleStates[previous].positionRadius.xyz - position;
-        let distance2 = dot(delta, delta);
-        if (distance2 <= maxDistance2 && distance2 > 1e-12) {
-          bestDistance[slot] = distance2;
-          bestIndex[slot] = previous;
-          bestPersistent[slot] = 1u;
+      let previousEdge = particleNeighbors[base + slot];
+      if (previousEdge != PARTICLE_EMPTY) {
+        let crystalPersistent =
+          crystalEdgesActive && particleEdgeIsCrystal(previousEdge);
+        let locked =
+          crystalPersistent && particleEdgeIsLocked(previousEdge);
+        if (locked) {
+          let lockedSite = particleEdgeSite(previousEdge);
+          if (lockedSite < crystalSiteCount) {
+            crystalLockedMask =
+              crystalLockedMask | (1u << lockedSite);
+          }
+        }
+        let genericPersistent =
+          (particleConfig.renderControl.z &
+            PARTICLE_NEIGHBOR_PERSISTENCE) != 0u;
+        if (crystalPersistent || genericPersistent) {
+          let previous = particleEdgeIndex(previousEdge);
+          if (
+            previous != index &&
+            previous < particleConfig.control.x &&
+            particleStates[previous].positionRadius.w > 0.0
+          ) {
+            let delta = particleStates[previous].positionRadius.xyz - position;
+            let distance2 = dot(delta, delta);
+            let previousMaxDistance2 = select(
+              maxDistance2,
+              crystalMaxDistance2,
+              crystalPersistent
+            );
+            if (
+              distance2 <= previousMaxDistance2 &&
+              distance2 > 1e-12
+            ) {
+              let keepMetadata = crystalPersistent;
+              bestDistance[slot] = distance2;
+              bestIndex[slot] = select(
+                previous,
+                previousEdge,
+                keepMetadata
+              );
+              bestPersistent[slot] = select(1u, 2u, locked);
+            }
+          }
         }
       }
     }
@@ -7234,7 +9576,105 @@ fn particleNeighborsMain(
     let candidateSlot = localWindowStart + candidateOffset;
     if (candidateSlot >= PARTICLE_NEIGHBOR_SHARED_WINDOW) { break; }
     let candidate = particleNeighborSharedIndex[candidateSlot];
-    if (candidate == PARTICLE_EMPTY || candidate == index || particleStates[candidate].positionRadius.w <= 0.0) { continue; }
+    let candidateState = particleNeighborSharedPosition[candidateSlot];
+    if (
+      candidate == PARTICLE_EMPTY ||
+      candidate == index ||
+      candidateState.w <= 0.0
+    ) {
+      continue;
+    }
+
+    // The complete candidate state is already staged in workgroup memory.
+    // Reject geometrically impossible candidates before touching the 24-slot
+    // top-K bookkeeping; this removes a redundant global state read and avoids
+    // duplicate scans for out-of-radius candidates.
+    let delta = candidateState.xyz - position;
+    let distance2 = dot(delta, delta);
+    if (
+      distance2 > crystalMaxDistance2 ||
+      distance2 <= 1e-12
+    ) {
+      continue;
+    }
+
+    // Crystal formation searches the whole already-staged 192-candidate
+    // locality window, independently of whether the candidate survives KNN.
+    // Six sign dots classify the direction, then one target dot refines it.
+    let fullCrystalMask = select(
+      0u,
+      (1u << crystalSiteCount) - 1u,
+      crystalSiteCount > 0u
+    );
+    if (
+      crystalEdgesActive &&
+      crystalLockedMask != fullCrystalMask &&
+      particleCrystalCandidateCompatible(crystalMode, index, candidate)
+    ) {
+      let distance = sqrt(distance2);
+      let direction = delta / distance;
+      let localDirection =
+        particleCrystalQuatInverseRotate(crystalFrame, direction);
+      let directionCode = particleCrystalClassify(localDirection);
+      let crystalSite = particleCrystalSiteFromCode(
+        crystalMode,
+        crystalSublattice,
+        directionCode
+      );
+      if (
+        crystalSite < crystalSiteCount &&
+        (crystalLockedMask & (1u << crystalSite)) == 0u
+      ) {
+        let targetDirection = particleCrystalTargetDirection(
+          crystalMode,
+          crystalSublattice,
+          crystalSite
+        );
+        let alignment = dot(localDirection, targetDirection);
+        let radialError =
+          abs(distance - crystalRestLength) / crystalRestLength;
+        let score = alignment - radialError * 0.35;
+        if (
+          alignment > 0.55 &&
+          score > crystalBestScore[crystalSite]
+        ) {
+          crystalBestScore[crystalSite] = score;
+          crystalBestCandidate[crystalSite] = candidate;
+        }
+      }
+    }
+
+    // Keep the ordinary KNN graph on its configured radius. Only crystal
+    // proposals are allowed to use the larger lattice-formation envelope.
+    if (distance2 > maxDistance2) { continue; }
+
+    var worstSlot = PARTICLE_EMPTY;
+    var worstDistance = -1.0;
+    for (
+      var slot = 0u;
+      slot < PARTICLE_NEIGHBOR_SLOTS;
+      slot = slot + 1u
+    ) {
+      if (slot >= requested) { break; }
+      if (bestPersistent[slot] == 2u) { continue; }
+      if (worstSlot == PARTICLE_EMPTY || bestDistance[slot] > worstDistance) {
+        worstDistance = bestDistance[slot];
+        worstSlot = slot;
+      }
+    }
+    // A fully structural neighborhood is intentionally closed to KNN churn.
+    if (worstSlot == PARTICLE_EMPTY) { continue; }
+    let replacementThreshold = select(
+      worstDistance,
+      worstDistance * PARTICLE_NEIGHBOR_HYSTERESIS2,
+      bestPersistent[worstSlot] == 1u &&
+      (particleConfig.renderControl.z & PARTICLE_NEIGHBOR_PERSISTENCE) != 0u
+    );
+    if (distance2 >= replacementThreshold) { continue; }
+
+    // particleNext is a permutation, so current-window candidates do not
+    // repeat. Duplication is only possible against persistent seeds; defer
+    // this O(K) scan until the candidate can actually displace the worst slot.
     var duplicate = false;
     for (
       var existingSlot = 0u;
@@ -7242,41 +9682,19 @@ fn particleNeighborsMain(
       existingSlot = existingSlot + 1u
     ) {
       if (existingSlot >= requested) { break; }
-      if (bestIndex[existingSlot] == candidate) {
+      if (
+        bestIndex[existingSlot] != PARTICLE_EMPTY &&
+        particleEdgeIndex(bestIndex[existingSlot]) == candidate
+      ) {
         duplicate = true;
         break;
       }
     }
     if (duplicate) { continue; }
 
-    let delta =
-      particleNeighborSharedPosition[candidateSlot].xyz - position;
-    let distance2 = dot(delta, delta);
-    if (distance2 > maxDistance2 || distance2 <= 1e-12) { continue; }
-
-    var worstSlot = 0u;
-    var worstDistance = bestDistance[0];
-    for (
-      var slot = 1u;
-      slot < PARTICLE_NEIGHBOR_SLOTS;
-      slot = slot + 1u
-    ) {
-      if (slot >= requested) { break; }
-      if (bestDistance[slot] > worstDistance) {
-        worstDistance = bestDistance[slot];
-        worstSlot = slot;
-      }
-    }
-    let replacementThreshold = select(
-      worstDistance,
-      worstDistance * PARTICLE_NEIGHBOR_HYSTERESIS2,
-      bestPersistent[worstSlot] != 0u
-    );
-    if (distance2 < replacementThreshold) {
-      bestDistance[worstSlot] = distance2;
-      bestIndex[worstSlot] = candidate;
-      bestPersistent[worstSlot] = 0u;
-    }
+    bestDistance[worstSlot] = distance2;
+    bestIndex[worstSlot] = candidate;
+    bestPersistent[worstSlot] = 0u;
   }
 
   // Preserve the original FOX invariant: slot 0 is nearest and the last live
@@ -7311,6 +9729,189 @@ fn particleNeighborsMain(
       bestIndex[slot],
       slot < requested && bestDistance[slot] < 1e29
     );
+    particleNeighborScratch[base + slot] = PARTICLE_EMPTY;
+  }
+
+  // Scratch temporarily holds one best formation proposal per lattice site.
+  // A separate pass accepts only reciprocal proposals, so structural forces
+  // remain symmetric without atomics or pairwise neighbor comparisons.
+  if (crystalEdgesActive) {
+    for (var site = 0u; site < 8u; site = site + 1u) {
+      if (
+        site < crystalSiteCount &&
+        crystalBestCandidate[site] != PARTICLE_EMPTY
+      ) {
+        particleNeighborScratch[base + site] =
+          particleEdgePackCrystal(
+            crystalBestCandidate[site],
+            site,
+            0u,
+            false
+          );
+      }
+    }
+  }
+}
+
+
+@compute @workgroup_size(256)
+fn particleCrystalBondMain(@builtin(global_invocation_id) id: vec3<u32>) {
+  let index = id.x;
+  if (index >= particleConfig.control.x) { return; }
+  if (particleStates[index].positionRadius.w <= 0.0) { return; }
+
+  let mode = u32(round(max(particleConfig.crystalMaterial.x, 0.0)));
+  if (mode == 0u || particleConfig.crystalMaterial.y <= 1e-6) {
+    return;
+  }
+
+  let siteCount = particleCrystalSiteCount(mode);
+  if (siteCount == 0u) { return; }
+  let requested = particleCrystalEffectiveNeighborCount(mode);
+  let sublattice = particleCrystalSublattice(mode, index);
+  let restLength = particleCrystalRestLength(
+    mode,
+    particleStates[index].positionRadius.w
+  );
+  var crystalFrame = particleCrystalFrame[index];
+  if (dot(crystalFrame, crystalFrame) < 0.5) {
+    crystalFrame = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+  } else {
+    crystalFrame = normalize(crystalFrame);
+  }
+  let base = index * PARTICLE_NEIGHBOR_SLOTS;
+  var accepted: array<u32, 8>;
+  for (var site = 0u; site < 8u; site = site + 1u) {
+    accepted[site] = PARTICLE_EMPTY;
+  }
+
+  // Accept only mutual site proposals. Diamond uses complementary A/B
+  // sublattices; simple cubic and BCC use explicit opposite site pairs.
+  for (var site = 0u; site < 8u; site = site + 1u) {
+    if (site >= siteCount) { break; }
+    let proposal = particleNeighborScratch[base + site];
+    if (proposal == PARTICLE_EMPTY) { continue; }
+    let candidate = particleEdgeIndex(proposal);
+    if (
+      candidate == index ||
+      candidate >= particleConfig.control.x ||
+      particleStates[candidate].positionRadius.w <= 0.0
+    ) {
+      continue;
+    }
+
+    let reciprocalSite =
+      particleCrystalReciprocalSite(mode, site);
+    let reciprocal = particleNeighborScratch[
+      candidate * PARTICLE_NEIGHBOR_SLOTS + reciprocalSite
+    ];
+    if (
+      reciprocal != PARTICLE_EMPTY &&
+      particleEdgeIndex(reciprocal) == index
+    ) {
+      accepted[site] = candidate;
+    }
+  }
+
+  // Reciprocal proposals anneal for several graph rebuilds before becoming
+  // locked structural edges. Until then they remain replaceable if a better
+  // reciprocal partner appears.
+  for (var site = 0u; site < 8u; site = site + 1u) {
+    if (site >= siteCount) { break; }
+    let candidate = accepted[site];
+    if (candidate == PARTICLE_EMPTY) { continue; }
+
+    var existingSlot = PARTICLE_EMPTY;
+    var previousAge = 0u;
+    var alreadyLocked = false;
+    var insertionSlot = PARTICLE_EMPTY;
+
+    for (var slot = 0u; slot < PARTICLE_NEIGHBOR_SLOTS; slot = slot + 1u) {
+      if (slot >= requested) { break; }
+      let edge = particleNeighbors[base + slot];
+      if (edge == PARTICLE_EMPTY) {
+        insertionSlot = slot;
+        continue;
+      }
+
+      if (
+        particleEdgeIsCrystal(edge) &&
+        particleEdgeIndex(edge) == candidate &&
+        particleEdgeSite(edge) == site
+      ) {
+        existingSlot = slot;
+        previousAge = particleEdgeAge(edge);
+        alreadyLocked = particleEdgeIsLocked(edge);
+        break;
+      }
+
+      // Because the KNN list is nearest-first, the final eligible slot found
+      // here is the least valuable generic/forming relationship.
+      if (!particleEdgeIsLocked(edge)) {
+        insertionSlot = slot;
+      }
+    }
+
+    var targetSlot = existingSlot;
+    if (targetSlot == PARTICLE_EMPTY) {
+      targetSlot = insertionSlot;
+      previousAge = 0u;
+      alreadyLocked = false;
+    }
+    if (targetSlot == PARTICLE_EMPTY) { continue; }
+
+    var age = previousAge;
+    if (!alreadyLocked) {
+      let delta =
+        particleStates[candidate].positionRadius.xyz -
+        particleStates[index].positionRadius.xyz;
+      let distance2 = dot(delta, delta);
+      if (distance2 > 1e-12) {
+        let distance = sqrt(distance2);
+        let direction = delta / distance;
+        let localDirection =
+          particleCrystalQuatInverseRotate(crystalFrame, direction);
+        let targetDirection = particleCrystalTargetDirection(
+          mode,
+          sublattice,
+          site
+        );
+        let alignment = dot(localDirection, targetDirection);
+        let radialError = abs(distance - restLength) / restLength;
+        let settled = alignment > 0.96 && radialError < 0.12;
+        if (settled) {
+          age = min(previousAge + 1u, PARTICLE_EDGE_AGE_MAX);
+        } else if (previousAge > 0u) {
+          age = previousAge - 1u;
+        }
+      }
+    }
+    let locked = alreadyLocked || age >= PARTICLE_EDGE_AGE_MAX;
+    particleNeighbors[base + targetSlot] =
+      particleEdgePackCrystal(candidate, site, age, locked);
+  }
+
+  // A forming edge must continue to win the reciprocal proposal. If it stops
+  // doing so, release only its structural metadata; the particle can remain
+  // as an ordinary KNN relationship.
+  for (var slot = 0u; slot < PARTICLE_NEIGHBOR_SLOTS; slot = slot + 1u) {
+    if (slot >= requested) { break; }
+    let edge = particleNeighbors[base + slot];
+    if (
+      edge == PARTICLE_EMPTY ||
+      !particleEdgeIsCrystal(edge) ||
+      particleEdgeIsLocked(edge)
+    ) {
+      continue;
+    }
+    let site = particleEdgeSite(edge);
+    let candidate = particleEdgeIndex(edge);
+    if (
+      site >= siteCount ||
+      accepted[site] != candidate
+    ) {
+      particleNeighbors[base + slot] = candidate;
+    }
   }
 }
 
@@ -7337,24 +9938,39 @@ fn particleNeighborRelaxMain(@builtin(global_invocation_id) id: vec3<u32>) {
   var bestDistance: array<f32, 24>;
   var bestIndex: array<u32, 24>;
   var bestPersistent: array<u32, 24>;
+  let crystalEdgesActive =
+    u32(round(max(particleConfig.crystalMaterial.x, 0.0))) != 0u &&
+    particleConfig.crystalMaterial.y > 1e-6;
   for (var slot = 0u; slot < PARTICLE_NEIGHBOR_SLOTS; slot = slot + 1u) {
     bestDistance[slot] = 1e30;
     bestIndex[slot] = PARTICLE_EMPTY;
     bestPersistent[slot] = 0u;
     if (slot < requested) {
-      let candidate = particleNeighbors[base + slot];
-      if (
-        candidate != PARTICLE_EMPTY &&
-        candidate != index &&
-        candidate < particleConfig.control.x &&
-        particleStates[candidate].positionRadius.w > 0.0
-      ) {
-        let delta = particleStates[candidate].positionRadius.xyz - position;
-        let distance2 = dot(delta, delta);
-        if (distance2 <= maxDistance2 && distance2 > 1e-12) {
-          bestDistance[slot] = distance2;
-          bestIndex[slot] = candidate;
-          bestPersistent[slot] = 1u;
+      let candidateEdge = particleNeighbors[base + slot];
+      if (candidateEdge != PARTICLE_EMPTY) {
+        let candidate = particleEdgeIndex(candidateEdge);
+        if (
+          candidate != index &&
+          candidate < particleConfig.control.x &&
+          particleStates[candidate].positionRadius.w > 0.0
+        ) {
+          let delta = particleStates[candidate].positionRadius.xyz - position;
+          let distance2 = dot(delta, delta);
+          if (distance2 <= maxDistance2 && distance2 > 1e-12) {
+            let structural =
+              crystalEdgesActive && particleEdgeIsCrystal(candidateEdge);
+            let keepMetadata = structural;
+            bestDistance[slot] = distance2;
+            bestIndex[slot] = select(
+              candidate,
+              candidateEdge,
+              keepMetadata
+            );
+            // Forming crystal edges are reserved for this relaxation cycle;
+            // the next formation pass remains authoritative about releasing
+            // them if reciprocity or geometry stops holding.
+            bestPersistent[slot] = select(1u, 2u, structural);
+          }
         }
       }
     }
@@ -7367,9 +9983,10 @@ fn particleNeighborRelaxMain(@builtin(global_invocation_id) id: vec3<u32>) {
     seedSlot = seedSlot + 1u
   ) {
     if (seedSlot >= seedCount) { break; }
-    let seed = particleNeighbors[base + seedSlot];
+    let seedEdge = particleNeighbors[base + seedSlot];
+    if (seedEdge == PARTICLE_EMPTY) { continue; }
+    let seed = particleEdgeIndex(seedEdge);
     if (
-      seed == PARTICLE_EMPTY ||
       seed == index ||
       seed >= particleConfig.control.x ||
       particleStates[seed].positionRadius.w <= 0.0
@@ -7384,9 +10001,11 @@ fn particleNeighborRelaxMain(@builtin(global_invocation_id) id: vec3<u32>) {
       candidateSlot = candidateSlot + 1u
     ) {
       if (candidateSlot >= requested) { break; }
-      let candidate = particleNeighbors[seedBase + candidateSlot];
+      let candidateEdge =
+        particleNeighbors[seedBase + candidateSlot];
+      if (candidateEdge == PARTICLE_EMPTY) { continue; }
+      let candidate = particleEdgeIndex(candidateEdge);
       if (
-        candidate == PARTICLE_EMPTY ||
         candidate == index ||
         candidate >= particleConfig.control.x ||
         particleStates[candidate].positionRadius.w <= 0.0
@@ -7400,7 +10019,10 @@ fn particleNeighborRelaxMain(@builtin(global_invocation_id) id: vec3<u32>) {
         existingSlot < PARTICLE_NEIGHBOR_SLOTS;
         existingSlot = existingSlot + 1u
       ) {
-        if (bestIndex[existingSlot] == candidate) {
+        if (
+          bestIndex[existingSlot] != PARTICLE_EMPTY &&
+          particleEdgeIndex(bestIndex[existingSlot]) == candidate
+        ) {
           duplicate = true;
           break;
         }
@@ -7411,23 +10033,29 @@ fn particleNeighborRelaxMain(@builtin(global_invocation_id) id: vec3<u32>) {
       let distance2 = dot(delta, delta);
       if (distance2 > maxDistance2 || distance2 <= 1e-12) { continue; }
 
-      var worstSlot = 0u;
-      var worstDistance = bestDistance[0];
+      var worstSlot = PARTICLE_EMPTY;
+      var worstDistance = -1.0;
       for (
-        var slot = 1u;
+        var slot = 0u;
         slot < PARTICLE_NEIGHBOR_SLOTS;
         slot = slot + 1u
       ) {
         if (slot >= requested) { break; }
-        if (bestDistance[slot] > worstDistance) {
+        if (bestPersistent[slot] == 2u) { continue; }
+        if (
+          worstSlot == PARTICLE_EMPTY ||
+          bestDistance[slot] > worstDistance
+        ) {
           worstDistance = bestDistance[slot];
           worstSlot = slot;
         }
       }
+      if (worstSlot == PARTICLE_EMPTY) { continue; }
       let replacementThreshold = select(
         worstDistance,
         worstDistance * PARTICLE_NEIGHBOR_HYSTERESIS2,
-        bestPersistent[worstSlot] != 0u
+        bestPersistent[worstSlot] == 1u &&
+        (particleConfig.renderControl.z & PARTICLE_NEIGHBOR_PERSISTENCE) != 0u
       );
       if (distance2 < replacementThreshold) {
         bestDistance[worstSlot] = distance2;
@@ -7604,6 +10232,20 @@ fn particleEmitMain(@builtin(global_invocation_id) id: vec3<u32>) {
   particleAgentState[index] = vec4<f32>(identity.rgb, 0.5);
   particleGraphForce[index] = vec4<f32>(0.0);
   particleTopologyState[index] = vec4<f32>(0.0, 1.0, 0.0, 0.0);
+  var frame = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+  if (particleConfig.valenceControl.x > 0.5 &&
+      particleConfig.crystalMaterial.x < 0.5) {
+    let a = particleRandom01(seed + 67u);
+    let b = particleRandom01(seed + 71u) * 6.28318530718;
+    let c = particleRandom01(seed + 73u) * 6.28318530718;
+    frame = vec4<f32>(
+      sqrt(max(1.0-a,0.0))*sin(b),
+      sqrt(max(1.0-a,0.0))*cos(b),
+      sqrt(a)*sin(c), sqrt(a)*cos(c));
+  }
+  particleCrystalFrame[index] = frame;
+  particleBondOrder[index] = vec2<f32>(0.0);
+  particleBondOrderScratch[index] = vec2<f32>(0.0);
   for (var slot = 0u; slot < PARTICLE_NEIGHBOR_SLOTS; slot++) {
     particleNeighbors[index * PARTICLE_NEIGHBOR_SLOTS + slot] = PARTICLE_EMPTY;
   }

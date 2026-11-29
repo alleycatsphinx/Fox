@@ -7,8 +7,10 @@ const shader = await readFile(new URL("../src/shaders/field.wgsl", import.meta.u
 const html = await readFile(new URL("../index.html", import.meta.url), "utf8");
 
 assert.equal(CONFIG_BYTES, 784);
-assert.match(main, /CONFIG_SCHEMA_VERSION = 45/);
-const schemaDeclarationIndex = main.indexOf("const CONFIG_SCHEMA_VERSION = 45;");
+const schemaDeclaration = main.match(/const CONFIG_SCHEMA_VERSION = (\d+);/);
+assert.ok(schemaDeclaration, "FOX must declare its configuration schema");
+assert.ok(Number(schemaDeclaration[1]) >= 45, "QoL controls require schema 45 or newer");
+const schemaDeclarationIndex = main.indexOf(schemaDeclaration[0]);
 const schemaFirstUseIndex = main.indexOf('version: CONFIG_SCHEMA_VERSION', schemaDeclarationIndex);
 assert.ok(schemaDeclarationIndex >= 0);
 assert.ok(schemaFirstUseIndex > schemaDeclarationIndex);

@@ -84,6 +84,13 @@ struct ParticleConfig {
   renderControl: vec4<u32>,
   agentInjection: vec4<f32>,
   agentInjectionColor: vec4<f32>,
+  crystalMaterial: vec4<f32>,
+  valenceParams: vec4<f32>,
+  valenceControl: vec4<f32>,
+  valenceBondOrder: vec4<f32>,
+  valenceGrain: vec4<f32>,
+  bondOrderVisualization: vec4<f32>, // minimum, maximum, palette+reverse, gain
+  grainOrderVisualization: vec4<f32>, // minimum, maximum, palette+reverse, gain
 };
 
 struct ParticleState {
@@ -126,6 +133,7 @@ struct ParticleFluidRenderConfig {
 @group(0) @binding(63) var<storage, read> particleAgentState: array<vec4<f32>>;
 @group(0) @binding(65) var<storage, read> particleTopologyState: array<vec4<f32>>;
 @group(0) @binding(66) var<storage, read> particleIntrinsicIdentity: array<vec4<f32>>;
+@group(0) @binding(91) var<storage, read> particleBondOrder: array<vec2<f32>>;
 
 struct ActiveCamera {
   positionClearance: vec4<f32>,
@@ -265,6 +273,56 @@ fn particleGradient(value0: f32, params: vec4<f32>) -> vec3<f32> {
   return particleSpectralZucconi6(clamp(value, 0.0, 1.0));
 }
 
+fn particleOrderPalette(value0: f32, params: vec4<f32>) -> vec3<f32> {
+  let minimum = min(params.x, params.y);
+  let maximum = max(params.x, params.y);
+  let span = max(maximum - minimum, 1e-6);
+  let paletteEncoded = max(params.z, 0.0);
+  let palette = u32(clamp(floor(paletteEncoded + 1e-4), 0.0, 4.0));
+  let reverse = fract(paletteEncoded) > 0.25;
+  let gain = max(params.w, 0.0);
+  var value = clamp((value0 * gain - minimum) / span, 0.0, 1.0);
+  if (reverse) {
+    value = 1.0 - value;
+  }
+  if (palette == 1u) {
+    return vec3<f32>(value);
+  }
+  if (palette == 2u) {
+    return clamp(
+      vec3<f32>(
+        value * 3.0,
+        value * 3.0 - 1.0,
+        value * 3.0 - 2.0
+      ),
+      vec3<f32>(0.0),
+      vec3<f32>(1.0)
+    );
+  }
+  if (palette == 3u) {
+    return mix(
+      vec3<f32>(0.04, 0.08, 0.35),
+      vec3<f32>(0.15, 1.0, 0.82),
+      value
+    );
+  }
+  if (palette == 4u) {
+    if (value < 0.5) {
+      return mix(
+        vec3<f32>(0.08, 0.20, 0.95),
+        vec3<f32>(1.0),
+        value * 2.0
+      );
+    }
+    return mix(
+      vec3<f32>(1.0),
+      vec3<f32>(0.95, 0.12, 0.08),
+      value * 2.0 - 1.0
+    );
+  }
+  return particleSpectralZucconi6(value);
+}
+
 fn particleDensity(index: u32) -> f32 {
   let count = max(
     min(particleConfig.control.z, PARTICLE_NEIGHBOR_SLOTS),
@@ -338,6 +396,12 @@ fn particleMetricForIndex(index: u32) -> f32 {
   if (mode == 6u) {
     return particleAgentDelta(index);
   }
+  if (mode == 7u) {
+    return clamp(particleBondOrder[index].x, 0.0, 1.0);
+  }
+  if (mode == 8u) {
+    return clamp(particleBondOrder[index].y, 0.0, 1.0);
+  }
   return 0.0;
 }
 
@@ -354,11 +418,23 @@ fn particleBaseColorForIndex(index: u32) -> vec3<f32> {
       vec3<f32>(1.0)
     );
   }
+  if (mode == 7u) {
+    return particleOrderPalette(
+      particleMetricForIndex(index),
+      particleConfig.bondOrderVisualization
+    );
+  }
+  if (mode == 8u) {
+    return particleOrderPalette(
+      particleMetricForIndex(index),
+      particleConfig.grainOrderVisualization
+    );
+  }
   if (mode == 1u || mode == 3u || mode == 4u || mode == 6u) {
     var params = particleConfig.renderVelocity;
     if (mode == 3u || mode == 6u) {
       params = particleConfig.renderDelta;
-    } else if (mode == 4u) {
+    } else if (mode == 4u || mode == 7u || mode == 8u) {
       params = particleConfig.renderDensity;
     }
     var metric = particleMetricForIndex(index);

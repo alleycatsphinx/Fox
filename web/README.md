@@ -6,6 +6,16 @@ It deliberately contains no rendering framework and no build dependencies:
 raw WebGPU, a single unified configuration buffer, a data-driven GPU pass list,
 and WGSL.
 
+## Research demonstrations
+
+FOX explores three complementary approaches to GPU-native spatial simulation:
+
+- **Gaussian splat voxelization:** transform captured Gaussian splats into a spatial field for voxel-based rendering and interaction.
+- **Crystalline formation:** explore directional particle bonding and material structure using the Crystal Cubic reference configuration.
+- **Rotating space-filling-curve neighbor search:** rotate the spatial ordering used to gather candidate neighbors, reducing persistent directional bias in the candidate search.
+
+The full browser demo starts with Cedar Mill Creek Falls on a fresh profile. The configuration library includes Crystal Cubic — Grain Aligned (3:10); existing visitors retain their own saved scenes.
+
 ## Run
 
 From the repository root:

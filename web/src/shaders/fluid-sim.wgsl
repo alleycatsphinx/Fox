@@ -76,6 +76,17 @@ fn fluidSanitizeScalar(value: f32, limit: f32) -> f32 {
   return clamp(value, -limit, limit);
 }
 
+// Backtraced advection must never cross more than a cell per simulation step.
+// A component-wise +/-128 clamp was insufficient at small voxel resolutions.
+fn fluidMaxStableSpeed() -> f32 {
+  let stepDt =
+    min(max(fluidConfig.volumeMinDt.w, 0.0), 0.05) *
+    max(fluidConfig.dynamics.z, 0.0);
+  if (stepDt <= 1e-6) { return 128.0; }
+  let cellSize = max(fluidConfig.volumeMaxCell.w, 1e-6);
+  return min(128.0, 0.75 * cellSize / stepDt);
+}
+
 fn fluidSanitizeState(value: vec4<f32>) -> vec4<f32> {
   if (
     !all(value == value) ||
@@ -86,6 +97,18 @@ fn fluidSanitizeState(value: vec4<f32>) -> vec4<f32> {
   return vec4<f32>(
     clamp(value.xyz, vec3<f32>(-128.0), vec3<f32>(128.0)),
     clamp(value.w, 0.0, 64.0)
+  );
+}
+
+// Bound magnitude only on writes: the eight trilinear advection reads must
+// not perform a costly vector length/normalization for every sample.
+fn fluidBoundState(value: vec4<f32>) -> vec4<f32> {
+  let safe = fluidSanitizeState(value);
+  let speed = length(safe.xyz);
+  let speedLimit = fluidMaxStableSpeed();
+  if (speed <= speedLimit) { return safe; }
+  return vec4<f32>(
+    safe.xyz * (speedLimit / max(speed, 1e-6)), safe.w
   );
 }
 
@@ -114,13 +137,13 @@ fn fluidLatest(index: u32) -> vec4<f32> {
 }
 
 fn fluidStoreNext(index: u32, value: vec4<f32>) {
-  let safeValue = fluidSanitizeState(value);
+  let safeValue = fluidBoundState(value);
   if (fluidConfig.state.z != 0u) { fluidA[index] = safeValue; }
   else { fluidB[index] = safeValue; }
 }
 
 fn fluidStoreLatest(index: u32, value: vec4<f32>) {
-  let safeValue = fluidSanitizeState(value);
+  let safeValue = fluidBoundState(value);
   if (fluidConfig.state.z != 0u) { fluidA[index] = safeValue; }
   else { fluidB[index] = safeValue; }
 }
@@ -450,7 +473,7 @@ fn fluidInjectMain(@builtin(global_invocation_id) id: vec3<u32>) {
   let distanceCells = length(world - closest) / cell;
   if (distanceCells > radiusCells) { return; }
 
-  // Apply one continuous ray impulse per voxel. The previous discrete ray
+  // Apply one continuous ray impulse per voxel (dt-scaled). The old ray
   // sampling loop could add the same force 4-12 times to one voxel depending
   // on radius/alignment, causing intermittent velocity/pressure explosions.
   let weight = exp(
@@ -458,10 +481,15 @@ fn fluidInjectMain(@builtin(global_invocation_id) id: vec3<u32>) {
     max(radiusCells * radiusCells, 1e-5)
   );
 
+  // Injection is acceleration (per simulated second), not an impulse of
+  // full strength every fixed step. Keep dye deposited by each mouse sample.
+  let impulseDt =
+    min(max(fluidConfig.volumeMinDt.w, 0.0), 0.05) *
+    max(fluidConfig.dynamics.z, 0.0);
   let index = fluidIndex(id);
   var value = fluidLatest(index);
   value = fluidSanitizeState(vec4<f32>(
-    value.xyz + rd * fluidConfig.injection.x * weight,
+    value.xyz + rd * fluidConfig.injection.x * weight * impulseDt,
     value.w + fluidConfig.injection.y * weight
   ));
   fluidStoreLatest(index, value);
@@ -706,11 +734,18 @@ fn fluidCoupleAcoustic(id: vec3<u32>, fromA: bool) {
     min(max(fluidConfig.volumeMinDt.w, 0.0), 0.05) *
     max(fluidConfig.dynamics.z, 0.0);
   var value = fluidLatest(index);
-  value = vec4<f32>(
-    value.xyz -
-      fluidConfig.coupling.z * grad * fluidDt,
-    value.w
+  // Sharp acoustic gradients may generate enormous requested impulses near
+  // solid boundaries. Limit the increment, not just the final velocity.
+  let requestedImpulse =
+    -fluidConfig.coupling.z * grad * fluidDt;
+  let impulseLength = length(requestedImpulse);
+  let impulseBudget = 0.25 * fluidMaxStableSpeed();
+  let impulse = select(
+    requestedImpulse,
+    requestedImpulse * (impulseBudget / max(impulseLength, 1e-6)),
+    impulseLength > impulseBudget
   );
+  value.xyz += impulse;
   value.w +=
     max(fluidConfig.coupling.w, 0.0) *
     energy *

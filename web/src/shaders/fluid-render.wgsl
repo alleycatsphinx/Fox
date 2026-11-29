@@ -170,7 +170,17 @@ fn fluidAcousticV(index: u32) -> vec2<f32> {
   return fluidRenderSafeAcoustic(fluidAcousticVB[index]);
 }
 
+// Render curl must use the same boundary conditions as fluid-sim.wgsl.
+// Clamping in the visual pass during periodic simulation creates fake edge curl.
+fn fluidWrap1(v: i32) -> u32 {
+  let n = i32(fluidDim());
+  return u32((v % n + n) % n);
+}
+
 fn fluidBoundaryCoord(p: vec3<i32>) -> vec3<u32> {
+  if (fluidConfig.flags.y != 0u) {
+    return vec3<u32>(fluidWrap1(p.x), fluidWrap1(p.y), fluidWrap1(p.z));
+  }
   let hi = i32(fluidDim()) - 1;
   return vec3<u32>(clamp(p, vec3<i32>(0), vec3<i32>(hi)));
 }

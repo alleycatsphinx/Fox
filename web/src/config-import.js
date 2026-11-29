@@ -1,3 +1,13 @@
+export function restoreFoxConfigNumber(value, {
+  integer = false,
+  minimum = -Infinity,
+  maximum = Infinity,
+} = {}) {
+  if (!Number.isFinite(value)) return null;
+  if (!integer) return value;
+  return Math.min(Math.max(Math.round(value), minimum), maximum);
+}
+
 const obj=v=>v!==null&&typeof v==="object"&&!Array.isArray(v);
 const paths={"simulation/particles/collision":"simulation/particles/dynamics/collision","simulation/particles/mouse injection":"simulation/particles/dynamics/collision/mouse","simulation/particles/agent injection":"simulation/particles/dynamics/communication/mouse"};
 export function normalizeFoxImport(data,migrate){
